@@ -118,10 +118,12 @@ jobs:
           system.daemon.set = true
           log.open_file = "log", $rt/rtorrent.log
           RC
-          # The groups have other names since 0.16.
+          # The groups have other names since 0.16. Not peer_list_events: with
+          # that, rTorrent logs from memory it has freed when it removes a
+          # torrent, which can end it on Alpine.
           groups="torrent_info storage_info connection_debug tracker_debug"
           if [ "$FROM" = alpine ]; then
-            groups="torrent_info storage_info connection_hanshake peer_list_events tracker_events tracker_requests"
+            groups="torrent_info storage_info connection_hanshake tracker_events tracker_requests"
           fi
           for group in $groups; do echo "log.add_output = \"$group\", \"log\"" >> "$rt/rtorrent.rc"; done
           cat > "$rt/control.sh" <<'CONTROL'
