@@ -195,8 +195,7 @@ func TestIntegrationAgainstRTorrent(t *testing.T) {
 	b.moves(hash+" "+gone.hash+" taken", "Move 2 torrents to taken?",
 		"Moved deleted by its tracker to taken.\n\nNot moved:\n• Some Show: there is something at "+b.root+"/taken/Some Show already")
 	b.seedsFrom(show, "tv shows")
-	b.moves(gone.hash+" .", "Move deleted by its tracker from taken to the download folder?\n\nNo torrent has data in the download folder yet.",
-		"Moved deleted by its tracker to the download folder.")
+	b.moves(gone.hash+" .", "Move deleted by its tracker from taken to the download folder?", "Moved deleted by its tracker to the download folder.")
 	b.moves(hash+" .", "Move Some Show from tv shows to the download folder?", "Moved Some Show to the download folder.")
 	b.seedsFrom(show, "")
 	b.wait("the tracker to refuse it again", func() bool { return b.torrent(gone).State == rtapi.Error })
