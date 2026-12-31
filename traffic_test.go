@@ -30,6 +30,7 @@ func TestTrafficShowsEachDay(t *testing.T) {
 	look(day(4, 9, 0), 12, 3)
 	app.now = func() time.Time { return day(4, 12, 0) }
 	transferred(rtorrentFake, 0, 13<<30, 3<<30) // since the last check
+	rtorrentFake.set(func(f *fakeRtorrent) { f.freeSpace = 80 << 30 })
 
 	want := "📈 Traffic, counted since 1 Oct 2026\n" +
 		"Sun 4 Oct ▓▓▓▓▓░░░░░ ↑ 3.0 GiB ↓ 0 B\n" +
@@ -37,7 +38,7 @@ func TestTrafficShowsEachDay(t *testing.T) {
 		"Fri 2 Oct ▓▓▓▓▓▓▓▓▓▓ ↑ 4.0 GiB ↓ 2.0 GiB\n" +
 		"Thu 1 Oct ▓▓░░░░░░░░ ↑ 1.0 GiB ↓ 0 B\n\n" +
 		"In these 3 days: ↑ 8.0 GiB ↓ 2.0 GiB\nA day: ↑ 2.7 GiB ↓ 682.7 MiB\n\n" +
-		"October 2026: ↑ 8.0 GiB ↓ 2.0 GiB"
+		"October 2026: ↑ 8.0 GiB ↓ 2.0 GiB\n\nFree space: 80.0 GiB"
 	if got := lastSentText(t, telegramFake, app, "traffic"); got != want {
 		t.Errorf("traffic = %q\nwant %q", got, want)
 	}
@@ -140,7 +141,7 @@ func TestTrafficAddsUpMonths(t *testing.T) {
 	var days []dayTraffic
 	// Out of order, as when the clock is set back.
 	for _, day := range []string{"2026-10-02", "2025-12-31", "2026-09-30", "2026-10-01", "2026-10-02", "2024-01-05"} {
-		days = addTraffic(days, day, 1<<20, 2<<20)
+		days = addTraffic(days, day, 1<<20, 2<<20, 0)
 	}
 	got := renderTraffic(days, day(2, 9, 0), 2)
 	for _, want := range []string{
@@ -156,7 +157,7 @@ func TestTrafficAddsUpMonths(t *testing.T) {
 	first := day(1, 0, 0)
 	days = nil
 	for i := range maxTrafficDays + 30 {
-		days = addTraffic(days, first.AddDate(0, 0, i).Format(time.DateOnly), uint64(i), 0)
+		days = addTraffic(days, first.AddDate(0, 0, i).Format(time.DateOnly), uint64(i), 0, 0)
 	}
 	if len(days) != maxTrafficDays || days[0].Up != 30 || days[len(days)-1].Up != maxTrafficDays+29 {
 		t.Fatalf("kept %d days, %+v to %+v, want the last %d", len(days), days[0], days[len(days)-1], maxTrafficDays)
@@ -175,7 +176,7 @@ func TestTrafficAcrossClockChanges(t *testing.T) {
 	}
 	var days []dayTraffic
 	for _, day := range []string{"2026-04-23", "2026-04-24", "2026-04-25"} {
-		days = addTraffic(days, day, 1<<20, 0)
+		days = addTraffic(days, day, 1<<20, 0, 0)
 	}
 	got := renderTraffic(days, time.Date(2026, 4, 25, 0, 30, 0, 0, cairo), 3)
 	for _, day := range []string{"Sat 25 Apr", "Fri 24 Apr", "Thu 23 Apr"} {
@@ -257,11 +258,7 @@ func TestTrafficWhileRtorrentIsDown(t *testing.T) {
 	if got := lastSentText(t, telegramFake, app, "traffic"); !strings.HasPrefix(got, "📈 Traffic, counted since 1 Oct 2026\nThu 1 Oct ░░░░░░░░░░ ↑ 0 B ↓ 0 B\n") {
 		t.Errorf("before any traffic = %q", got)
 	}
-	down, err := rtapi.NewClient("127.0.0.1:1")
-	if err != nil {
-		t.Fatal(err)
-	}
-	app.rtorrent = down
+	takeDown(t, app)
 	for minute := range 20 {
 		app.checkDigest(ctx, day(1, 10, 31+minute))
 	}

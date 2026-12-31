@@ -53,6 +53,7 @@ var botCommands = []botCommand{
 	{"status", "", "Pin a status message that stays up to date: status [off]"},
 	{"count", "co", "Count torrents in each state"},
 	{"traffic", "", "Show what was uploaded and downloaded each day and month: traffic [DAYS]"},
+	{"graph", "", "Draw each day's uploads and downloads, and the free space: graph [DAYS]"},
 	{"trackers", "tr", "List trackers, and what each one's torrents add up to"},
 	{"leftovers", "", "Find data on disk that no torrent uses"},
 	{"sort", "so", "Sort lists: sort [rev] name|downrate|uprate|size|ratio|age|upload"},

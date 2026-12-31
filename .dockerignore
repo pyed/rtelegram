@@ -2,6 +2,7 @@
 .github
 dist
 demo.gif
+graph.png
 *.exe
 *_test.go
 telegram-token.txt

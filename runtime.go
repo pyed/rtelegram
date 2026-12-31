@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"path"
 	"regexp"
 	"slices"
 	"strconv"
@@ -41,7 +42,8 @@ type telegramClient struct {
 
 func (c telegramClient) Do(request *http.Request) (*http.Response, error) {
 	timeout := c.request
-	if strings.HasSuffix(request.URL.Path, "/sendDocument") {
+	switch path.Base(request.URL.Path) {
+	case "sendDocument", "sendPhoto", "editMessageMedia":
 		timeout = c.upload
 	}
 	ctx, cancel := context.WithTimeout(request.Context(), timeout)

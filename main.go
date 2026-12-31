@@ -665,6 +665,8 @@ func (a *application) handle(ctx context.Context, update *models.Update) {
 		a.showGroups(ctx, chatID, "tracker")
 	case "traffic":
 		a.traffic(ctx, chatID, args)
+	case "graph":
+		a.graph(ctx, chatID, args)
 	case "add", "ad":
 		a.add(ctx, chatID, args)
 	case "search", "se":

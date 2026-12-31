@@ -265,6 +265,7 @@ three, a hundred four, and a few thousand six or seven.
 | `leftovers` | | Find data on disk that no torrent uses (see [Leftovers](#leftovers)) |
 | `stats`, `speed`, `count` | `sa`, `ss`, `co` | Show totals, current speeds, or torrents per state |
 | `traffic [DAYS]` | | Show what was uploaded and downloaded each day and month (see [Traffic](#traffic)) |
+| `graph [DAYS]` | | Draw each day's uploads and downloads, and the free space (see [Traffic](#traffic)) |
 | `status [off]` | | Pin a status message, like ruTorrent's status bar, that stays up to date (see [Status message](#status-message)) |
 | `notify [on\|off]` | | Choose which notifications this chat gets |
 | `limit [down N] [up N]\|off` | | Show or set the global speed limits |
@@ -319,6 +320,7 @@ stats - Show transfer totals and rTorrent settings
 status - Pin a status message that stays up to date: status [off]
 count - Count torrents in each state
 traffic - Show what was uploaded and downloaded each day and month: traffic [DAYS]
+graph - Draw each day's uploads and downloads, and the free space: graph [DAYS]
 trackers - List trackers, and what each one's torrents add up to
 leftovers - Find data on disk that no torrent uses
 sort - Sort lists: sort [rev] name|downrate|uprate|size|ratio|age|upload
@@ -731,6 +733,9 @@ protocol messages exchanged with peers: a large library that only seeds
 receives hundreds of megabytes of those a day. Traffic while the bot is not
 running counts too, as long as rTorrent keeps the same torrents meanwhile.
 
+When the disk is filling up, the digest says when it is full (see
+[Traffic](#traffic)), and its button sends a graph.
+
 `/digest now` shows the digest so far without resetting it, `/digest off`
 stops it, and `/digest` shows when it comes. A digest missed while the bot was
 offline comes as soon as it is back, once, and in a group it goes to the topic
@@ -753,12 +758,26 @@ In these 3 days: ↑ 8.0 GiB ↓ 2.0 GiB
 A day: ↑ 2.7 GiB ↓ 682.7 MiB
 
 October 2026: ↑ 8.0 GiB ↓ 2.0 GiB
+
+Free space: 512.0 GiB. At the pace of the last 14 days, the disk is full in about 36 days.
 ```
 
 It counts torrent data, as digests do, with or without a digest, and remembers
 400 days. A day on which the bot did not run is shown as not counted: what was
 transferred then is part of the day it ran again, as long as rTorrent kept the
 same torrents meanwhile.
+
+`/graph` draws the last 30 days, or as many as you say, `/graph 60`. Buttons
+under the picture change it to other times; beyond 92 days, each column is a
+week.
+
+<img src="graph.png" width="400" alt="A graph of 30 days: uploads as columns up, downloads as columns down, and below them the free space as a line that falls" />
+
+How much space was free each day, and when the disk is full, the bot can tell
+where it sees the data, with [`-data-root`](#configure). It says when only while
+the disk is filling up, going by the last 14 days, or by the days since you made
+room, and if that is within 90 days. With a rule that
+[keeps space free](#keeping-space-free), it does not.
 
 ## Deleting data
 

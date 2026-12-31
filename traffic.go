@@ -6,11 +6,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"math"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
+	"github.com/go-telegram/bot/models"
 	"github.com/pyed/rtapi"
 )
 
@@ -56,17 +57,21 @@ type dayTraffic struct {
 	Day  string `json:"day"` // 2006-01-02, in the bot's time zone
 	Up   uint64 `json:"up"`
 	Down uint64 `json:"down"`
+	// Free is how much space was free on the disk of the data root at the last
+	// count of the day, or 0 when that is not known.
+	Free uint64 `json:"free,omitempty"`
 }
 
 // addTraffic adds what was transferred on a day to days, which are in order,
-// and forgets days beyond maxTrafficDays.
-func addTraffic(days []dayTraffic, day string, up, down uint64) []dayTraffic {
+// notes how much space is free, and forgets days beyond maxTrafficDays.
+func addTraffic(days []dayTraffic, day string, up, down, free uint64) []dayTraffic {
 	at, found := slices.BinarySearchFunc(days, day, func(d dayTraffic, day string) int { return cmp.Compare(d.Day, day) })
 	if !found {
 		days = slices.Insert(days, at, dayTraffic{Day: day})
 	}
 	days[at].Up += up
 	days[at].Down += down
+	days[at].Free = cmp.Or(free, days[at].Free)
 	return days[max(len(days)-maxTrafficDays, 0):]
 }
 
@@ -88,6 +93,7 @@ func (a *application) countTraffic(ctx context.Context, now time.Time) (traffic,
 		return traffic{}, err
 	}
 	latest := uint64(max(now.Add(clockSlack).Unix(), 0))
+	free := a.rootSpace()
 
 	var counted traffic
 	a.state.change(func(data *stateData) {
@@ -129,7 +135,7 @@ func (a *application) countTraffic(ctx context.Context, now time.Time) (traffic,
 		}
 		count.SeenUp, count.SeenDown, count.Seen = all.up, all.down, all.fingerprint()
 		count.Newest = max(count.Newest, 1)
-		data.Days = addTraffic(data.Days, now.Format(time.DateOnly), count.Up-before.Up, count.Down-before.Down)
+		data.Days = addTraffic(data.Days, now.Format(time.DateOnly), count.Up-before.Up, count.Down-before.Down, free)
 		counted = *count
 		a.trafficUnsaved = a.trafficUnsaved || counted != before
 		a.transfers = looked
@@ -173,28 +179,112 @@ func (s *seenTorrents) fingerprint() string {
 	return hex.EncodeToString(sum[:16])
 }
 
+// trafficNow counts traffic once more, and returns what each day came to. space
+// says how much is free, and note why the last minutes are missing, if they
+// are.
+func (a *application) trafficNow(ctx context.Context, now time.Time) (days []dayTraffic, space, note string) {
+	if _, err := a.countTraffic(ctx, now); err != nil {
+		return a.trafficDays(0), "", "\n\nThis does not include the last few minutes: " + plainError(err)
+	}
+	free, err := a.freeSpace(ctx, nil)
+	if days = a.trafficDays(free); err == nil {
+		space = "\n\n" + a.spaceText(days, now, free)
+	}
+	return days, space, ""
+}
+
+// trafficDays returns what each day came to. Its free space is left out unless
+// it is that of the disk rTorrent saves to, which has free left now: that can
+// be another, as one mounted beneath the data root.
+func (a *application) trafficDays(free uint64) (days []dayTraffic) {
+	a.state.read(func(data *stateData) { days = slices.Clone(data.Days) })
+	here := float64(a.rootSpace())
+	if here == 0 || math.Abs(here-float64(free)) > max(here/100, 1<<30) {
+		for i := range days {
+			days[i].Free = 0
+		}
+	}
+	return days
+}
+
+// rootSpace returns how much space is free on the disk of the data root, or 0
+// when that is not known.
+func (a *application) rootSpace() uint64 {
+	root := a.dataRootPath()
+	if root == "" {
+		return 0
+	}
+	free, _, err := a.space(root)
+	if err != nil {
+		return 0
+	}
+	return free
+}
+
+// spaceText says how much space is free, and when it is used up if the disk
+// goes on filling up as in the last days, but for a rule that keeps it from
+// that.
+func (a *application) spaceText(days []dayTraffic, now time.Time, free uint64) string {
+	text, kept := "Free space: "+formatBytes(free), false
+	a.state.read(func(data *stateData) {
+		kept = slices.ContainsFunc(data.Rules, func(rule torrentRule) bool { return rule.Keep > 0 && !rule.Paused })
+	})
+	if forecast := spaceForecast(days, now); forecast != "" && !kept {
+		text += ". " + forecast
+	}
+	return text
+}
+
+// spaceForecast says when the disk is full if it goes on filling up as in the
+// last days, or "" when it does not, or that is far off.
+func spaceForecast(days []dayTraffic, now time.Time) string {
+	const (
+		longest  = 14 // how many days it goes by,
+		shortest = 3  // at least,
+		farthest = 90 // and how many it looks ahead
+	)
+	if len(days) == 0 || days[len(days)-1].Day != now.Format(time.DateOnly) {
+		return ""
+	}
+	free := days[len(days)-1].Free
+	// From the day with the most free, so that space made since does not hide
+	// how fast it goes.
+	var most uint64
+	var passed float64
+	for _, day := range days {
+		date, err := time.ParseInLocation(time.DateOnly, day.Day, now.Location())
+		// It was counted last at the day's end.
+		ago := now.Sub(date.AddDate(0, 0, 1)).Hours() / 24
+		if err == nil && ago >= shortest && ago <= longest && day.Free > most {
+			most, passed = day.Free, ago
+		}
+	}
+	if free == 0 || most <= free {
+		return ""
+	}
+	left := float64(free) / float64(most-free) * passed
+	if left > farthest {
+		return ""
+	}
+	return fmt.Sprintf("At the pace of the last %d days, the disk is full in about %s.", int(math.Round(passed)), plural(max(int(math.Round(left)), 1), "day"))
+}
+
 // traffic answers /traffic [DAYS] with what torrents transferred on each of
 // the last days, and in each month.
 func (a *application) traffic(ctx context.Context, chatID int64, arguments []string) {
-	count := defaultTrafficDays
-	if len(arguments) > 0 {
-		var err error
-		if count, err = strconv.Atoi(arguments[0]); err != nil || count < 1 || len(arguments) > 1 {
-			a.send(ctx, chatID, fmt.Sprintf("traffic: use traffic, or traffic DAYS, up to %d", maxTrafficDays))
-			return
-		}
+	count := daysArgument(arguments, defaultTrafficDays)
+	if count == 0 {
+		a.send(ctx, chatID, fmt.Sprintf("traffic: use traffic, or traffic DAYS, up to %d", maxTrafficDays))
+		return
 	}
-	now, note := a.clock(), ""
-	if _, err := a.countTraffic(ctx, now); err != nil {
-		note = "\n\nThis does not include the last few minutes: " + plainError(err)
-	}
-	var days []dayTraffic
-	a.state.read(func(data *stateData) { days = slices.Clone(data.Days) })
+	now := a.clock()
+	days, space, note := a.trafficNow(ctx, now)
 	if len(days) == 0 {
 		a.send(ctx, chatID, "traffic: nothing is counted yet"+note)
 		return
 	}
-	a.send(ctx, chatID, renderTraffic(days, now, count)+note)
+	text := renderTraffic(days, now, count) + space + note
+	a.sendScreen(ctx, chatID, text, &models.InlineKeyboardMarkup{InlineKeyboard: [][]models.InlineKeyboardButton{graphButton()}}, nil)
 }
 
 // renderTraffic describes days, which are in order, the last count of them

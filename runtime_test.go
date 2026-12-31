@@ -208,7 +208,7 @@ func TestTelegramClientGivesUploadsLongerDeadlines(t *testing.T) {
 		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"ok":true}`)), Header: make(http.Header)}, nil
 	})}, request: time.Minute, upload: 15 * time.Minute}
 
-	for _, method := range []string{"sendMessage", "sendDocument"} {
+	for _, method := range []string{"sendMessage", "sendDocument", "sendPhoto", "editMessageMedia"} {
 		request, err := http.NewRequest(http.MethodPost, "https://api.telegram.org/bot123:SECRET/"+method, nil)
 		if err != nil {
 			t.Fatal(err)
@@ -228,7 +228,9 @@ func TestTelegramClientGivesUploadsLongerDeadlines(t *testing.T) {
 	if d := left["sendMessage"]; d <= 50*time.Second || d > time.Minute {
 		t.Errorf("sendMessage had %s", d)
 	}
-	if d := left["sendDocument"]; d <= 14*time.Minute || d > 15*time.Minute {
-		t.Errorf("sendDocument had %s", d)
+	for _, method := range []string{"sendDocument", "sendPhoto", "editMessageMedia"} {
+		if d := left[method]; d <= 14*time.Minute || d > 15*time.Minute {
+			t.Errorf("%s had %s", method, d)
+		}
 	}
 }

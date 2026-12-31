@@ -451,6 +451,7 @@ type fakeTelegram struct {
 	serverErrors, dropped, timeouts int
 	sendAttempts                    int
 	documents                       []sentDocument
+	photos                          []sentPhoto
 	edits                           []sentMessage
 	answers                         []callbackAnswer
 	forbidden                       map[int64]bool // chats that have blocked the bot
@@ -513,6 +514,30 @@ type sentDocument struct {
 	chatID   int64
 	filename string
 	content  string
+}
+
+// A sentPhoto is one that was sent, or put into the message messageID.
+type sentPhoto struct {
+	chatID              int64
+	messageID, threadID int
+	caption             string
+	content             []byte
+	buttons             [][]models.InlineKeyboardButton
+}
+
+// photo reads a request with a photo, which its form has in field.
+func photo(request *http.Request, field, caption string) (sentPhoto, error) {
+	sent := sentPhoto{caption: caption, buttons: keyboard(request)}
+	sent.chatID, _ = strconv.ParseInt(request.FormValue("chat_id"), 10, 64)
+	sent.messageID, _ = strconv.Atoi(request.FormValue("message_id"))
+	sent.threadID, _ = strconv.Atoi(request.FormValue("message_thread_id"))
+	upload, _, err := request.FormFile(field)
+	if err != nil {
+		return sent, err
+	}
+	defer upload.Close()
+	sent.content, err = io.ReadAll(upload)
+	return sent, err
 }
 
 type errorHTTPClient struct{ err error }
@@ -641,6 +666,24 @@ func (f *fakeTelegram) Do(request *http.Request) (*http.Response, error) {
 		}
 		f.documents = append(f.documents, sentDocument{chatID: chatID, filename: header.Filename, content: string(content)})
 		result = fmt.Sprintf(`{"message_id":1,"date":0,"chat":{"id":%d,"type":"private"}}`, chatID)
+	case "sendPhoto", "editMessageMedia":
+		field, caption := "photo", request.FormValue("caption")
+		if method == "editMessageMedia" {
+			var media struct{ Type, Media, Caption string }
+			if err := json.Unmarshal([]byte(request.FormValue("media")), &media); err != nil || media.Type != "photo" {
+				return nil, fmt.Errorf("media = %q", request.FormValue("media"))
+			}
+			field, caption = strings.TrimPrefix(media.Media, "attach://"), media.Caption
+		}
+		sent, err := photo(request, field, caption)
+		if err != nil {
+			return nil, err
+		}
+		if description := cmp.Or(f.refused[sent.chatID], f.editRefused[sent.messageID]); description != "" {
+			return response(http.StatusBadRequest, fmt.Sprintf(`{"ok":false,"error_code":400,"description":%q}`, description)), nil
+		}
+		f.methods, f.photos = append(f.methods, method), append(f.photos, sent)
+		result = fmt.Sprintf(`{"message_id":1,"date":0,"chat":{"id":%d,"type":"private"}}`, sent.chatID)
 	case "getMyCommands":
 		f.methods = append(f.methods, method)
 		result = cmp.Or(f.commands, "[]")

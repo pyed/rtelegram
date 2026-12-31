@@ -11,6 +11,7 @@ import (
 	"time"
 
 	telegram "github.com/go-telegram/bot"
+	"github.com/go-telegram/bot/models"
 	"github.com/pyed/rtapi"
 )
 
@@ -125,7 +126,7 @@ func (a *application) digest(ctx context.Context, chatID int64, arguments []stri
 			a.send(ctx, chatID, "digest: "+plainError(err))
 			return
 		}
-		a.send(ctx, chatID, text)
+		a.sendScreen(ctx, chatID, text, digestButtons(), nil)
 	default:
 		settings := digestSettings{Time: arguments[0], Since: now.Unix()}
 		if len(arguments) == 2 {
@@ -196,7 +197,8 @@ func (a *application) checkDigest(ctx context.Context, now time.Time) {
 			chatCtx = context.WithValue(ctx, messageThreadIDKey{}, settings.Thread)
 		}
 		// The chat may turn out to have moved; its digest moves with it.
-		sentTo, _, err := a.sendText(chatCtx, chatID, text)
+		sent, err := a.postScreen(chatCtx, chatID, text, digestButtons(), nil)
+		sentTo := sent.chatID
 		switch {
 		case err == nil:
 			a.state.update(func(data *stateData) {
@@ -222,6 +224,11 @@ func (a *application) checkDigest(ctx context.Context, now time.Time) {
 		}
 		// Other failures, as of the network, are retried the next minute.
 	}
+}
+
+// digestButtons are those under a digest.
+func digestButtons() *models.InlineKeyboardMarkup {
+	return &models.InlineKeyboardMarkup{InlineKeyboard: [][]models.InlineKeyboardButton{graphButton()}}
 }
 
 // buildDigest summarizes the time since settings.Since: what finished, was
@@ -281,7 +288,7 @@ func (a *application) buildDigest(ctx context.Context, now time.Time, settings d
 	}
 
 	if free, err := a.freeSpace(ctx, filterTorrents(torrents, stateIs(rtapi.Leeching))); err == nil {
-		fmt.Fprintf(&text, "\n\nFree space: %s", formatBytes(free))
+		text.WriteString("\n\n" + a.spaceText(a.trafficDays(free), now, free))
 	}
 	return text.String(), counted, nil
 }

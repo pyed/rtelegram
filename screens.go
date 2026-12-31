@@ -425,7 +425,7 @@ func (a *application) sendScreen(ctx context.Context, chatID int64, text string,
 // buttons need nothing remembered (statelessVerbs).
 func (a *application) postScreen(ctx context.Context, chatID int64, text string, keyboard *models.InlineKeyboardMarkup, scr *screen) (screenKey, error) {
 	if telegramLength(text) > maxTelegramMessage {
-		_, err := a.send(ctx, chatID, text)
+		chatID, _, err := a.sendText(ctx, chatID, text)
 		return screenKey{chatID: chatID}, err
 	}
 	var message *models.Message
@@ -459,8 +459,9 @@ func (a *application) postScreen(ctx context.Context, chatID int64, text string,
 // "un" lists the unregistered torrents, "rs:NAME" lists those a rule matches,
 // "nt" changes the chat's notifications, "lm" the speed limits, "sr" brings a
 // status message up to date, "sv:NAME" sends more about what it shows, "dr"
-// has /doctor look again, and "sa" starts what was stopped for lack of space.
-var statelessVerbs = map[string]bool{"t": true, "un": true, "rs": true, "nt": true, "lm": true, "sr": true, "sv": true, "dr": true, "sa": true}
+// has /doctor look again, "sa" starts what was stopped for lack of space, and
+// "gh:DAYS" sends a graph.
+var statelessVerbs = map[string]bool{"t": true, "un": true, "rs": true, "nt": true, "lm": true, "sr": true, "sv": true, "dr": true, "sa": true, "gh": true}
 
 // editScreen replaces a screen's text and buttons; nil keyboard removes them.
 func (a *application) editScreen(ctx context.Context, key screenKey, text string, keyboard *models.InlineKeyboardMarkup) error {
@@ -646,6 +647,8 @@ func (a *application) pressButton(ctx context.Context, query *models.CallbackQue
 		return a.pressDoctor(ctx, key)
 	case "sa":
 		return a.startOutOfSpace(ctx, key.chatID)
+	case "gh":
+		return a.pressGraph(ctx, key, len(message.Photo) > 0, arg)
 	case "sv":
 		if view := statusViews[arg]; view != nil {
 			view(a, ctx, key.chatID)

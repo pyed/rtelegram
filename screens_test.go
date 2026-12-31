@@ -96,6 +96,20 @@ func press(app *application, from int64, messageID int, data string) {
 	}})
 }
 
+// A text too long for buttons goes to the chat that a group has become, as
+// others do.
+func TestALongScreenFollowsItsChat(t *testing.T) {
+	app, telegramFake, _ := buttonApp(t, nil)
+	telegramFake.migrated = map[int64]int64{-100: -200}
+	for _, length := range []int{10, maxTelegramMessage + 10} {
+		sent, err := app.postScreen(context.Background(), -100, strings.Repeat("x", length), nil, nil)
+		if err != nil || sent.chatID != -200 {
+			t.Errorf("%d characters went to chat %d: %v", length, sent.chatID, err)
+		}
+		drain(telegramFake)
+	}
+}
+
 func nextSent(t *testing.T, telegramFake *fakeTelegram) sentMessage {
 	t.Helper()
 	select {

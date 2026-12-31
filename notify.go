@@ -585,6 +585,11 @@ func (a *application) freeSpace(ctx context.Context, downloads rtapi.Torrents) (
 	if err != nil {
 		return 0, err
 	}
+	if len(downloads) == 0 && slices.Max(spaces) > 0 {
+		// A torrent whose folder is gone, as when its files were deleted by
+		// hand, reports 0, too. One that downloads would have stopped.
+		spaces = slices.DeleteFunc(spaces, func(free uint64) bool { return free == 0 })
+	}
 	return slices.Min(spaces), nil
 }
 
