@@ -131,14 +131,16 @@ func (a *application) liveList(ctx context.Context, chatID int64, label string, 
 	if err != nil || messageID == 0 || a.noLive {
 		return
 	}
-	a.launch(ctx, func(liveCtx context.Context) {
+	a.launch(asOwn(ctx), func(liveCtx context.Context) {
 		for range a.duration {
 			if !a.wait(liveCtx) {
 				return
 			}
 			next, err := render(liveCtx)
 			if err != nil {
-				a.logger.Printf("%s: %s", label, err)
+				if liveCtx.Err() == nil {
+					a.logger.Printf("%s: %s", label, err)
+				}
 				continue
 			}
 			if err := a.editChanged(liveCtx, chatID, messageID, &text, next); err != nil && liveCtx.Err() == nil {
@@ -387,7 +389,7 @@ func (a *application) speed(ctx context.Context, chatID int64) {
 	if err != nil || a.noLive || messageID == 0 {
 		return
 	}
-	a.launch(ctx, func(liveCtx context.Context) {
+	a.launch(asOwn(ctx), func(liveCtx context.Context) {
 		for range a.duration {
 			if !a.wait(liveCtx) {
 				return

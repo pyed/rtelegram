@@ -634,16 +634,16 @@ func (b *realBench) announced(torrent *swarmTorrent) {
 }
 
 // checkup asks /doctor, which has to find so many things to look at, besides an
-// rTorrent that is known to crash, and to say what says has.
+// rTorrent that has known faults, and to say what says has.
 func (b *realBench) checkup(things int, says ...string) {
 	b.t.Helper()
 	version, err := b.rt.GetVersion()
 	if err != nil {
 		b.t.Fatal(err)
 	}
-	if crashProne(version) {
+	if faults := knownFaults(version); faults != "" {
 		things++
-		says = append(says, "⚠️ This version of rTorrent can crash ")
+		says = append(says, "⚠️ "+faults)
 	}
 	first := "🩺 Everything looks fine."
 	if things > 0 {

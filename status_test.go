@@ -236,8 +236,7 @@ func TestStatusSaysWhenItCannotBePinned(t *testing.T) {
 	telegramFake.pinRefused = map[int64]bool{111: true}
 	command(app, "status")
 	nextSent(t, telegramFake)
-	if got := nextSent(t, telegramFake).text; !strings.HasPrefix(got, "status: it stays up to date, but could not be pinned: ") ||
-		!strings.HasSuffix(got, "In a group, the bot needs the right to pin messages.") {
+	if got := nextSent(t, telegramFake).text; got != "status: it stays up to date, but could not be pinned: Telegram refused: not enough rights to manage pinned messages in the chat. In a group, the bot needs the right to pin messages." {
 		t.Fatalf("reply = %q", got)
 	}
 	if statusOf(t, app).Message == 0 {

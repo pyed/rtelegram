@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/http"
 	"net/url"
 	"path"
 	"slices"
@@ -30,6 +31,7 @@ type indexer struct {
 	endpoint string // without the API key
 	key      string
 	prowlarr bool
+	network  http.RoundTripper // nil is the real one
 }
 
 // place tells an indexer from the others that the same program serves.
@@ -157,7 +159,7 @@ func (ix *indexer) get(ctx context.Context, call string, query url.Values) ([]by
 	maps.Copy(values, query)
 	values.Set("apikey", ix.key)
 	address.RawQuery = values.Encode()
-	return fetchRelease(ctx, "indexer", address.String(), maxFeedSize)
+	return fetchRelease(ctx, ix.network, "indexer", address.String(), maxFeedSize)
 }
 
 // ask has a Torznab endpoint do what function says.
@@ -184,7 +186,7 @@ func (ix *indexer) ask(ctx context.Context, function, query string) (*releaseFee
 // returns an error, and reports nothing, when rTorrent was not given the
 // release.
 func (a *application) grab(ctx context.Context, chatID int64, label string, result searchResult, options rtapi.DotTorrentWithOptions, fits func(size uint64) error) error {
-	link, data, err := result.fetch(ctx)
+	link, data, err := result.fetch(ctx, a.network)
 	if err != nil {
 		return err
 	}
@@ -201,11 +203,11 @@ func (a *application) grab(ctx context.Context, chatID int64, label string, resu
 }
 
 // fetch returns a release's magnet link, or else its .torrent file.
-func (r searchResult) fetch(ctx context.Context) (magnet string, torrent []byte, err error) {
+func (r searchResult) fetch(ctx context.Context, network http.RoundTripper) (magnet string, torrent []byte, err error) {
 	if strings.HasPrefix(r.Link, "magnet:") {
 		return r.Link, nil, nil
 	}
-	data, err := fetchRelease(ctx, hostOf(r.Link), r.Link, maxTorrentFileSize)
+	data, err := fetchRelease(ctx, network, hostOf(r.Link), r.Link, maxTorrentFileSize)
 	switch {
 	case err != nil:
 		return "", nil, err

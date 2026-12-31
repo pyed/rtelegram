@@ -155,7 +155,7 @@ func (windowsService) Execute(_ []string, requests <-chan svc.ChangeRequest, sta
 			case svc.Interrogate:
 				status <- request.CurrentStatus
 			case svc.Stop, svc.Shutdown:
-				status <- svc.Status{State: svc.StopPending}
+				status <- svc.Status{State: svc.StopPending, WaitHint: 10_000} // in milliseconds
 				cancel()
 				<-done
 				return false, 0

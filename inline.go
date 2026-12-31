@@ -4,7 +4,6 @@ import (
 	"context"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	telegram "github.com/go-telegram/bot"
@@ -33,7 +32,7 @@ const (
 // A typedList is the list of all torrents that answers what is typed, the newest
 // first, and what it knows of them.
 type typedList struct {
-	mu       sync.Mutex
+	mu       longLock
 	at       time.Time
 	fields   rtapi.Fields
 	trackers bool
@@ -55,7 +54,7 @@ func (a *application) answerTyped(ctx context.Context, query *models.InlineQuery
 	if query.ChatType != "private" && query.ChatType != "channel" {
 		a.findTyped(ctx, query, answer)
 	}
-	if _, err := a.bot.AnswerInlineQuery(ctx, answer); err != nil {
+	if _, err := a.bot.AnswerInlineQuery(toSay(ctx), answer); err != nil {
 		a.logger.Printf("[ERROR] Answer what is typed: %s", redact(a.token, err.Error()))
 	}
 }

@@ -454,7 +454,8 @@ type fakeTelegram struct {
 	photos                          []sentPhoto
 	edits                           []sentMessage
 	answers                         []callbackAnswer
-	forbidden                       map[int64]bool // chats that have blocked the bot
+	taps                            map[string][]string // what each was answered with, by its ID, when not nil
+	forbidden                       map[int64]bool      // chats that have blocked the bot
 	// failing are the chats sends to get 502.
 	failing  map[int64]bool
 	commands string // the command menu, as JSON
@@ -484,6 +485,9 @@ type fakeTelegram struct {
 	// clockAhead is how far ahead of this machine's clock Telegram's is, on a
 	// fakeNet.
 	clockAhead time.Duration
+	// shown is what each message is, by "CHAT MESSAGE", since Telegram refuses an
+	// edit that changes nothing.
+	shown map[string]string
 	// inline says that inline mode is on, and noSettings that Telegram does not
 	// let the bot change that. typed are the answers to inline queries.
 	inline, noSettings bool
@@ -528,6 +532,25 @@ func typedAnswerOf(request *http.Request) (typedAnswer, error) {
 // which Telegram refuses for a bot without inline mode.
 func switches(request *http.Request) bool {
 	return slices.ContainsFunc(slices.Concat(keyboard(request)...), func(button models.InlineKeyboardButton) bool { return button.SwitchInlineQueryCurrentChat != nil })
+}
+
+// wrongButtons says what Telegram refuses in a request's buttons, or "".
+func wrongButtons(request *http.Request) string {
+	buttons := slices.Concat(keyboard(request)...)
+	if len(buttons) > 100 {
+		return "reply markup is too long"
+	}
+	for _, button := range buttons {
+		switch data := button.CallbackData; {
+		case strings.TrimSpace(button.Text) == "":
+			return "text buttons are unallowed in the inline keyboard"
+		case button.CopyText != nil && (button.CopyText.Text == "" || telegramLength(button.CopyText.Text) > 256):
+			return "BUTTON_COPY_TEXT_INVALID"
+		case len(data) > 64 || !utf8.ValidString(data) || data == "" && button.CopyText == nil && button.SwitchInlineQueryCurrentChat == nil && button.URL == "":
+			return "BUTTON_DATA_INVALID"
+		}
+	}
+	return ""
 }
 
 type telegramReply struct {
@@ -607,6 +630,9 @@ func photo(request *http.Request, field, caption string) (sentPhoto, error) {
 	return sent, err
 }
 
+// firstPhoto is the ID of the first photo; those of messages are lower.
+const firstPhoto = 1_000_000
+
 type errorHTTPClient struct{ err error }
 
 func (c errorHTTPClient) Do(*http.Request) (*http.Response, error) { return nil, c.err }
@@ -629,10 +655,14 @@ func (f *fakeTelegram) Do(request *http.Request) (*http.Response, error) {
 		f.mu.Lock()
 		f.allowed = request.FormValue("allowed_updates")
 		f.mu.Unlock()
-		// Telegram holds the request until there is something to answer.
+		// Telegram holds the request until there is something to answer, or for
+		// as long as it is asked to.
+		seconds, _ := strconv.Atoi(request.FormValue("timeout"))
 		select {
 		case update := <-f.incoming:
 			return response(http.StatusOK, `{"ok":true,"result":[`+update+`]}`), nil
+		case <-time.After(time.Duration(seconds) * time.Second):
+			return response(http.StatusOK, `{"ok":true,"result":[]}`), nil
 		case <-request.Context().Done():
 			return nil, request.Context().Err()
 		}
@@ -660,6 +690,15 @@ func (f *fakeTelegram) Do(request *http.Request) (*http.Response, error) {
 	}
 	if !f.inline && switches(request) {
 		return response(http.StatusBadRequest, `{"ok":false,"error_code":400,"description":"Bad Request: BUTTON_TYPE_INVALID"}`), nil
+	}
+	if wrong := wrongButtons(request); wrong != "" {
+		return response(http.StatusBadRequest, `{"ok":false,"error_code":400,"description":"Bad Request: `+wrong+`"}`), nil
+	}
+	if (method == "sendMessage" || method == "editMessageText") && strings.TrimSpace(request.FormValue("text")) == "" {
+		return response(http.StatusBadRequest, `{"ok":false,"error_code":400,"description":"Bad Request: message text is empty"}`), nil
+	}
+	if method == "answerCallbackQuery" && telegramLength(request.FormValue("text")) > 200 {
+		return response(http.StatusBadRequest, `{"ok":false,"error_code":400,"description":"Bad Request: MESSAGE_TOO_LONG"}`), nil
 	}
 	var result string
 	switch method {
@@ -720,6 +759,7 @@ func (f *fakeTelegram) Do(request *http.Request) (*http.Response, error) {
 		f.threadIDs = append(f.threadIDs, threadID)
 		f.methods = append(f.methods, method)
 		messageID := len(f.chatIDs)
+		f.show(request, chatID, messageID)
 		if f.sent != nil {
 			f.sent <- sentMessage{chatID: chatID, messageID: messageID, threadID: threadID, text: request.FormValue("text"), code: code(request), buttons: keyboard(request),
 				silent: request.FormValue("disable_notification") == "true"}
@@ -731,8 +771,14 @@ func (f *fakeTelegram) Do(request *http.Request) (*http.Response, error) {
 		if len(utf16.Encode([]rune(request.FormValue("text")))) > maxTelegramMessage {
 			return response(http.StatusBadRequest, `{"ok":false,"error_code":400,"description":"Bad Request: MESSAGE_TOO_LONG"}`), nil
 		}
+		if messageID >= firstPhoto {
+			return response(http.StatusBadRequest, `{"ok":false,"error_code":400,"description":"Bad Request: there is no text in the message to edit"}`), nil
+		}
 		if description := f.editRefused[messageID]; description != "" {
 			return response(http.StatusBadRequest, fmt.Sprintf(`{"ok":false,"error_code":400,"description":%q}`, description)), nil
+		}
+		if !f.show(request, chatID, messageID) {
+			return response(http.StatusBadRequest, `{"ok":false,"error_code":400,"description":"Bad Request: message is not modified: specified new message content and reply markup are exactly the same as a current content and reply markup of the message"}`), nil
 		}
 		f.chatIDs = append(f.chatIDs, chatID)
 		f.methods = append(f.methods, method)
@@ -751,6 +797,10 @@ func (f *fakeTelegram) Do(request *http.Request) (*http.Response, error) {
 		result = "true"
 	case "answerCallbackQuery":
 		f.answers = append(f.answers, callbackAnswer{text: request.FormValue("text"), alert: request.FormValue("show_alert") == "true"})
+		if f.taps != nil {
+			id := request.FormValue("callback_query_id")
+			f.taps[id] = append(f.taps[id], request.FormValue("text"))
+		}
 		result = "true"
 	case "sendDocument":
 		chatID, _ := strconv.ParseInt(request.FormValue("chat_id"), 10, 64)
@@ -768,7 +818,7 @@ func (f *fakeTelegram) Do(request *http.Request) (*http.Response, error) {
 			return nil, err
 		}
 		f.documents = append(f.documents, sentDocument{chatID: chatID, filename: header.Filename, content: string(content)})
-		result = fmt.Sprintf(`{"message_id":1,"date":0,"chat":{"id":%d,"type":"private"}}`, chatID)
+		result = fmt.Sprintf(`{"message_id":%d,"date":0,"chat":{"id":%d,"type":"private"}}`, 2_000_000+len(f.documents), chatID)
 	case "sendPhoto", "editMessageMedia":
 		field, caption := "photo", request.FormValue("caption")
 		if method == "editMessageMedia" {
@@ -785,8 +835,11 @@ func (f *fakeTelegram) Do(request *http.Request) (*http.Response, error) {
 		if description := cmp.Or(f.refused[sent.chatID], f.editRefused[sent.messageID]); description != "" {
 			return response(http.StatusBadRequest, fmt.Sprintf(`{"ok":false,"error_code":400,"description":%q}`, description)), nil
 		}
+		if method == "sendPhoto" {
+			sent.messageID = firstPhoto + len(f.photos)
+		}
 		f.methods, f.photos = append(f.methods, method), append(f.photos, sent)
-		result = fmt.Sprintf(`{"message_id":1,"date":0,"chat":{"id":%d,"type":"private"}}`, sent.chatID)
+		result = fmt.Sprintf(`{"message_id":%d,"date":0,"chat":{"id":%d,"type":"private"}}`, sent.messageID, sent.chatID)
 	case "getMyCommands":
 		f.methods = append(f.methods, method)
 		result = cmp.Or(f.commands, "[]")
@@ -816,6 +869,19 @@ func (f *fakeTelegram) Do(request *http.Request) (*http.Response, error) {
 		return nil, fmt.Errorf("unexpected Telegram method %q", method)
 	}
 	return response(http.StatusOK, `{"ok":true,"result":`+result+`}`), nil
+}
+
+// show notes what a message is, and reports whether that is new.
+func (f *fakeTelegram) show(request *http.Request, chatID int64, messageID int) bool {
+	key, content := fmt.Sprint(chatID, messageID), request.FormValue("text")+"\x00"+request.FormValue("reply_markup")
+	if f.shown == nil {
+		f.shown = make(map[string]string)
+	}
+	if f.shown[key] == content {
+		return false
+	}
+	f.shown[key] = content
+	return true
 }
 
 func response(status int, body string) *http.Response {
@@ -1183,6 +1249,9 @@ func TestConfineDirectory(t *testing.T) {
 		{"/data", "/home/user/.ssh", ""},
 		{"relative", "movies", ""},
 		{"", "movies", ""},
+		{"/data", "ünï ✨", "/data/ünï ✨"},
+		{"/data", "two\nlines", ""},
+		{"/data", "/data/a\x7fb", ""},
 	}
 	for _, test := range tests {
 		got, err := confineDirectory(test.root, test.requested)

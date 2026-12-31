@@ -995,6 +995,168 @@ func TestRulesSeeWhatTheOnesBeforeDid(t *testing.T) {
 	}
 }
 
+// Trackers hear of each start and stop, and chats of what rules did, so rules
+// that undo each other do not go on with it all day.
+func TestRulesThatUndoEachOther(t *testing.T) {
+	bench := newRuleBench(t, seedingTorrents(2),
+		torrentRule{Name: "run", Action: bulkStart, Filter: `"seed 1"`},
+		torrentRule{Name: "halt", Action: bulkStop, Filter: `"seed 1"`, Muted: true},
+		torrentRule{Name: "other", Action: bulkStart, Filter: `"seed 2"`}, // which seeds all along
+	)
+	const started = "🤖 Rule run\nStarted 1 torrent.\n• seed 1"
+	const alone = "🤖 Rule halt\nIt leaves 1 torrent alone for a day, since the rule run undoes each time what it does. Change one of the two.\n• seed 1"
+	fight := func(when string) {
+		t.Helper()
+		for _, want := range []string{"", started, started, started + "\n\n" + alone} {
+			if sent := strings.Join(bench.check(), "\n\n"); sent != want {
+				t.Fatalf("%s: %q, want %q", when, sent, want)
+			}
+		}
+		if starts, stops := bench.rtorrent.countCalls("d.start"), bench.rtorrent.countCalls("d.stop"); starts != 3 || stops < 3 {
+			t.Fatalf("%s: %d starts and %d stops", when, starts, stops)
+		}
+		bench.called("")
+	}
+	peace := func(checks int) {
+		t.Helper()
+		for range checks {
+			if sent := bench.check(); len(sent) != 0 || bench.rtorrent.countCalls("d.start")+bench.rtorrent.countCalls("d.stop") != 0 {
+				t.Fatalf("a rule that was undone goes on: %q", sent)
+			}
+		}
+	}
+	fight("at first")
+	if text, _ := bench.app.renderRule(t.Context(), bench.rules()[1]); !strings.Contains(text, "\n\nIt leaves 1 torrent alone for a day, since something undoes each time what it does.") {
+		t.Errorf("card = %q", text)
+	}
+	if text, _ := bench.app.renderRule(t.Context(), bench.rules()[0]); strings.Contains(text, "alone") {
+		t.Errorf("card of the other = %q", text)
+	}
+	peace(int(oneDay/rulesInterval) - 1)
+	fight("a day later")
+	peace(2)
+
+	// Changing one of the two settles it at once.
+	settle := func(change func(*torrentRule)) {
+		t.Helper()
+		bench.app.state.change(func(data *stateData) { change(&data.Rules[0]) })
+		if sent := bench.check(); len(sent) != 0 || bench.rtorrent.countCalls("d.stop") != 1 {
+			t.Fatalf("with the other changed = %q, %d stops", sent, bench.rtorrent.countCalls("d.stop"))
+		}
+		bench.called("")
+		peace(3)
+	}
+	settle(func(rule *torrentRule) { rule.Filter = "nothing" })
+
+	// Changed back, they go on. Now the other one did it first.
+	bench.app.state.change(func(data *stateData) { data.Rules[0].Filter = `"seed 1"` })
+	const alone2 = "🤖 Rule run\nIt leaves 1 torrent alone for a day, since the rule halt undoes each time what it does. Change one of the two.\n• seed 1"
+	for i, want := range []string{started, started, started, alone2} {
+		if sent := strings.Join(bench.check(), "\n\n"); sent != want {
+			t.Fatalf("check %d with it changed back: %q, want %q", i, sent, want)
+		}
+	}
+	bench.called("")
+	peace(3)
+	bench.rtorrent.set(func(f *fakeRtorrent) { f.torrents[0].State = rtapi.Seeding })
+	settle(func(rule *torrentRule) { rule.Paused = true })
+
+	// While rules are at work, a card does not wait for them.
+	bench.app.bulkMu.Lock()
+	defer bench.app.bulkMu.Unlock()
+	card := make(chan string, 1)
+	go func() {
+		text, _ := bench.app.renderRule(context.Background(), bench.rules()[1])
+		card <- text
+	}()
+	select {
+	case text := <-card:
+		if !strings.Contains(text, "Rule halt") {
+			t.Errorf("card = %q", text)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("a card waits for the rules")
+	}
+}
+
+// Rules cannot see what else undoes them.
+func TestRulesThatAreUndone(t *testing.T) {
+	bench := newRuleBench(t, seedingTorrents(3),
+		torrentRule{Name: "run", Action: bulkStart, Filter: "is:complete"},
+		torrentRule{Name: "tv", Action: bulkLabel, Label: "tv", Filter: `"seed 3"`},
+		torrentRule{Name: "music", Action: bulkLabel, Label: "music", Filter: `"seed 3"`},
+		torrentRule{Name: "books", Action: bulkLabel, Label: "books", Filter: `"seed 3"`},
+	)
+	halt := func(names ...string) {
+		bench.rtorrent.set(func(f *fakeRtorrent) {
+			for _, torrent := range f.torrents {
+				if slices.Contains(names, torrent.Name) {
+					torrent.State = rtapi.Complete
+				}
+			}
+		})
+	}
+	of := func(rule string, sent []string) (own []string) {
+		for _, text := range sent {
+			if text, ok := strings.CutPrefix(text, "🤖 Rule "+rule+"\n"); ok {
+				own = append(own, text)
+			}
+		}
+		return own
+	}
+	var labels []string
+	for range maxRedos {
+		halt("seed 1", "seed 2")
+		sent := bench.check()
+		if got := of("run", sent); len(got) != 1 || got[0] != "Started 2 torrents.\n• seed 1\n• seed 2" {
+			t.Fatalf("run = %q", got)
+		}
+		labels = append(labels, sent...)
+	}
+	if len(of("tv", labels)) != maxRedos || len(of("music", labels)) != maxRedos || len(of("books", labels)) != maxRedos {
+		t.Fatalf("labels = %q", labels)
+	}
+	halt("seed 1", "seed 2")
+	sent := bench.check()
+	if got := of("run", sent); len(got) != 1 ||
+		got[0] != "It leaves 2 torrents alone for a day, since something undoes each time what it does, such as a ratio group of rTorrent's or another program.\n• seed 1\n• seed 2" {
+		t.Errorf("run = %q", got)
+	}
+	if got := of("tv", sent); len(got) != 1 || got[0] != "It leaves 1 torrent alone for a day, since the rules books, music undo each time what it does. Change one of them.\n• seed 3" {
+		t.Errorf("tv = %q", got)
+	}
+	// Another torrent is another matter.
+	halt("seed 3")
+	if got := of("run", bench.check()); len(got) != 1 || got[0] != "Started 1 torrent.\n• seed 3" {
+		t.Errorf("run = %q", got)
+	}
+}
+
+// A torrent that somebody stops every other hour is started every time, and
+// one that does not start is not undone.
+func TestRulesGoOnWithWhatIsNotUndoneEachTime(t *testing.T) {
+	bench := newRuleBench(t, seedingTorrents(2), torrentRule{Name: "run", Action: bulkStart, Filter: "is:complete"})
+	bench.rtorrent.set(func(f *fakeRtorrent) {
+		f.torrents[1].State, f.torrents[1].Directory, f.torrents[1].Path = rtapi.Complete, "/gone/away", "/gone/away/seed 2"
+		f.missing = map[string]bool{"/gone/away": true}
+	})
+	for hour := range 12 {
+		if hour%2 == 0 {
+			bench.rtorrent.set(func(f *fakeRtorrent) { f.torrents[0].State = rtapi.Complete })
+		}
+		for quarter := range 4 {
+			sent := strings.Join(bench.check(), "\n\n")
+			if hour%2 != 0 || quarter != 0 {
+				if sent != "" {
+					t.Fatalf("hour %d, check %d = %q", hour, quarter, sent)
+				}
+			} else if !strings.Contains(sent, "Started 1 torrent.\n• seed 1") {
+				t.Fatalf("hour %d = %q", hour, sent)
+			}
+		}
+	}
+}
+
 // What a rule did waits while Telegram cannot be reached, and follows a chat
 // that moves.
 func TestRuleMessagesWaitAndFollowTheirChat(t *testing.T) {

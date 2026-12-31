@@ -145,8 +145,8 @@ func TestStartingSaysWhatDoesNotRun(t *testing.T) {
 	if answer := lastAnswer(t, telegramFake); !answer.alert || answer.text != "It did not start: "+unmounted {
 		t.Errorf("▶ Start on a card = %+v", answer)
 	}
-	if edit := lastEdit(t, telegramFake); !hasButton(edit.buttons, "▶ Start") || hasButton(edit.buttons, "📣 Announce") {
-		t.Errorf("its buttons = %v", buttonTexts(edit.buttons))
+	if edit := lastEdit(t, telegramFake); edit.messageID == card.messageID || !hasButton(card.buttons, "▶ Start") || hasButton(card.buttons, "📣 Announce") {
+		t.Errorf("its buttons = %v, and then %v", buttonTexts(card.buttons), buttonTexts(edit.buttons))
 	}
 	rtorrentFake.set(func(f *fakeRtorrent) { f.missing = nil })
 	press(app, master, card.messageID, "a:start")

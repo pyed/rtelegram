@@ -609,7 +609,7 @@ func (a *application) watchLimits(ctx context.Context) {
 // rTorrent, which puts back the limits in rtorrent.rc, they are applied again.
 func (a *application) checkLimits(ctx context.Context, now time.Time) {
 	text := ""
-	if err := a.settleLimits(ctx, now, nil); err != nil {
+	if err := a.settleLimits(ctx, now, nil); err != nil && ctx.Err() == nil {
 		if text = err.Error(); text != a.limitError {
 			a.logger.Printf("[ERROR] speed limits: %s", text)
 		}

@@ -26,7 +26,7 @@ is done. It shows and changes your torrents with buttons, and it can also:
   few hours.
 
 It is made for libraries of thousands of torrents, on a server or a NAS, and is
-tested with rTorrent 0.9.8 and 0.16.
+tested with rTorrent 0.9.8, 0.16.12, and the newest.
 
 ## Install
 
@@ -57,6 +57,12 @@ instead.
    # Or loopback TCP.
    network.scgi.open_port = 127.0.0.1:5000
    ```
+
+   Of rTorrent 0.16, run 0.16.19 or newer. Up to 0.16.12 it can freeze when a
+   tracker answers, until somebody restarts it, and up to 0.16.18 crash when a
+   torrent is removed while it runs. 0.9.8 does neither. When a newer one ends
+   with `Command "…" does not exist`, your `rtorrent.rc` has the old name of a
+   command: replace it, or start rTorrent with `-D`.
 
    If rTorrent is only reachable through a web server's XML-RPC endpoint, as
    on many seedboxes and with ruTorrent or Transdroid, use that URL instead:
@@ -100,6 +106,10 @@ rtelegram checks that it can reach Telegram and rTorrent, saves the settings
 read, and registers a service that runs `rtelegram -config FILE` and restarts
 it if it stops. It prints where the settings and logs are, and how to restart
 the service after editing the settings.
+
+Told to stop, as for an update, the bot takes up to 7 seconds to finish what it
+was asked for and to answer. What you send it while it is away it does once it is
+back, for up to a day, and nothing twice.
 
 | System | Run as yourself | Run with `sudo` |
 |---|---|---|
@@ -156,8 +166,9 @@ Paths you give the bot, such as `d=/downloads/tv`, are always rTorrent's.
 Send `/doctor`. The bot looks at what it depends on, and says what is wrong and
 what to do about it:
 
-- whether rTorrent answers, how fast, and why not; whether it keeps its torrents
-  across restarts; and whether its clock is right
+- whether rTorrent answers, how fast, and why not; whether its version is known
+  to freeze or crash; whether it keeps its torrents across restarts; and whether
+  its clock is right
 - whether peers can connect to rTorrent, or its port seems closed
 - free disk space, torrents whose data is missing, and other errors
 - whether [links to files](#links-to-files-of-any-size) lead to the bot, if they
@@ -634,6 +645,10 @@ it. It moves each torrent once: one that you, or another rule, take elsewhere
 afterwards stays there. What cannot move it tells you once, and it tries again
 after an hour, and then less and less often.
 
+When something undoes each time what a rule does to a torrent, such as another
+rule, a ratio group in `rtorrent.rc`, or another program, the rule leaves that
+torrent alone for a day after the third time, and tells you.
+
 No rule touches a torrent that rTorrent is checking, and one that starts
 torrents leaves those that rTorrent stopped for an error, such as a full disk
 or missing data. Errors come and go with tracker outages, so to remove what a
@@ -903,10 +918,10 @@ about. Each is a button to turn on or off:
   downloads when a disk is all but full, and does not start them again; once
   there is space, the bot says which, with a button that starts them.
 - **rTorrent down or restarted**: when rTorrent has not answered for a minute,
-  when it answers again and after how long, and when it restarted, which the
-  bot tells from its process ID, or, in a container where a restarted
-  rTorrent can get the ID it had, from its session totals starting over,
-  even between two checks. The bot starts
+  and whether it may have frozen, as some versions do; when it answers again and
+  after how long; and when it restarted, which the bot tells from its process
+  ID, or, in a container where a restarted rTorrent can get the ID it had, from
+  its session totals starting over, even between two checks. The bot starts
   while rTorrent is down, as after a reboot that starts rTorrent later, so it
   can say so.
 

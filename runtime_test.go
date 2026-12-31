@@ -5,9 +5,13 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"fmt"
 	"io"
+	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -314,5 +318,46 @@ func TestFilesAreSentFromDisk(t *testing.T) {
 	request, _ := http.NewRequestWithContext(ctx, http.MethodPost, server.URL, strings.NewReader("something else"))
 	if response, err := client.Do(request); err == nil || tries != 2 {
 		t.Errorf("a request without the file got %+v", response)
+	}
+}
+
+// What Telegram did not take, or did not answer, is told in plain words, and in
+// the library's only in the log.
+func TestTelegramErrorsReadPlainly(t *testing.T) {
+	const token = "123:SECRET"
+	refuse := func(code int, description string) *http.Response {
+		return response(code, fmt.Sprintf(`{"ok":false,"error_code":%d,"description":%q}`, code, description))
+	}
+	at := &net.TCPAddr{IP: net.IPv4(192, 0, 2, 10), Port: 443}
+	for _, test := range []struct {
+		answer *http.Response
+		err    error
+		want   string
+	}{
+		{refuse(400, "Bad Request: message to edit not found"), nil, "Telegram refused: message to edit not found"},
+		{refuse(403, "Forbidden: bot was blocked by the user"), nil, "Telegram refused: bot was blocked by the user"},
+		{refuse(400, "PEER_ID_INVALID"), nil, "Telegram refused: PEER_ID_INVALID"},
+		{refuse(502, "Bad Gateway"), nil, "Telegram refused: Bad Gateway"},
+		{response(502, "<html>"+token+"</html>"), nil, "Telegram is not answering: something else does, which makes no sense"},
+		{nil, &net.OpError{Op: "dial", Net: "tcp", Addr: at, Err: errors.New("connection refused")}, "Telegram is not answering: connection refused"},
+		{nil, &net.OpError{Op: "proxyconnect", Net: "tcp", Err: &net.OpError{Op: "dial", Net: "tcp", Addr: at, Err: errors.New("no route")}}, "Telegram is not answering: no route"},
+		{nil, context.DeadlineExceeded, "Telegram is not answering: it took too long"},
+		{nil, errors.New("bad https://api.telegram.org/bot" + token), "Telegram is not answering: bad https://api.telegram.org/bot[REDACTED]"},
+	} {
+		var logs bytes.Buffer
+		client := httpDoerFunc(func(*http.Request) (*http.Response, error) {
+			if test.err != nil {
+				return nil, &url.Error{Op: "Post", URL: "https://api.telegram.org/bot" + token, Err: test.err}
+			}
+			return test.answer, nil
+		})
+		app := &application{bot: newTestBot(t, client, token), logger: log.New(&logs, "", 0), token: token}
+		err := app.edit(context.Background(), 111, 1, "text")
+		if err == nil || plainError(err) != test.want || plainError(fmt.Errorf("edit: %w", err)) != test.want {
+			t.Errorf("%v = %q, want %q", err, plainError(err), test.want)
+		}
+		if strings.Contains(logs.String(), token) || !strings.Contains(logs.String(), "[ERROR] Edit: "+err.Error()+"\n") {
+			t.Errorf("log = %q, of %q", logs.String(), err)
+		}
 	}
 }

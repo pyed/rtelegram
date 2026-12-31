@@ -1246,6 +1246,8 @@ func TestStoppingToReadNow(t *testing.T) {
 	// The bot ends while it reads.
 	ctx, cancel := context.WithCancel(context.Background())
 	stop = cancel
+	ctx, end := withLifetimes(ctx)
+	defer end()
 	torrents, err := b.app.selected(ctx, []string{second}, false)
 	if err == nil {
 		err = b.app.readNow(ctx, 111, torrents)

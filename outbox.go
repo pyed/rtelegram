@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"slices"
-	"sync"
 	"time"
 
 	telegram "github.com/go-telegram/bot"
@@ -47,7 +46,7 @@ func (n notice) equal(other notice) bool {
 }
 
 type outbox struct {
-	mu      sync.Mutex
+	mu      longLock
 	waiting []notice // oldest first
 	// retryAt is when to try again after a failure, and delay how long the
 	// wait until then was.

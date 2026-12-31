@@ -298,7 +298,7 @@ func (a *application) digestErrors(ctx context.Context, errored rtapi.Torrents) 
 	if len(errored) == 0 {
 		return ""
 	}
-	if err := a.rtorrent.TrackersContext(ctx, errored); err != nil {
+	if err := a.rtorrent.TrackersContext(ctx, errored); err != nil && ctx.Err() == nil {
 		a.logger.Printf("[ERROR] digest trackers: %s", err)
 	}
 	return "\nErrors:" + errorGroups(errored)

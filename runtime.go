@@ -124,13 +124,16 @@ const chatQueueSize = 64
 // What is typed after the bot's name belongs to no chat the bot knows, and is
 // answered beside all else.
 func (a *application) dispatch(ctx context.Context, update *models.Update) {
+	if ctx.Err() != nil {
+		return // the next life of the bot gets it again
+	}
 	if update != nil && update.InlineQuery != nil {
-		a.launch(ctx, func(ctx context.Context) { a.handle(ctx, update) })
+		a.launch(asAsked(ctx), func(ctx context.Context) { a.take(ctx, update) })
 		return
 	}
 	chatID, from := updateOrigin(update)
 	if !a.masters.authorized(from) {
-		a.guard("a stranger's message", func() { a.handle(ctx, update) })
+		a.guard("a stranger's message", func() { a.take(ctx, update) })
 		return
 	}
 	a.queuesMu.Lock()
@@ -150,28 +153,51 @@ func (a *application) dispatch(ctx context.Context, update *models.Update) {
 	}
 }
 
-// serveChat handles a chat's updates, one at a time, until ctx ends. When a
-// message takes a while, the chat shows the bot typing.
+// take handles an update, and remembers that it did.
+func (a *application) take(ctx context.Context, update *models.Update) {
+	if update != nil {
+		now := a.clock()
+		a.state.change(func(data *stateData) { data.Taken.follow(takenUpdate{botID(a.token), update.ID, now}) })
+	}
+	a.handle(ctx, update)
+}
+
+// serveChat handles a chat's updates, one at a time, until ctx ends, and then
+// those that came before that.
 func (a *application) serveChat(ctx context.Context, queue <-chan *models.Update) {
+	asked := asAsked(ctx)
 	for {
 		select {
-		case <-ctx.Done():
-			return
 		case update := <-queue:
-			if update.Message == nil {
-				if !a.guard("a button", func() { a.handle(ctx, update) }) && update.CallbackQuery != nil {
-					a.answer(ctx, update.CallbackQuery, "Something went wrong inside rtelegram. Its log says more.", true)
+			a.serve(asked, update)
+		case <-ctx.Done():
+			for {
+				select {
+				case update := <-queue:
+					a.serve(asked, update)
+				default:
+					return
 				}
-				continue
-			}
-			ctx := context.WithValue(ctx, messageThreadIDKey{}, update.Message.MessageThreadID)
-			done := a.typing(ctx, update.Message.Chat.ID)
-			finished := a.guard("a message", func() { a.handle(ctx, update) })
-			done()
-			if !finished {
-				a.send(ctx, update.Message.Chat.ID, "Something went wrong inside rtelegram, so this was not done, or not completely. Its log says more.")
 			}
 		}
+	}
+}
+
+// serve handles an update of a chat's. When a message takes a while, the chat
+// shows the bot typing.
+func (a *application) serve(ctx context.Context, update *models.Update) {
+	if update.Message == nil {
+		if !a.guard("a button", func() { a.take(ctx, update) }) && update.CallbackQuery != nil {
+			a.answer(ctx, update.CallbackQuery, "Something went wrong inside rtelegram. Its log says more.", true)
+		}
+		return
+	}
+	ctx = context.WithValue(ctx, messageThreadIDKey{}, update.Message.MessageThreadID)
+	done := a.typing(ctx, update.Message.Chat.ID)
+	finished := a.guard("a message", func() { a.take(ctx, update) })
+	done()
+	if !finished {
+		a.send(ctx, update.Message.Chat.ID, "Something went wrong inside rtelegram, so this was not done, or not completely. Its log says more.")
 	}
 }
 
@@ -279,6 +305,7 @@ func (a *application) send(ctx context.Context, chatID int64, text string) (int,
 // sendText is send that also returns the chat the text went to, which is
 // not chatID once a group has become a supergroup.
 func (a *application) sendText(ctx context.Context, chatID int64, text string) (int64, int, error) {
+	ctx = toSay(ctx)
 	chunks := chunkMessage(text)
 	if len(chunks) == 0 {
 		return chatID, 0, errors.New("refusing to send an empty message")
@@ -333,18 +360,31 @@ func (a *application) sendFile(ctx context.Context, chatID int64, text string) (
 }
 
 // telegramError is a failed Telegram request, with the bot token kept out of
-// its text. It unwraps to the library's error, so that failures can be told
-// apart.
+// its texts: the library's, for the log, and a plain one, for chats. It unwraps
+// to the library's error, so that failures can be told apart.
 type telegramError struct {
-	text string
-	err  error
+	text, plain string
+	err         error
 }
 
 func (e *telegramError) Error() string { return e.text }
 func (e *telegramError) Unwrap() error { return e.err }
 
+// telegramSays finds what Telegram says is wrong in the library's errors, such
+// as "bad request, Bad Request: message to edit not found".
+var telegramSays = regexp.MustCompile(`^(?:[a-z ]+[,:] |error response from telegram for method \w+, \d+ )(?:[A-Z][A-Za-z ]+: )?(.+)$`)
+
 func (a *application) redactError(err error) error {
-	return &telegramError{redact(a.token, err.Error()), err}
+	text := redact(a.token, err.Error())
+	plain := text
+	if errors.As(err, new(*url.Error)) {
+		plain = "Telegram is not answering: " + redact(a.token, withoutAddress(err))
+	} else if strings.HasPrefix(text, "error decode response body") {
+		plain = "Telegram is not answering: something else does, which makes no sense"
+	} else if said := telegramSays.FindStringSubmatch(text); said != nil {
+		plain = "Telegram refused: " + said[1]
+	}
+	return &telegramError{text, plain, err}
 }
 
 // post makes request, which posts in a chat: the chat it is given, in the
@@ -546,6 +586,7 @@ func (a *application) edit(ctx context.Context, chatID int64, messageID int, tex
 	if messageID == 0 || text == "" || telegramLength(text) > maxTelegramMessage {
 		return errors.New("message cannot be edited")
 	}
+	ctx = toSay(ctx)
 	_, err := a.bot.EditMessageText(ctx, &telegram.EditMessageTextParams{
 		ChatID:             chatID,
 		MessageID:          messageID,
@@ -554,9 +595,9 @@ func (a *application) edit(ctx context.Context, chatID int64, messageID int, tex
 		LinkPreviewOptions: &models.LinkPreviewOptions{IsDisabled: telegram.True()},
 	})
 	if err != nil {
-		clean := redact(a.token, err.Error())
-		a.logger.Printf("[ERROR] Edit: %s", clean)
-		return errors.New(clean)
+		err = a.redactError(err)
+		a.logger.Printf("[ERROR] Edit: %s", err)
+		return err
 	}
 	return nil
 }

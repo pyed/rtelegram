@@ -10,7 +10,9 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	telegram "github.com/go-telegram/bot"
@@ -63,7 +65,14 @@ func TestAChatOutlivesABug(t *testing.T) {
 		cancel()
 		app.wg.Wait()
 	}()
-	app.now = func() time.Time { panic("the clock is broken") }
+	var broken atomic.Int32
+	broken.Store(2)
+	app.now = func() time.Time {
+		if broken.Add(-1) >= 0 {
+			panic("the clock is broken")
+		}
+		return time.Now()
+	}
 	from, chat := models.User{ID: master}, models.Chat{ID: 111, Type: models.ChatTypePrivate}
 	app.dispatch(ctx, &models.Update{Message: &models.Message{From: &from, Chat: chat, Text: "digest"}})
 	if got := nextSent(t, telegramFake).text; !strings.HasPrefix(got, "Something went wrong inside rtelegram, so this was not done") {
@@ -222,4 +231,103 @@ func TestABugAnsweringAStrangerIsHeld(t *testing.T) {
 	if !strings.Contains(logs.String(), "[ERROR] a stranger's message met a bug in rtelegram") {
 		t.Errorf("logged %q", logs.String())
 	}
+}
+
+// A longLock is for one at a time, like any lock, and whoever waits for it does
+// not hold up the time of a test.
+func TestLongLock(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var lock longLock
+		if !lock.TryLock() || lock.TryLock() {
+			t.Fatal("a free lock was refused, or one that is held was given")
+		}
+		lock.Unlock()
+		began, inside := time.Now(), 0
+		var waiting sync.WaitGroup
+		for range 5 {
+			waiting.Go(func() {
+				lock.Lock()
+				defer lock.Unlock()
+				if inside++; inside != 1 {
+					t.Errorf("%d have the lock", inside)
+				}
+				time.Sleep(time.Hour)
+				inside--
+			})
+		}
+		waiting.Wait()
+		if took := time.Since(began); took != 5*time.Hour {
+			t.Errorf("five who need it for an hour each took %s", took)
+		}
+		defer func() {
+			if recover() == nil {
+				t.Error("a lock that nobody has was given back")
+			}
+		}()
+		lock.Unlock()
+	})
+}
+
+// How long things last once the bot is told to stop.
+func TestLifetimes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		type key struct{}
+		run, stop := context.WithCancel(context.Background())
+		run, end := withLifetimes(run)
+		ctx := context.WithValue(run, key{}, "kept")
+		asked, saying := asAsked(ctx), toSay(ctx)
+		own, sayingOfAsked := asOwn(asked), toSay(asked)
+		derived, cancel := context.WithCancel(asked)
+		defer cancel()
+		alive := func() string {
+			synctest.Wait()
+			var ends strings.Builder
+			for i, ctx := range []context.Context{ctx, own, asked, derived, saying, sayingOfAsked} {
+				if ctx.Err() == nil {
+					ends.WriteByte("rOaDsS"[i])
+				} else if ctx.Err() != context.Canceled {
+					t.Errorf("%d ended with %v", i, ctx.Err())
+				}
+				if ctx.Value(key{}) != "kept" {
+					t.Errorf("%d lost its values", i)
+				}
+			}
+			return ends.String()
+		}
+		time.Sleep(time.Hour)
+		if got := alive(); got != "rOaDsS" {
+			t.Errorf("while it runs, only %s last", got)
+		}
+		stop()
+		if got := alive(); got != "aDsS" {
+			t.Errorf("told to stop, %s last", got)
+		}
+		time.Sleep(askedGrace - time.Millisecond)
+		if got := alive(); got != "aDsS" {
+			t.Errorf("before the grace is over, %s last", got)
+		}
+		time.Sleep(time.Millisecond)
+		if got := alive(); got != "sS" {
+			t.Errorf("after it, %s last", got)
+		}
+		time.Sleep(sayGrace)
+		if got := alive(); got != "" {
+			t.Errorf("in the end, %s last", got)
+		}
+		end()
+
+		// A bot that ends before that leaves nothing behind.
+		run, stop = context.WithCancel(context.Background())
+		run, end = withLifetimes(run)
+		asked, saying = asAsked(run), toSay(run)
+		end()
+		if asked.Err() == nil || saying.Err() == nil || run.Err() != nil {
+			t.Errorf("after the end: %v, %v, %v", asked.Err(), saying.Err(), run.Err())
+		}
+		stop()
+		// Without lifetimes, a context stays what it is.
+		if ctx := context.Background(); asOwn(ctx) != ctx || asAsked(ctx) != ctx || toSay(ctx) != ctx {
+			t.Error("a context without lifetimes changes")
+		}
+	})
 }

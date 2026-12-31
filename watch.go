@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"regexp"
 	"slices"
@@ -327,7 +328,7 @@ func (a *application) releases(ctx context.Context, rule watchRule) ([]searchRes
 	feed, words := rule.source()
 	switch {
 	case feed != "":
-		return readFeed(ctx, feed)
+		return readFeed(ctx, a.network, feed)
 	case a.indexer == nil:
 		return nil, errNoIndexer
 	}
@@ -370,7 +371,7 @@ func (a *application) setWatch(ctx context.Context, chatID int64, name string, t
 			return
 		}
 		if err == nil {
-			err = rule.try(ctx, results)
+			err = rule.try(ctx, a.network, results)
 		}
 		if err != nil {
 			a.send(ctx, chatID, "watch: "+plainError(err))
@@ -440,7 +441,7 @@ func (rule watchRule) findsAs(other watchRule) bool {
 
 // try returns why the releases of a rule's feed cannot be added, going by one
 // of them: trackers also have feeds for people, whose links lead to web pages.
-func (rule watchRule) try(ctx context.Context, results []searchResult) error {
+func (rule watchRule) try(ctx context.Context, network http.RoundTripper, results []searchResult) error {
 	feed, _ := rule.source()
 	if feed == "" || len(results) == 0 {
 		return nil
@@ -449,7 +450,7 @@ func (rule watchRule) try(ctx context.Context, results []searchResult) error {
 	if wanted := rule.wanted(results); len(wanted) > 0 {
 		one = wanted[0]
 	}
-	magnet, data, err := one.fetch(ctx)
+	magnet, data, err := one.fetch(ctx, network)
 	if err == nil && magnet == "" {
 		_, err = torrentInfoHash(data)
 	}
@@ -758,7 +759,9 @@ func (a *application) checkWatches(ctx context.Context) {
 		// While rTorrent is down the releases wait, rather than use up their
 		// tries.
 		if _, err := a.rtorrent.GetVersionContext(ctx); err != nil {
-			a.logger.Printf("[ERROR] watch %s: %s found, but rTorrent is not answering: %s", rule.Name, plural(len(fresh), "release"), err)
+			if ctx.Err() == nil {
+				a.logger.Printf("[ERROR] watch %s: %s found, but rTorrent is not answering: %s", rule.Name, plural(len(fresh), "release"), err)
+			}
 			return
 		}
 		ruleCtx := ctx

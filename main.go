@@ -122,10 +122,11 @@ type application struct {
 	masters       principals
 	watchInterval time.Duration
 	stallAfter    time.Duration
-	lowDisk       uint64           // warn below this many free bytes; 0 disables
-	now           func() time.Time // the clock; nil means time.Now
-	indexer       *indexer         // nil without -indexer-url
-	links         *links           // nil without -link-url
+	lowDisk       uint64            // warn below this many free bytes; 0 disables
+	now           func() time.Time  // the clock; nil means time.Now
+	network       http.RoundTripper // carries what releases are fetched with; nil is the real one
+	indexer       *indexer          // nil without -indexer-url
+	links         *links            // nil without -link-url
 	feedInterval  time.Duration
 	// dataRoot is read through dataRootPath, since it may be set while the
 	// bot runs, and dataRootWhy says why it is that; dataRootMu guards them.
@@ -178,17 +179,17 @@ type application struct {
 	// trafficCounted and trafficSaved are when traffic was last counted, and
 	// saved, trafficUnsaved whether it has grown since, and transfers each
 	// torrent's totals at the last look; trafficMu guards them.
-	trafficMu      sync.Mutex
+	trafficMu      longLock
 	trafficCounted time.Time
 	trafficSaved   time.Time
 	trafficUnsaved bool
 	transfers      map[string]rtapi.Transfer
 	// uploadMu sends files one at a time, and bulkMu does bulk actions so,
 	// rules' included.
-	uploadMu sync.Mutex
-	bulkMu   sync.Mutex
+	uploadMu longLock
+	bulkMu   longLock
 	// leftoversMu lets one /leftovers look at a time.
-	leftoversMu sync.Mutex
+	leftoversMu longLock
 	// typed answers what is typed after the bot's name.
 	typed typedList
 	// ruleMemories are what the checks keep of each rule, and rulesPID and
@@ -208,7 +209,7 @@ type application struct {
 	// were told to be empty ("" is the data root), and the hash of a torrent
 	// about which rTorrent did not answer. scrubNow is what is being read, and
 	// scrubErrors are the failures lately.
-	scrubMu     sync.Mutex
+	scrubMu     longLock
 	shareRead   dayShare
 	damageTold  time.Time
 	scrubTold   map[string]bool
@@ -220,10 +221,10 @@ type application struct {
 	// rest waits between such reads; nil is waitFor.
 	rest func(ctx context.Context, duration time.Duration) bool
 	// statusMu keeps status messages from changing while they are updated.
-	statusMu sync.Mutex
+	statusMu longLock
 	// limitMu keeps changes of the speed limits from crossing; limitError is the
 	// last error that checking them logged, which it does not repeat.
-	limitMu    sync.Mutex
+	limitMu    longLock
 	limitError string
 	ignored    map[int64]struct{}
 	wg         sync.WaitGroup
@@ -235,13 +236,27 @@ func main() {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	context.AfterFunc(ctx, stop) // so that a second Ctrl+C does not wait for anything
 	if err := run(ctx, os.Args[1:], os.Getenv, os.Stdout, os.Stderr); err != nil {
 		fmt.Fprintln(os.Stderr, "rtelegram:", err)
 		os.Exit(1)
 	}
 }
 
+// A world is what the bot runs in, besides its settings. The zero value is the
+// real one, and tests make their own.
+type world struct {
+	network http.RoundTripper // carries the requests to HTTP addresses
+	listen  listening         // opens the port that links to files lead to
+	// before sees the bot before it starts.
+	before func(*application)
+}
+
 func run(ctx context.Context, args []string, getenv func(string) string, stdout, stderr io.Writer) error {
+	return runIn(ctx, world{}, args, getenv, stdout, stderr)
+}
+
+func runIn(ctx context.Context, world world, args []string, getenv func(string) string, stdout, stderr io.Writer) error {
 	cfg, err := parseConfig(args, getenv, stderr)
 	if errors.Is(err, flag.ErrHelp) {
 		return nil
@@ -282,7 +297,7 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 	}
 
 	telegramClock := new(serverClock)
-	httpClient := boundedClient{client: &http.Client{}, request: telegramTimeout, upload: uploadTimeout}
+	httpClient := boundedClient{client: &http.Client{Transport: world.network}, request: telegramTimeout, upload: uploadTimeout}
 	forTelegram := httpClient
 	forTelegram.clock = telegramClock
 	var app *application
@@ -291,6 +306,7 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 		telegram.WithHTTPClient(60*time.Second, fileSender{forTelegram}),
 		telegram.WithAllowedUpdates(telegram.AllowedUpdates{models.AllowedUpdateMessage, models.AllowedUpdateCallbackQuery, models.AllowedUpdateInlineQuery}),
 		telegram.WithNotAsyncHandlers(),
+		telegram.WithInitialOffset(appState.data.Taken.last(botID(cfg.token), time.Now())),
 		telegram.WithErrorsHandler(func(err error) { app.telegramFailed(err) }),
 		telegram.WithDefaultHandler(func(handlerCtx context.Context, _ *telegram.Bot, update *models.Update) {
 			app.dispatch(handlerCtx, update)
@@ -307,11 +323,13 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 		return fmt.Errorf("rTorrent: %w", err)
 	}
 	rtorrent.MaxResponseSize = cfg.maxResponseMiB << 20
+	rtorrent.HTTPClient = httpClient.client
 
 	app = &application{
 		bot:             b,
 		rtorrent:        rtorrent,
 		httpClient:      httpClient,
+		network:         world.network,
 		logger:          logger,
 		token:           cfg.token,
 		masters:         cfg.masters,
@@ -333,9 +351,14 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 	}
 	if cfg.indexerURL != "" {
 		app.indexer = newIndexer(cfg.indexerURL, cfg.indexerKey)
+		app.indexer.network = world.network
 	}
 	if cfg.linkURL != "" && !cfg.doctor { // only a bot that runs answers them
 		app.links = newLinks(cfg.linkURL, cfg.linkListen)
+		app.links.open = world.listen
+	}
+	if world.before != nil {
+		world.before(app)
 	}
 	if cfg.doctor {
 		return app.runDoctor(ctx, cfg, stdout)
@@ -363,6 +386,8 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 	}
 	ctx, stop := context.WithCancel(ctx)
 	defer stop()
+	ctx, end := withLifetimes(ctx)
+	defer end()
 	if dataRootPending {
 		app.launch(ctx, func(ctx context.Context) { app.resolveDataRoot(ctx, cfg, dataRootRetry) })
 	}
@@ -397,12 +422,20 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 		app.launch(ctx, app.registerCommands)
 		b.Start(ctx)
 	}
-	stop()
-	app.wg.Wait()
-	// Save what was counted since the last save, such as traffic.
-	if err := appState.update(func(*stateData) {}); err != nil {
-		logger.Printf("[ERROR] save state: %s", err)
+	if ctx.Err() != nil {
+		logger.Printf("[INFO] Told to stop")
 	}
+	stop()
+	// Save what was counted since the last save, such as traffic: at once, since
+	// whoever stops the bot may not wait for what people asked for.
+	save := func() {
+		if err := appState.update(func(*stateData) {}); err != nil {
+			logger.Printf("[ERROR] save state: %s", err)
+		}
+	}
+	save()
+	app.wg.Wait()
+	save()
 	if telegramErr != nil && tokenRefused(telegramErr) {
 		return fmt.Errorf("telegram authorization: %w", telegramErr)
 	}

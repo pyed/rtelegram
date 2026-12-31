@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"path"
 	"regexp"
 	"slices"
@@ -40,6 +41,12 @@ const (
 	// says otherwise.
 	maxRuleRemovals = 25
 	maxRules        = 50
+	// A rule that did the same to a torrent maxRedos times in redoSpan, and is to
+	// do it again, is undone each time: by a rule that does the opposite, by one
+	// of rTorrent's ratio groups, or by another program. It leaves the torrent
+	// alone for a day then, since trackers hear of each start and stop.
+	maxRedos = 3
+	redoSpan = 3 * time.Hour
 	// maxRuleName leaves room for a rule's name in a button's data, which
 	// takes 64 bytes.
 	maxRuleName = 60
@@ -76,6 +83,11 @@ type ruleMemory struct {
 	// retries are when a rule that moves data tries again with torrents, by
 	// hash, whose data did not move.
 	retries map[string]retry
+	// deeds are when the rule started, stopped, or labelled torrents lately, by
+	// hash, and undone is since when it leaves torrents alone because something
+	// undoes that each time.
+	deeds  map[string][]time.Time
+	undone map[string]time.Time
 }
 
 // news reports whether a problem has not been told yet, and notes that it is
@@ -317,12 +329,19 @@ func (a *application) checkRules(ctx context.Context, now time.Time) {
 func (a *application) applyRules(ctx context.Context, now time.Time, rules []torrentRule) []notice {
 	// A rule that was changed, paused, or deleted is forgotten.
 	memories := make(map[torrentRule]*ruleMemory, len(rules))
+	changed := len(rules) != len(a.ruleMemories)
 	for _, rule := range rules {
 		if memories[rule] = a.ruleMemories[rule]; memories[rule] == nil {
-			memories[rule] = &ruleMemory{}
+			memories[rule], changed = &ruleMemory{}, true
 		}
 	}
 	a.ruleMemories = memories
+	if changed {
+		// The one that undid what others do may be gone.
+		for _, memory := range memories {
+			memory.deeds, memory.undone = nil, nil
+		}
+	}
 	if len(rules) == 0 {
 		return nil
 	}
@@ -399,6 +418,10 @@ func (a *application) applyRules(ctx context.Context, now time.Time, rules []tor
 				say(true, tooMany, []models.InlineKeyboardButton{button("🔍 Show them", "rs:"+rule.Name)})
 			}
 		}
+		var vain rtapi.Torrents
+		if targets, vain = memory.inVain(now, targets); len(vain) > 0 {
+			say(true, a.inVainText(rule, vain))
+		}
 		if len(targets) == 0 {
 			continue
 		}
@@ -441,6 +464,79 @@ func (m *ruleMemory) due(rule torrentRule, matching rtapi.Torrents, before map[s
 	}
 	return nil, fmt.Sprintf("%s, but may remove only %d a day, so it leaves them. Remove them yourself, or let it remove more: delete it, and add it with max=N after %s.",
 		matches, rule.limit(), rule.Action)
+}
+
+// did notes that the rule did what it does to torrents.
+func (m *ruleMemory) did(now time.Time, torrents rtapi.Torrents) {
+	if m.deeds == nil {
+		m.deeds = make(map[string][]time.Time)
+	}
+	for _, torrent := range torrents {
+		m.deeds[torrent.Hash] = append(m.deeds[torrent.Hash], now)
+	}
+}
+
+// inVain takes out of targets the torrents that the rule leaves alone because
+// something undoes each time what it does to them, and returns those that it
+// did not know that of before.
+func (m *ruleMemory) inVain(now time.Time, targets rtapi.Torrents) (rest, found rtapi.Torrents) {
+	maps.DeleteFunc(m.undone, func(_ string, since time.Time) bool { return !recent(since, now) })
+	for hash, deeds := range m.deeds {
+		deeds = slices.DeleteFunc(deeds, func(at time.Time) bool { return now.Sub(at).Abs() >= redoSpan })
+		if m.deeds[hash] = deeds; len(deeds) == 0 {
+			delete(m.deeds, hash)
+		}
+	}
+	rest = filterTorrents(targets, func(torrent *rtapi.Torrent) bool {
+		if _, known := m.undone[torrent.Hash]; known {
+			return false
+		}
+		if len(m.deeds[torrent.Hash]) < maxRedos {
+			return true
+		}
+		if m.undone == nil {
+			m.undone = make(map[string]time.Time)
+		}
+		m.undone[torrent.Hash] = now
+		found = append(found, torrent)
+		return false
+	})
+	return rest, found
+}
+
+// opposes reports whether a rule undoes what another does.
+func (r torrentRule) opposes(other torrentRule) bool {
+	switch r.Action {
+	case bulkStart:
+		return other.Action == bulkStop
+	case bulkStop:
+		return other.Action == bulkStart
+	case bulkLabel:
+		return other.Action == bulkLabel && other.Label != r.Label
+	}
+	return false
+}
+
+// inVainText says that a rule leaves torrents alone, since something undoes
+// each time what it does to them: other rules, if those did so lately.
+func (a *application) inVainText(rule torrentRule, torrents rtapi.Torrents) string {
+	var others []string
+	for other, memory := range a.ruleMemories {
+		if other.opposes(rule) && slices.ContainsFunc(torrents, func(torrent *rtapi.Torrent) bool { return memory.deeds[torrent.Hash] != nil }) {
+			others = append(others, other.Name)
+		}
+	}
+	slices.Sort(others)
+	text := "It leaves " + plural(len(torrents), "torrent") + " alone for a day, since "
+	switch len(others) {
+	case 0:
+		text += "something undoes each time what it does, such as a ratio group of rTorrent's or another program."
+	case 1:
+		text += "the rule " + others[0] + " undoes each time what it does. Change one of the two."
+	default:
+		text += "the rules " + strings.Join(others, ", ") + " undo each time what it does. Change one of them."
+	}
+	return text + namesOf(torrents)
 }
 
 // newMatches returns those of matching, the torrents that a rule which tells of
@@ -574,6 +670,7 @@ func (a *application) applyRule(ctx context.Context, now time.Time, rule torrent
 		}
 		if err == nil {
 			delete(memory.told, "error")
+			memory.did(now, filterTorrents(targets, func(torrent *rtapi.Torrent) bool { _, stays := idle[torrent]; return !stays }))
 			return done, len(idle) > 0
 		}
 		if text = mutationError(rule.Action, targets, err); !memory.news("error", text) {
@@ -842,6 +939,9 @@ func (a *application) renderRule(ctx context.Context, rule torrentRule) (string,
 	} else {
 		text.WriteString("\n\n" + doing)
 	}
+	if alone := a.leftAlone(rule); alone > 0 {
+		fmt.Fprintf(&text, "\n\nIt leaves %s alone for a day, since something undoes each time what it does.", plural(alone, "torrent"))
+	}
 	pause, mute := button("⏸ Pause", "ru:pause"), button("🔕 Mute", "ru:mute")
 	if rule.Paused {
 		pause = button("▶ Resume", "ru:pause")
@@ -858,6 +958,18 @@ func (a *application) renderRule(ctx context.Context, rule torrentRule) (string,
 		{button("🔍 Show matches", "rs:"+rule.Name), button("🗑 Delete rule", "ru:del")},
 		{button("« Rules", "ru:list")},
 	}}
+}
+
+// leftAlone returns how many torrents a rule leaves alone because something
+// undoes each time what it does to them, or 0 while rules are at work.
+func (a *application) leftAlone(rule torrentRule) (count int) {
+	if a.bulkMu.TryLock() {
+		defer a.bulkMu.Unlock()
+		if memory := a.ruleMemories[rule]; memory != nil {
+			count = len(memory.undone)
+		}
+	}
+	return count
 }
 
 // pressRules answers the buttons of the rules, of one rule's card, and of a

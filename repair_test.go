@@ -201,6 +201,21 @@ func TestRepairOfAStoppedTorrent(t *testing.T) {
 	}
 }
 
+// A torrent that rTorrent was checking when its repair was asked for runs on.
+func TestRepairOfATorrentBeingChecked(t *testing.T) {
+	b := newDataBench(t)
+	message, film := b.damaged()
+	b.rtorrent.set(func(*fakeRtorrent) { film.State = rtapi.Hashing })
+	press(b.app, master, message.messageID, "sf:"+film.Hash)
+	b.checked("film0.mkv", 10)
+	b.repairs()
+	b.damage("film0.mkv", 12)
+	b.finished("film0.mkv")
+	if said := b.repairs(); len(said) != 1 || said[0].text != "✅ Repaired: film0.mkv\nAll 4 pieces are right" || film.State != rtapi.Seeding {
+		t.Errorf("in the end: %+v, and it is %s", said, film.State)
+	}
+}
+
 // rTorrent may find nothing wrong, as when it was restarted before it was done.
 // The bot does not take its word for it.
 func TestRepairThatChangedNothing(t *testing.T) {

@@ -28,8 +28,9 @@ type fakeTracker struct {
 	mu     sync.Mutex
 	feed   string
 	sizes  map[string]int64
-	status int      // of what is asked for, when not 0
-	asked  []string // the paths asked for
+	files  map[string][]byte // of some releases, whatever their size
+	status int               // of what is asked for, when not 0
+	asked  []string          // the paths asked for
 	agents []string
 }
 
@@ -50,6 +51,8 @@ func newFakeTracker(t *testing.T) *fakeTracker {
 			io.WriteString(w, "\n<!DOCTYPE html>\n<html><body>Log in</body></html>")
 		case r.URL.Path == "/rss":
 			io.WriteString(w, tracker.feed)
+		case download && tracker.files[name] != nil:
+			w.Write(tracker.files[name])
 		case download && exists:
 			w.Write(releaseFile(name, size))
 		default:
@@ -218,7 +221,7 @@ func TestReadFeedsOfAllKinds(t *testing.T) {
 			io.WriteString(w, text)
 		}))
 		test.want.Link = strings.Replace(test.want.Link, "https://feed.example", server.URL, 1)
-		got, err := readFeed(context.Background(), server.URL+"/rss?key=KEY")
+		got, err := readFeed(context.Background(), nil, server.URL+"/rss?key=KEY")
 		server.Close()
 		if err != nil || len(got) != 1 || got[0] != test.want {
 			t.Errorf("%s: %v\n got %+v\nwant %+v", name, err, got, test.want)
@@ -281,16 +284,16 @@ func TestFeedErrorsHideTheKey(t *testing.T) {
 		`<error code="100" description="Not 1 of ` + strings.Join(secrets, ", ") + `"/>`: "Not 1 of [REDACTED], [REDACTED], [REDACTED]",
 	} {
 		answer = text
-		if _, err := readFeed(context.Background(), address); err == nil || err.Error() != host+": "+want {
+		if _, err := readFeed(context.Background(), nil, address); err == nil || err.Error() != host+": "+want {
 			t.Errorf("%q: %v, want %q", text, err, want)
 		}
 	}
 	answer = rss("")
-	if found, err := readFeed(context.Background(), address); err != nil || len(found) != 0 {
+	if found, err := readFeed(context.Background(), nil, address); err != nil || len(found) != 0 {
 		t.Errorf("an empty feed: %v, %v", found, err)
 	}
 	answer = strings.Repeat(" ", maxFeedSize+1)
-	if _, err := readFeed(context.Background(), address); err == nil || err.Error() != host+": its answer is larger than 16.0 MiB" {
+	if _, err := readFeed(context.Background(), nil, address); err == nil || err.Error() != host+": its answer is larger than 16.0 MiB" {
 		t.Errorf("a large feed: %v", err)
 	}
 
@@ -301,7 +304,7 @@ func TestFeedErrorsHideTheKey(t *testing.T) {
 		"/loop?passkey=QUERYKEY3":                 "too many redirects",
 	} {
 		header.Set("Location", location)
-		if _, err := readFeed(context.Background(), address); err == nil || secret(err) || !strings.HasPrefix(err.Error(), host+": "+want) {
+		if _, err := readFeed(context.Background(), nil, address); err == nil || secret(err) || !strings.HasPrefix(err.Error(), host+": "+want) {
 			t.Errorf("a redirect to %s: %v", location, err)
 		}
 	}
@@ -317,13 +320,13 @@ func TestFeedErrorsHideTheKey(t *testing.T) {
 		`<error description="` + strings.Repeat("x", 500) + `"/>`: ": " + strings.Repeat("x", maxCutTitle-1) + "…",
 	} {
 		answer, status = text, http.StatusTooManyRequests
-		if _, err := readFeed(context.Background(), address); err == nil || err.Error() != host+": HTTP 429 Too Many Requests"+want {
+		if _, err := readFeed(context.Background(), nil, address); err == nil || err.Error() != host+": HTTP 429 Too Many Requests"+want {
 			t.Errorf("%s: %v", text, err)
 		}
 	}
 	server.Close()
 	for _, address := range []string{address, "http://%zz/feeds/PATHKEY12"} {
-		if _, err := readFeed(context.Background(), address); err == nil || secret(err) {
+		if _, err := readFeed(context.Background(), nil, address); err == nil || secret(err) {
 			t.Errorf("a server that is gone: %v", err)
 		}
 	}
@@ -342,7 +345,7 @@ func TestFeedsThatTakeTooLong(t *testing.T) {
 	defer close(release)
 	for _, path := range []string{"/", "/slow"} {
 		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-		_, err := fetchRelease(ctx, "tracker", server.URL+path, 100)
+		_, err := fetchRelease(ctx, nil, "tracker", server.URL+path, 100)
 		cancel()
 		if err == nil || err.Error() != "tracker: it took too long to answer" {
 			t.Errorf("%s: %v", path, err)
@@ -469,6 +472,8 @@ func TestTorrentSize(t *testing.T) {
 // for the tracker only.
 func TestWatchFollowsAFeed(t *testing.T) {
 	app, telegramFake, rtorrentFake, tracker, _ := feedApp(t)
+	now := time.Now()
+	app.now = func() time.Time { return now } // no second ends between adding and telling
 	tracker.list("Some.Show.S03E01.1080p", "Some.Show.S03E01.720p", "Other.Show.S01E01.1080p")
 	command(app, "watch add tv "+tracker.address()+" some show s03 1080p l=tv")
 	sent := nextSent(t, telegramFake)

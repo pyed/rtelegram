@@ -54,8 +54,16 @@ const (
 
 const linksOff = "links are off; set -link-url to where your devices reach this bot, such as http://192.168.1.10:8750"
 
+// listening opens a port of this machine.
+type listening func(ctx context.Context, address string) (net.Listener, error)
+
+func listenHere(ctx context.Context, address string) (net.Listener, error) {
+	return new(net.ListenConfig).Listen(ctx, "tcp", address)
+}
+
 // links are the links that work.
 type links struct {
+	open   listening     // nil is listenHere
 	base   string        // -link-url, without a slash at its end
 	prefix string        // the path of base
 	listen string        // where to listen
@@ -131,7 +139,11 @@ func (a *application) watchLinks(ctx context.Context) {
 
 // serveLinks listens, and answers the links until ctx ends or that fails.
 func (a *application) serveLinks(ctx context.Context) {
-	listener, err := new(net.ListenConfig).Listen(ctx, "tcp", a.links.listen)
+	open := a.links.open
+	if open == nil {
+		open = listenHere
+	}
+	listener, err := open(ctx, a.links.listen)
 	if err != nil {
 		if a.links.listening("", err) && ctx.Err() == nil {
 			a.logger.Printf("[ERROR] links to files do not work: %s", err)

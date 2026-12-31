@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/url"
 	"path"
@@ -17,11 +18,16 @@ import (
 	"github.com/pyed/rtapi"
 )
 
-// plainError is the text of an error of rTorrent's, or of rtelegram's own, for
-// a chat.
+// plainError is the text of an error of rTorrent's, of Telegram's, or of
+// rtelegram's own, for a chat.
 func plainError(err error) string {
 	var fault *rtapi.XMLRPCFault
+	var failed *telegramError
 	switch {
+	case errors.Is(err, context.Canceled):
+		return "rtelegram was told to stop"
+	case errors.As(err, &failed):
+		return failed.plain
 	case errors.Is(err, rtapi.ErrNotFound):
 		return "it is no longer loaded"
 	case errors.As(err, &fault):
@@ -32,26 +38,41 @@ func plainError(err error) string {
 	return strings.TrimPrefix(err.Error(), "rtapi: ")
 }
 
-// unanswered reports whether err says that rTorrent could not be reached, or
-// took too long.
+// unanswered reports whether err says that rTorrent could not be reached, took
+// too long, or went away before it had answered. It may have done what it was
+// asked all the same.
 func unanswered(err error) bool {
-	var network *net.OpError
-	var web *rtapi.HTTPError
-	return errors.Is(err, context.DeadlineExceeded) || errors.As(err, &web) || errors.As(err, &network) && network.Op == "dial"
+	return errors.Is(err, rtapi.ErrNoAnswer) && !errors.Is(err, context.Canceled)
 }
 
 // outage says why rTorrent did not answer, for a message that says it did
 // not. Where rTorrent is stays out of it: not everyone in a chat needs to know.
 func outage(err error) string {
-	var network *net.OpError
 	var web *rtapi.HTTPError
+	if errors.As(err, &web) && !errors.Is(err, context.DeadlineExceeded) {
+		return "its web server says " + web.Status
+	}
+	return withoutAddress(err)
+}
+
+// withoutAddress says why a request failed, but not where it went.
+func withoutAddress(err error) string {
+	var name *net.DNSError
+	var network *net.OpError
+	var request *url.Error
 	switch {
 	case errors.Is(err, context.DeadlineExceeded):
 		return "it took too long"
-	case errors.As(err, &web):
-		return "its web server says " + web.Status
-	case errors.As(err, &network) && network.Op == "dial":
+	case errors.As(err, &name):
+		return "looking up its name: " + name.Err
+	case errors.As(err, &network):
+		for errors.As(network.Err, &network) { // through a proxy
+		}
 		return network.Err.Error()
+	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+		return "it closed the connection"
+	case errors.As(err, &request):
+		return request.Err.Error()
 	}
 	return strings.TrimPrefix(err.Error(), "rtapi: ")
 }
@@ -187,11 +208,23 @@ func (a *application) addLink(ctx context.Context, chatID int64, label, source, 
 		return alreadyLoaded{name}
 	}
 	options.Link, options.Stopped = source, a.addStopped
-	if err := a.rtorrent.DownloadWithOptionsContext(ctx, &options); err != nil {
+	if err := a.rtorrent.DownloadWithOptionsContext(ctx, &options); err != nil && !a.loadedAnyway(ctx, err, hash) {
 		return err
 	}
 	a.confirmAdded(ctx, chatID, label, name, hash, before)
 	return nil
+}
+
+// loadedAnyway reports whether rTorrent did as it was asked although it did not
+// answer, with err, a request to load a torrent: once it answers again, it is
+// done with that. Without a hash to look for, only waiting for the torrent
+// tells.
+func (a *application) loadedAnyway(ctx context.Context, err error, hash string) bool {
+	if !unanswered(err) {
+		return false
+	}
+	loaded, err := a.loadedHashes(ctx)
+	return err == nil && (hash == "" || loaded[hash])
 }
 
 func (a *application) loadedHashes(ctx context.Context) (map[string]bool, error) {
@@ -240,6 +273,7 @@ func (a *application) confirmAdded(ctx context.Context, chatID int64, label, nam
 	}
 	switch {
 	case ctx.Err() != nil:
+		a.send(ctx, chatID, fmt.Sprintf("%s: rtelegram was told to stop before it saw whether rTorrent loaded %s", label, name))
 	case lastErr != nil:
 		a.send(ctx, chatID, label+": "+plainError(lastErr))
 	default:
@@ -442,7 +476,7 @@ func (a *application) del(ctx context.Context, chatID int64, references []string
 		a.send(ctx, chatID, "del: "+plainError(err))
 		return
 	}
-	a.changeTorrents(ctx, chatID, "del", "Deleted", references, false, a.rtorrent.DeleteMetadataContext)
+	a.changeTorrents(ctx, chatID, "del", "Deleted", references, false, a.remove)
 }
 
 // deldata deletes a torrent and its data. "deldata HASH" asks with buttons,

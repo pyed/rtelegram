@@ -12,6 +12,7 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"unicode"
 
 	telegram "github.com/go-telegram/bot"
 	"github.com/go-telegram/bot/models"
@@ -29,7 +30,11 @@ func (a *application) receiveTorrent(ctx context.Context, chatID int64, message 
 	}
 	data, err := a.downloadTelegramFile(ctx, document.FileID)
 	if err != nil {
-		a.send(ctx, chatID, "receiver: "+redact(a.token, err.Error()))
+		why := plainError(err)
+		if errors.As(err, new(*telegramError)) {
+			why = "the file did not come: " + why
+		}
+		a.send(ctx, chatID, "receiver: "+why)
 		return
 	}
 	if _, err := torrentInfoHash(data); err != nil {
@@ -63,7 +68,7 @@ func (a *application) addData(ctx context.Context, chatID int64, label, name str
 		return alreadyLoaded{name}
 	}
 	options.Stopped = a.addStopped
-	if err := a.loadData(ctx, data, &options); err != nil {
+	if err := a.loadData(ctx, data, &options); err != nil && !a.loadedAnyway(ctx, err, hash) {
 		return err
 	}
 	a.launch(ctx, func(confirmCtx context.Context) {
@@ -320,6 +325,9 @@ func (a *application) downloadRootPath(ctx context.Context) (string, error) {
 func confineDirectory(root, requested string) (string, error) {
 	if !path.IsAbs(root) {
 		return "", fmt.Errorf("download directories are disabled: the download root %q is not absolute; set -download-root", root)
+	}
+	if strings.ContainsFunc(requested, unicode.IsControl) {
+		return "", errors.New("the folder's name has control characters, such as line breaks")
 	}
 	root = path.Clean(root)
 	directory := requested

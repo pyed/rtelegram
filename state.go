@@ -8,7 +8,9 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
+	"time"
 
 	"github.com/pyed/rtapi"
 )
@@ -58,9 +60,43 @@ type stateData struct {
 	Status map[int64]statusMessage `json:"status,omitempty"`
 	// Outbox holds the messages that wait to be sent, oldest first.
 	Outbox []notice `json:"outbox,omitempty"`
+	// Taken is the last of Telegram's updates that the bot took.
+	Taken takenUpdate `json:"taken,omitzero"`
 	// Screens are the lists and cards shown last, the newest at the end, so
 	// that their buttons work after a restart.
 	Screens []savedScreen `json:"screens,omitempty"`
+}
+
+// A takenUpdate is an update that a bot took: something said, or a tap. Telegram
+// learns that it did only from the next request for more. A bot that is told to
+// stop before that gets the update again, and would do the same twice.
+type takenUpdate struct {
+	Bot string    `json:"bot"` // the bot's ID, with which its token begins
+	ID  int64     `json:"id"`
+	At  time.Time `json:"at"`
+}
+
+func botID(token string) string {
+	id, _, _ := strings.Cut(token, ":")
+	return id
+}
+
+// last returns the ID after which updates are new to a bot, or 0 when that is not
+// known. Telegram keeps updates for a day, and begins to number them anew after a
+// week without any.
+func (t takenUpdate) last(bot string, now time.Time) int64 {
+	if age := now.Sub(t.At); t.Bot != bot || age < 0 || age > oneDay {
+		return 0
+	}
+	return t.ID
+}
+
+// follow notes that another update was taken. Chats are handled side by side, so
+// that it may have come before the last one.
+func (t *takenUpdate) follow(next takenUpdate) {
+	if next.ID > t.last(next.Bot, next.At) {
+		*t = next
+	}
 }
 
 type notifySettings struct {

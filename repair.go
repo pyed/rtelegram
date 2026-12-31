@@ -185,7 +185,8 @@ func (a *application) pressRepair(ctx context.Context, key screenKey, hash strin
 	if err != nil {
 		return cutText(sentence(plainError(err)), maxToastLength), true
 	}
-	found.Repair, found.Idle, found.ChatID = repairChecks, !torrent.Active, key.chatID
+	// One that rTorrent is checking already may have run before, and then goes on.
+	found.Repair, found.Idle, found.ChatID = repairChecks, stopped(torrent), key.chatID
 	found.Thread, _ = ctx.Value(messageThreadIDKey{}).(int)
 	if err := a.state.update(func(data *stateData) {
 		if data.Damaged == nil {
@@ -247,7 +248,9 @@ func (a *application) checkRepairs(ctx context.Context) {
 func (a *application) downloadAgain(ctx context.Context, torrent *rtapi.Torrent, repair damage) {
 	why, err := a.startTorrents(ctx, rtapi.Torrents{torrent})
 	if err != nil {
-		a.logger.Printf("[ERROR] starting %s to repair it: %s", torrent.Name, err)
+		if ctx.Err() == nil {
+			a.logger.Printf("[ERROR] starting %s to repair it: %s", torrent.Name, err)
+		}
 		return // the next look tries again
 	}
 	repair.Repair = repairDownloads
@@ -266,7 +269,9 @@ func (a *application) downloadAgain(ctx context.Context, torrent *rtapi.Torrent,
 func (a *application) endRepair(ctx context.Context, torrent *rtapi.Torrent, repair damage) {
 	if repair.Idle && torrent.Active {
 		if err := a.rtorrent.StopContext(ctx, torrent); err != nil {
-			a.logger.Printf("[ERROR] stopping %s, which was stopped before its repair: %s", torrent.Name, err)
+			if ctx.Err() == nil {
+				a.logger.Printf("[ERROR] stopping %s, which was stopped before its repair: %s", torrent.Name, err)
+			}
 			return // the next look tries again
 		}
 	}

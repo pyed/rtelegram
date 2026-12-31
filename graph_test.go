@@ -300,6 +300,13 @@ func TestGraphShowsFreeSpace(t *testing.T) {
 		t.Errorf("lines = %v", lines)
 	}
 	heading(picture, "Free space")
+
+	// A day that is known between two that are not is a dot.
+	columns, _ = graphColumns(counted(now, []uint64{1, 1, 400}, []uint64{1, 1, 0}, []uint64{1, 1, 200}, []uint64{1, 1, 0}, []uint64{1, 1, 100}), now, 5)
+	picture = drawn(t, columns)
+	if dots := bars(picture, graphSpace, spaceRows); len(dots) != 3 || dots[0].Dx() > 4 || dots[1].Dx() > 4 || dots[2].Dx() < 14 {
+		t.Errorf("days known alone = %v", dots)
+	}
 }
 
 // The amounts next to the lines keep the margin, also where a later one is
@@ -439,7 +446,7 @@ func TestGraphCommand(t *testing.T) {
 
 	groupCommand(app, -100, 42, "/graph")
 	photo := lastPhoto(1)
-	if photo.chatID != -100 || photo.threadID != 42 || photo.messageID != 0 || columnsOf(photo) != 30 {
+	if photo.chatID != -100 || photo.threadID != 42 || photo.messageID < firstPhoto || columnsOf(photo) != 30 {
 		t.Fatalf("a graph of %d days went to chat %d, topic %d", columnsOf(photo), photo.chatID, photo.threadID)
 	}
 	if want := "Traffic in the last 30 days: ↑ 60.0 GiB ↓ 30.0 GiB\n\nFree space: 100.0 GiB. At the pace of the last 14 days, the disk is full in about 19 days."; photo.caption != want {
@@ -463,7 +470,7 @@ func TestGraphCommand(t *testing.T) {
 		t.Errorf("traffic = %q %q", text.text, buttonTexts(text.buttons))
 	}
 	press(app, master, text.messageID, "gh:30")
-	if photo := lastPhoto(3); photo.messageID != 0 || photo.chatID != 111 || columnsOf(photo) != 30 || lastAnswer(t, telegramFake).text != "" {
+	if photo := lastPhoto(3); photo.messageID < firstPhoto || photo.chatID != 111 || columnsOf(photo) != 30 || lastAnswer(t, telegramFake).text != "" {
 		t.Errorf("after the button under traffic: message %d", photo.messageID)
 	}
 	command(app, "graph 365")

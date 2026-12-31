@@ -380,6 +380,7 @@ func (a *application) postGraph(ctx context.Context, key screenKey, count int) e
 }
 
 func (a *application) sendPhoto(ctx context.Context, chatID int64, name string, picture []byte, caption string, keyboard *models.InlineKeyboardMarkup) error {
+	ctx = toSay(ctx)
 	_, err := a.post(ctx, chatID, func(chatID int64, thread int) error {
 		params := &telegram.SendPhotoParams{
 			ChatID:          chatID,
@@ -401,6 +402,7 @@ func (a *application) sendPhoto(ctx context.Context, chatID int64, name string, 
 
 // editPhoto puts another picture into a message that has one.
 func (a *application) editPhoto(ctx context.Context, key screenKey, name string, picture []byte, caption string, keyboard *models.InlineKeyboardMarkup) error {
+	ctx = toSay(ctx)
 	err := a.retryTelegram(ctx, func() error {
 		params := &telegram.EditMessageMediaParams{
 			ChatID:    key.chatID,

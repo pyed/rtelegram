@@ -168,7 +168,9 @@ func (a *application) makeFolders(ctx context.Context, torrents rtapi.Torrents) 
 	}
 	root, err := a.downloadRootPath(ctx)
 	if err != nil {
-		a.logger.Printf("[ERROR] ask for the download directory: %s", err)
+		if ctx.Err() == nil {
+			a.logger.Printf("[ERROR] ask for the download directory: %s", err)
+		}
 		return nil
 	}
 	root = path.Clean(root)
@@ -180,7 +182,7 @@ func (a *application) makeFolders(ctx context.Context, torrents rtapi.Torrents) 
 		}
 		if _, tried := made[folder]; !tried {
 			err := a.rtorrent.MakeDirectoryContext(ctx, root, folder)
-			if err != nil {
+			if err != nil && ctx.Err() == nil {
 				a.logger.Printf("[ERROR] have rTorrent make the folder %s in %s: %s", folder, root, err)
 			}
 			made[folder] = err == nil

@@ -3,8 +3,11 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"log"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,6 +15,7 @@ import (
 	"time"
 
 	"github.com/go-telegram/bot/models"
+	"github.com/pyed/rtapi"
 )
 
 func TestDataRootDefaultsToALocalRTorrentsDirectory(t *testing.T) {
@@ -69,6 +73,17 @@ func TestDataRootWaitsForRTorrent(t *testing.T) {
 	cfg := config{rtorrentAddress: "localhost:5000"}
 	if root, why, pending := chooseDataRoot(context.Background(), cfg, client); root != "" || !pending || !strings.Contains(why.text, "until rTorrent answers") {
 		t.Fatalf("rTorrent not answering: %q, %q, %v", root, why.text, pending)
+	}
+	// Where rTorrent is stays out of it, since /doctor says this in chats.
+	gone, err := rtapi.NewClient("http://nas.local/RPC2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gone.HTTPClient = &http.Client{Transport: roundTripper(func(*http.Request) (*http.Response, error) {
+		return nil, &net.OpError{Op: "dial", Net: "tcp", Addr: &net.TCPAddr{IP: net.IPv4(192, 0, 2, 7), Port: 80}, Err: errors.New("connection refused")}
+	})}
+	if _, why, pending := chooseDataRoot(context.Background(), cfg, gone); !pending || !strings.Contains(why.text, "keeps data (rTorrent is not answering: connection refused), or") {
+		t.Errorf("without rTorrent: %q, %v", why.text, pending)
 	}
 
 	var logs bytes.Buffer

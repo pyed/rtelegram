@@ -1,7 +1,9 @@
 package main
 
 import (
+	"context"
 	"fmt"
+	"log"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -192,6 +194,87 @@ func TestRemovalsTellTrackersFirst(t *testing.T) {
 				t.Errorf("%s: %d torrents are left, and the trackers of %q were not told", name, len(f.torrents), f.untold)
 			}
 		})
+	}
+}
+
+// A torrent that somebody else removed a moment before is gone, as it should be,
+// and its data goes with that of the others.
+func TestRemovingWhatIsGoneAlready(t *testing.T) {
+	hash := func(letter string) string { return strings.Repeat(letter, 40) }
+	fromList := func(button string) func(*testing.T, *application, *fakeTelegram) string {
+		return func(t *testing.T, app *application, telegramFake *fakeTelegram) string {
+			command(app, "seeding")
+			list := nextSent(t, telegramFake)
+			for _, data := range []string{"bk", button, "bc"} {
+				press(app, master, list.messageID, data)
+			}
+			app.wg.Wait()
+			return lastEdit(t, telegramFake).text
+		}
+	}
+	for name, test := range map[string]struct {
+		remove func(*testing.T, *application, *fakeTelegram) string
+		says   string
+		left   string // the data that is left
+	}{
+		"del": {func(t *testing.T, app *application, telegramFake *fakeTelegram) string {
+			return lastSentText(t, telegramFake, app, "del AAA BBB CCC")
+		}, "Deleted: a, b, c", "abc"},
+		"a list's 🗑 Remove":      {fromList("ba:del"), "Removed 3 torrents from rTorrent; their data stays on disk.\n• a\n• b\n• c", "abc"},
+		"a list's 💣 Remove+data": {fromList("ba:deldata"), "Removed 3 torrents and deleted their data, 3.0 MiB.\n• a\n• b\n• c", ""},
+		"a card's 🗑 Remove": {func(t *testing.T, app *application, telegramFake *fakeTelegram) string {
+			command(app, "info BBB")
+			card := nextSent(t, telegramFake)
+			press(app, master, card.messageID, "a:del")
+			press(app, master, card.messageID, "y:del")
+			return lastAnswer(t, telegramFake).text
+		}, "Removed: b", "abc"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			var torrents rtapi.Torrents
+			for _, name := range []string{"a", "b", "c"} {
+				torrents = append(torrents, dataTorrent(t, name, strings.ToUpper(name), filepath.Join(root, name), false))
+			}
+			app, telegramFake, rtorrentFake := buttonApp(t, torrents)
+			var logs strings.Builder
+			app.dataRoot, app.logger = root, log.New(&logs, "", 0)
+			rtorrentFake.set(func(f *fakeRtorrent) {
+				f.files = dataFiles(torrents)
+				f.onCall = func(method string) {
+					if method == "d.erase" {
+						f.torrents = filterTorrents(f.torrents, func(torrent *rtapi.Torrent) bool { return torrent.Hash != hash("B") })
+					}
+				}
+			})
+			if says := test.remove(t, app, telegramFake); says != test.says {
+				t.Errorf("it says %q", says)
+			}
+			left := ""
+			for _, name := range []string{"a", "b", "c"} {
+				if exists(t, filepath.Join(root, name)) {
+					left += name
+				}
+			}
+			if left != test.left || logs.Len() > 0 {
+				t.Errorf("the data of %q is left, and the log says %q", left, logs.String())
+			}
+		})
+	}
+
+	// What else goes wrong is told, and only that.
+	app, _, rtorrentFake := buttonApp(t, greekTorrents())
+	rtorrentFake.set(func(f *fakeRtorrent) { f.faults = map[string]bool{"d.erase " + hash("A"): true} })
+	gone := &rtapi.Torrent{Hash: hash("9"), Name: "Gone"}
+	torrents := append(greekTorrents(), gone)
+	err := app.remove(context.Background(), torrents...)
+	if text := mutationError("del", torrents, err); text != "del: done for 4 of 5 torrents.\n\nrTorrent refused 1:\n• Alpha: refused" {
+		t.Errorf("one that is gone and one that is refused: %q", text)
+	}
+	ended, end := context.WithCancel(context.Background())
+	end()
+	if err := app.remove(ended, gone); err == nil {
+		t.Error("no failure though rTorrent was not asked")
 	}
 }
 
@@ -523,6 +606,30 @@ func TestBulkRemovalWithDataDeletesNothingWhenItCannotCheck(t *testing.T) {
 	}
 	if !exists(t, filepath.Join(root, "a")) || !exists(t, filepath.Join(root, "b")) {
 		t.Fatal("data was deleted")
+	}
+}
+
+// When the bot is told to stop while rTorrent removes torrents, their data goes
+// too. Nothing would lead to it afterwards.
+func TestBulkRemovalWithDataEndsWhatItBegan(t *testing.T) {
+	root := t.TempDir()
+	torrents := rtapi.Torrents{dataTorrent(t, "x-a", "A", filepath.Join(root, "a"), false), dataTorrent(t, "x-b", "B", filepath.Join(root, "b"), false)}
+	app, _, rtorrentFake := buttonApp(t, torrents)
+	app.dataRoot = root
+	ctx, stop := context.WithCancel(context.Background())
+	alive, end := withLifetimes(ctx)
+	defer end()
+	rtorrentFake.set(func(f *fakeRtorrent) {
+		f.files = dataFiles(torrents)
+		f.onCall = func(method string) {
+			if method == "d.erase" {
+				stop()
+			}
+		}
+	})
+	r := app.removeTorrentsWithData(alive, hashesOf(torrents))
+	if len(r.erased) != 2 || len(r.kept) != 0 || len(r.dataKept) != 0 || r.unchecked != nil || exists(t, filepath.Join(root, "a")) || exists(t, filepath.Join(root, "b")) {
+		t.Errorf("it says %s", r.report())
 	}
 }
 

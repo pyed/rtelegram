@@ -90,6 +90,8 @@ type health struct {
 	// look, 0 before the first.
 	pid    int
 	totals [2]uint64
+	// version is rTorrent's, as GetVersion gives it, or "" when it is not known.
+	version string
 	// downSince is when rTorrent stopped answering, and downTold whether chats
 	// were told.
 	downSince time.Time
@@ -249,7 +251,12 @@ func (a *application) healthEvents(ctx context.Context, h *health, now time.Time
 		}
 		h.downTold = true
 		a.logger.Printf("[ERROR] rTorrent is not answering: %s", err)
-		return []event{{kind: eventRtorrent, text: "🔴 rTorrent is not answering: " + outage(err)}}, false
+		text := "🔴 rTorrent is not answering: " + outage(err)
+		if errors.Is(err, context.DeadlineExceeded) && canFreeze(h.version) {
+			number, _, _ := strings.Cut(h.version, "/")
+			text += ".\nrTorrent " + number + " is known to freeze. If it does not come back, restart it, and update it to 0.16.19 or newer."
+		}
+		return []event{{kind: eventRtorrent, text: text}}, false
 	}
 	restarted := h.pid != 0 && !sameRun(h.pid, h.totals, stats)
 	var events []event
@@ -264,7 +271,11 @@ func (a *application) healthEvents(ctx context.Context, h *health, now time.Time
 	case restarted:
 		events = append(events, event{kind: eventRtorrent, text: "🔄 rTorrent restarted."})
 	}
-	*h = health{pid: stats.PID, totals: sessionTotals(stats)}
+	version := h.version
+	if version == "" || restarted {
+		version, _ = a.rtorrent.GetVersionContext(ctx) // an outage says less without it
+	}
+	*h = health{pid: stats.PID, totals: sessionTotals(stats), version: version}
 	return events, true
 }
 
@@ -451,7 +462,7 @@ func (a *application) errorEvents(ctx context.Context, w *watcher, errored rtapi
 	}
 	w.errored = has
 	if len(fresh) > 0 {
-		if err := a.rtorrent.TrackersContext(ctx, fresh); err != nil {
+		if err := a.rtorrent.TrackersContext(ctx, fresh); err != nil && ctx.Err() == nil {
 			a.logger.Printf("[ERROR] trackers of torrents with new errors: %s", err)
 		}
 	}

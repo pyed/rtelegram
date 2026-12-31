@@ -181,13 +181,14 @@ func TestDoctorSaysWhatIsWrongFirst(t *testing.T) {
 	}
 }
 
-func TestVersionsThatCanCrash(t *testing.T) {
-	for version, want := range map[string]bool{
-		"0.16.0/0.16.0": true, "0.16.12/0.16.12": true, "0.16.18/0.16.18": true, "0.16.19/0.16.19": false, "0.16.33/0.16.33": false,
-		"0.9.8/0.13.8": false, "0.15.7/0.15.7": false, "0.17.1/0.17.1": false, "1.0.16/1.0.16": false, "0.16.5": false, "": false,
+func TestVersionsWithFaults(t *testing.T) {
+	const freezes, crashes = "This version of rTorrent can freeze ", "This version of rTorrent can crash "
+	for version, want := range map[string]string{
+		"0.16.0/0.16.0": freezes, "0.16.12/0.16.12": freezes, "0.16.13/0.16.13": crashes, "0.16.18/0.16.18": crashes, "0.16.19/0.16.19": "", "0.16.33/0.16.33": "",
+		"0.9.8/0.13.8": "", "0.15.7/0.15.7": "", "0.17.1/0.17.1": "", "1.0.16/1.0.16": "", "0.16.5": "", "": "",
 	} {
-		if got := crashProne(version); got != want {
-			t.Errorf("crashProne(%q) = %v", version, got)
+		if got := knownFaults(version); (got == "") != (want == "") || !strings.HasPrefix(got, want) || canFreeze(version) != (want == freezes) {
+			t.Errorf("knownFaults(%q) = %q", version, got)
 		}
 	}
 }
@@ -215,6 +216,8 @@ func TestDoctorFindsWhatIsWrong(t *testing.T) {
 		}, nil},
 		{"an rTorrent that can crash", func(_ *application, f *fakeRtorrent, _ string) { f.library = "0.16.18" },
 			[]string{"⚠️ This version of rTorrent can crash when a torrent is removed"}},
+		{"one that can freeze as well", func(_ *application, f *fakeRtorrent, _ string) { f.library = "0.16.12" },
+			[]string{"⚠️ This version of rTorrent can freeze when a tracker answers"}},
 		{"one that no longer does", func(_ *application, f *fakeRtorrent, _ string) { f.library = "0.16.19" }, nil},
 		{"a closed port", func(_ *application, f *fakeRtorrent, _ string) {
 			f.peers = map[string][]bool{hashOf("film"): make([]bool, 6), hashOf("show"): make([]bool, 4)}
@@ -535,7 +538,6 @@ func TestTheDoctorFlag(t *testing.T) {
 		"123:REFUSED": {getMe: []telegramReply{{http.StatusUnauthorized, `{"ok":false,"error_code":401,"description":"Unauthorized"}`}}},
 		"123:AWAY":    {getMe: []telegramReply{{}}},
 	}
-	fakeNet{rtorrentFake, telegrams}.use(t)
 	for _, test := range []struct {
 		name  string
 		env   map[string]string
@@ -559,7 +561,7 @@ func TestTheDoctorFlag(t *testing.T) {
 				env[name] = value
 			}
 			var stdout, stderr strings.Builder
-			err := run(t.Context(), []string{"-doctor"}, testEnv(env), &stdout, &stderr)
+			err := runIn(t.Context(), world{network: fakeNet{rtorrentFake, telegrams}}, []string{"-doctor"}, testEnv(env), &stdout, &stderr)
 			if (err != nil) != test.fails || stderr.Len() > 0 {
 				t.Errorf("ended with %v, and wrote %q", err, stderr.String())
 			}

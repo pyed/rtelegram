@@ -92,7 +92,7 @@ func (a *application) status(ctx context.Context, chatID int64, arguments []stri
 		return err
 	})
 	if err != nil {
-		a.send(ctx, key.chatID, "status: it stays up to date, but could not be pinned: "+redact(a.token, err.Error())+
+		a.send(ctx, key.chatID, "status: it stays up to date, but could not be pinned: "+plainError(a.redactError(err))+
 			". In a group, the bot needs the right to pin messages.")
 	}
 }
@@ -161,6 +161,7 @@ func (a *application) updateStatus(ctx context.Context, chatID int64, text strin
 	if !ok {
 		return errNoStatus
 	}
+	ctx = toSay(ctx)
 	err := a.retryTelegram(ctx, func() error {
 		_, err := a.bot.EditMessageText(ctx, &telegram.EditMessageTextParams{
 			ChatID: chatID, MessageID: status.Message, Text: text, ReplyMarkup: keyboard,
@@ -169,16 +170,16 @@ func (a *application) updateStatus(ctx context.Context, chatID int64, text strin
 		return err
 	})
 	if err != nil && !strings.Contains(err.Error(), "message is not modified") {
-		clean := redact(a.token, err.Error())
+		err = a.redactError(err)
 		if statusGone(err) {
-			a.logger.Printf("[INFO] stopped updating the status message in chat %d: %s", chatID, clean)
+			a.logger.Printf("[INFO] stopped updating the status message in chat %d: %s", chatID, err)
 			if saveErr := a.state.update(func(data *stateData) { delete(data.Status, chatID) }); saveErr != nil {
 				a.logger.Printf("[ERROR] saving the status message: %s", saveErr)
 			}
 		} else {
-			a.logger.Printf("[ERROR] Update the status message: %s", clean)
+			a.logger.Printf("[ERROR] Update the status message: %s", err)
 		}
-		return errors.New(clean)
+		return err
 	}
 	return nil
 }

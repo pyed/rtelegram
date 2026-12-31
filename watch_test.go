@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestParseWatchReadsOptions(t *testing.T) {
@@ -284,6 +285,8 @@ func TestWatchLogsAFailingIndexerOnce(t *testing.T) {
 // Rules keep their labels as ruTorrent does, whatever is in them.
 func TestWatchEncodesLabels(t *testing.T) {
 	app, telegramFake, rtorrentFake, ix, _ := watchApp(t, "release")
+	now := time.Now()
+	app.now = func() time.Time { return now } // no second ends between adding and telling
 	lastSentText(t, telegramFake, app, `watch add tv show l="tv shows" d=tv`)
 	ix.setItems("show", torznabItem("Release", magnetFor("release"), 1<<30, 9))
 	checkWatchesOnce(app, telegramFake)

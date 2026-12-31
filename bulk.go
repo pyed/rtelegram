@@ -410,9 +410,24 @@ func (a *application) act(ctx context.Context, action, label string, targets rta
 		}
 		return done + names, a.rtorrent.SetLabelContext(ctx, encodeLabel(label), targets...)
 	case bulkDel:
-		return "Removed " + count + " from rTorrent; their data stays on disk." + names, a.rtorrent.DeleteMetadataContext(ctx, targets...)
+		return "Removed " + count + " from rTorrent; their data stays on disk." + names, a.remove(ctx, targets...)
 	}
 	return "", fmt.Errorf("there is no action %q", action)
+}
+
+// remove has rTorrent forget torrents, and leaves their data where it is. That
+// one is gone already, since somebody else removed it, is no failure.
+func (a *application) remove(ctx context.Context, torrents ...*rtapi.Torrent) error {
+	err := a.rtorrent.DeleteMetadataContext(ctx, torrents...)
+	var batch *rtapi.BatchError
+	if !errors.As(err, &batch) {
+		return err
+	}
+	maps.DeleteFunc(batch.Failed, func(_ string, reason error) bool { return errors.Is(reason, rtapi.ErrNotFound) })
+	if len(batch.Failed)+len(batch.Unconfirmed) == 0 {
+		return nil
+	}
+	return err
 }
 
 // A removal is what removing torrents with their data did. deldata removes
@@ -515,8 +530,10 @@ func (a *application) removeTorrentsWithData(ctx context.Context, hashes []strin
 	if len(leaving) == 0 {
 		return r
 	}
-	eraseErr := a.rtorrent.DeleteMetadataContext(ctx, leaving...)
-	fresh, err := a.rtorrent.ListContext(ctx, rtapi.ListOptions{})
+	eraseErr := a.remove(ctx, leaving...)
+	// Also when the bot was told to stop since: data that no torrent has any more
+	// would stay for good.
+	fresh, err := a.rtorrent.ListContext(toSay(ctx), rtapi.ListOptions{})
 	if err != nil {
 		// Which torrents went is unknown, so no data is deleted.
 		a.logger.Printf("[ERROR] listing torrents after removing %d: %s", len(leaving), err)

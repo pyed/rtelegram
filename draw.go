@@ -129,8 +129,11 @@ func (c canvas) column(left, right, base, end, radius float64, ink color.RGBA) {
 }
 
 // area colors what is between a line, whose points go from left to right, and
-// base below it.
+// base below it. There is nothing below a single point.
 func (c canvas) area(line []point, base float64, ink color.RGBA, opacity float64) {
+	if len(line) < 2 {
+		return
+	}
 	low, high := bounds(line, 0)
 	high.y = base
 	m, i := c.mask(low, high), 1

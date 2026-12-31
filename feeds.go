@@ -39,34 +39,38 @@ const (
 	unknownSeeders = -1
 )
 
-// releaseClient gets what indexers and trackers serve.
-var releaseClient = &http.Client{
-	Timeout: releaseRequestTimeout,
-	// Some downloads redirect to a magnet link; hand that back instead of
-	// following it.
-	CheckRedirect: func(request *http.Request, via []*http.Request) error {
-		if request.URL.Scheme == "magnet" {
-			return http.ErrUseLastResponse
-		}
-		if len(via) >= 10 {
-			return errors.New("too many redirects")
-		}
-		return nil
-	},
+// releaseClient gets what indexers and trackers serve, over network, or over the
+// real one when that is nil.
+func releaseClient(network http.RoundTripper) *http.Client {
+	return &http.Client{
+		Transport: network,
+		Timeout:   releaseRequestTimeout,
+		// Some downloads redirect to a magnet link; hand that back instead of
+		// following it.
+		CheckRedirect: func(request *http.Request, via []*http.Request) error {
+			if request.URL.Scheme == "magnet" {
+				return http.ErrUseLastResponse
+			}
+			if len(via) >= 10 {
+				return errors.New("too many redirects")
+			}
+			return nil
+		},
+	}
 }
 
 // fetchRelease returns what is at address, of at most limit bytes, or the link
 // itself when it redirects to a magnet link. The addresses of indexers and
 // trackers hold their users' keys, so errors, which begin with who, do not
 // quote them.
-func fetchRelease(ctx context.Context, who, address string, limit int) ([]byte, error) {
+func fetchRelease(ctx context.Context, network http.RoundTripper, who, address string, limit int) ([]byte, error) {
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, address, nil)
 	if err != nil {
 		return nil, errors.New(who + ": bad URL")
 	}
 	// Trackers refuse programs that do not say what they are.
 	request.Header.Set("User-Agent", "rtelegram/"+version+" (+https://github.com/pyed/rtelegram)")
-	response, err := releaseClient.Do(request)
+	response, err := releaseClient(network).Do(request)
 	if err != nil {
 		return nil, unfetched(who, address, err)
 	}
@@ -77,7 +81,7 @@ func fetchRelease(ctx context.Context, who, address string, limit int) ([]byte, 
 	if response.StatusCode != http.StatusOK {
 		why := ""
 		if body, _ := io.ReadAll(io.LimitReader(response.Body, maxComplaint)); len(body) > 0 {
-			why = withoutKeys(errors.New(complaint(body)), address)
+			why = withoutKeys(complaint(body), address)
 		}
 		return nil, errors.New(strings.TrimSuffix(who+": HTTP "+response.Status+": "+cutText(why, maxCutTitle), ": "))
 	}
@@ -110,19 +114,14 @@ func unfetched(who, address string, err error) error {
 	if errors.As(err, &failed) && failed.Timeout() {
 		return errors.New(who + ": it took too long to answer")
 	}
-	return errors.New(who + ": " + withoutKeys(err, address))
+	return errors.New(who + ": " + withoutKeys(withoutAddress(err), address))
 }
 
-// withoutKeys is the text of an error met at address, without the address, or
-// what in it can be a key: errors quote a server's answers, which can have it.
-func withoutKeys(err error, address string) string {
-	var failed *url.Error
-	if errors.As(err, &failed) {
-		err = failed.Err
-	}
-	text := err.Error()
-	parsed, parseErr := url.Parse(address)
-	if parseErr != nil {
+// withoutKeys is text about address without what in that can be a key: errors
+// quote a server's answers, which can have it.
+func withoutKeys(text, address string) string {
+	parsed, err := url.Parse(address)
+	if err != nil {
 		return text
 	}
 	secrets := []string{}
@@ -155,9 +154,9 @@ func isFeedAddress(word string) bool {
 
 // readFeed returns the releases in the RSS or Atom feed at address, as
 // trackers have them for programs.
-func readFeed(ctx context.Context, address string) ([]searchResult, error) {
+func readFeed(ctx context.Context, network http.RoundTripper, address string) ([]searchResult, error) {
 	who := hostOf(address)
-	body, err := fetchRelease(ctx, who, address, maxFeedSize)
+	body, err := fetchRelease(ctx, network, who, address, maxFeedSize)
 	if err != nil {
 		return nil, err
 	}
@@ -169,7 +168,7 @@ func readFeed(ctx context.Context, address string) ([]searchResult, error) {
 	case "rss", "rdf", "feed":
 		return feed.releases(address), nil
 	case "error": // an indexer's
-		return nil, fmt.Errorf("%s: %s", who, withoutKeys(errors.New(feed.Description), address))
+		return nil, fmt.Errorf("%s: %s", who, withoutKeys(feed.Description, address))
 	}
 	return nil, fmt.Errorf("%s: %w", who, errNoFeed)
 }

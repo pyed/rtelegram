@@ -377,6 +377,14 @@ func TestNotifyScreenTogglesAndRemembersTheTopic(t *testing.T) {
 	if got := events(); got != nil {
 		t.Fatalf("all off = %v", got)
 	}
+	// What this version has no notification for changes nothing.
+	edits := len(telegramFake.edits)
+	for _, data := range []string{"nt:", "nt:x", "nt:Completed"} {
+		press(app, master, screen.messageID, data)
+		if answer := lastAnswer(t, telegramFake); !strings.HasPrefix(answer.text, "This button no longer applies.") || !answer.alert || events() != nil || len(telegramFake.edits) != edits {
+			t.Errorf("%s: answered %+v, and %v are on", data, answer, events())
+		}
+	}
 
 	app.handle(context.Background(), &models.Update{Message: &models.Message{
 		From: &models.User{ID: master}, Chat: models.Chat{ID: -100, Type: models.ChatTypeSupergroup},
@@ -1152,6 +1160,63 @@ func TestNotificationsFitAMessage(t *testing.T) {
 		if length := telegramLength(text); length > maxTelegramMessage-100 || strings.Count(text, "\n• ") < 6 {
 			t.Errorf("%s: %d units, %d lines", name, length, strings.Count(text, "\n• "))
 		}
+	}
+}
+
+// An rTorrent that hangs, and of whose version it is known that it can freeze,
+// needs someone to restart it.
+func TestAFrozenRTorrentIsNamed(t *testing.T) {
+	const hangs, freezes = "🔴 rTorrent is not answering: it took too long", " is known to freeze. If it does not come back, restart it, and update it to 0.16.19 or newer."
+	for library, says := range map[string]string{"0.16.12": hangs + ".\nrTorrent 0.9.8" + freezes, "0.16.13": hangs, "": hangs} {
+		app, telegramFake, rtorrentFake := buttonApp(t, nil)
+		app.rtorrent.Timeout = 50 * time.Millisecond
+		subscribe(t, app, 111, eventRtorrent)
+		now := time.Now()
+		down := func(w *watcher, want string) {
+			t.Helper()
+			stall := make(chan struct{})
+			rtorrentFake.set(func(f *fakeRtorrent) { f.stall = stall })
+			app.checkEvents(context.Background(), w, now.Add(time.Minute))
+			app.checkEvents(context.Background(), w, now.Add(time.Minute+downAfter))
+			close(stall)
+			rtorrentFake.set(func(f *fakeRtorrent) { f.stall = nil })
+			if sent := drain(telegramFake); len(sent) != 1 || sent[0] != want {
+				t.Errorf("libtorrent %q: sent %q, want %q", library, sent, want)
+			}
+		}
+		// Of one that never answered, nobody knows which version it is.
+		down(&watcher{}, hangs)
+
+		rtorrentFake.set(func(f *fakeRtorrent) { f.library = library })
+		w := &watcher{}
+		for range 3 {
+			app.checkEvents(context.Background(), w, now)
+		}
+		if asked := len(rtorrentFake.called("system.client_version")); asked != 1 {
+			t.Errorf("asked %d times for the version", asked)
+		}
+		down(w, says)
+
+		// It is another one once it has restarted.
+		rtorrentFake.set(func(f *fakeRtorrent) { f.pid, f.library = 5678, "0.16.33" })
+		app.checkEvents(context.Background(), w, now.Add(10*time.Minute))
+		drain(telegramFake)
+		down(w, hangs)
+	}
+}
+
+// Another reason than that it took too long has nothing to do with freezing.
+func TestAnRTorrentThatIsGoneIsNotFrozen(t *testing.T) {
+	app, telegramFake, rtorrentFake := buttonApp(t, nil)
+	subscribe(t, app, 111, eventRtorrent)
+	rtorrentFake.set(func(f *fakeRtorrent) { f.library = "0.16.12" })
+	w, now := &watcher{}, time.Now()
+	app.checkEvents(context.Background(), w, now)
+	rtorrentFake.set(func(f *fakeRtorrent) { f.faults = map[string]bool{"system.pid": true} })
+	app.checkEvents(context.Background(), w, now.Add(time.Minute))
+	app.checkEvents(context.Background(), w, now.Add(time.Minute+downAfter))
+	if sent := drain(telegramFake); len(sent) != 1 || !strings.HasPrefix(sent[0], "🔴 rTorrent is not answering: ") || strings.Contains(sent[0], "freeze") {
+		t.Errorf("sent %q", sent)
 	}
 }
 

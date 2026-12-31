@@ -23,6 +23,72 @@ func (a *application) launch(ctx context.Context, fn func(context.Context)) {
 	}()
 }
 
+const (
+	// askedGrace is how long what people asked for may go on once the bot is told
+	// to stop, and sayGrace how much longer the bot may say what came of it. Docker
+	// kills a container 10 seconds after it told it to stop.
+	askedGrace = 5 * time.Second
+	sayGrace   = 2 * time.Second
+)
+
+// Lifetimes are contexts that end once the bot is told to stop: at once for what
+// it does on its own, a little later for what people asked for, so that most of
+// it gets done, and last for saying what came of that.
+type lifetimes struct{ own, asked, saying context.Context }
+
+type lifetimesKey struct{}
+
+// withLifetimes puts into ctx, which ends when the bot is told to stop, how much
+// longer other things last.
+func withLifetimes(ctx context.Context) (context.Context, context.CancelFunc) {
+	asked, endAsked := outlasting(ctx, askedGrace)
+	saying, endSaying := outlasting(ctx, askedGrace+sayGrace)
+	return context.WithValue(ctx, lifetimesKey{}, lifetimes{ctx, asked, saying}), func() {
+		endAsked()
+		endSaying()
+	}
+}
+
+// outlasting returns a context that ends a while after ctx does.
+func outlasting(ctx context.Context, longer time.Duration) (context.Context, context.CancelFunc) {
+	outlasts, end := context.WithCancel(context.WithoutCancel(ctx))
+	stop := context.AfterFunc(ctx, func() { time.AfterFunc(longer, end) })
+	return outlasts, func() {
+		stop()
+		end()
+	}
+}
+
+// A withValuesOf is a context with the values of another.
+type withValuesOf struct {
+	context.Context
+	other context.Context
+}
+
+func (c withValuesOf) Value(key any) any { return c.other.Value(key) }
+
+// asOwn, asAsked, and toSay return ctx with the end of what the bot does on its
+// own, as it does what lasts for as long as it may, of what people asked for, and
+// of what the bot says. Outside the bot's run, as in tests, that is ctx itself.
+func asOwn(ctx context.Context) context.Context {
+	return lifetime(ctx, func(all lifetimes) context.Context { return all.own })
+}
+
+func asAsked(ctx context.Context) context.Context {
+	return lifetime(ctx, func(all lifetimes) context.Context { return all.asked })
+}
+
+func toSay(ctx context.Context) context.Context {
+	return lifetime(ctx, func(all lifetimes) context.Context { return all.saying })
+}
+
+func lifetime(ctx context.Context, which func(lifetimes) context.Context) context.Context {
+	if all, ok := ctx.Value(lifetimesKey{}).(lifetimes); ok {
+		return withValuesOf{which(all), ctx}
+	}
+	return ctx
+}
+
 // guard runs fn, and logs a panic in it instead of letting it end the bot, so
 // that a bug costs the command or check that met it and nothing else. It
 // reports whether fn finished.
@@ -68,6 +134,39 @@ func waitFor(ctx context.Context, duration time.Duration) bool {
 		return false
 	case <-timer.C:
 		return true
+	}
+}
+
+// A longLock is a mutex for what takes a while, as requests do. Whoever waits
+// for a sync.Mutex holds up the virtual clock of tests (testing/synctest), so
+// that what holds it would never get done; whoever waits for this one does not.
+type longLock struct {
+	once sync.Once
+	held chan struct{} // holds one while someone has the lock
+}
+
+func (l *longLock) channel() chan struct{} {
+	l.once.Do(func() { l.held = make(chan struct{}, 1) })
+	return l.held
+}
+
+func (l *longLock) Lock() { l.channel() <- struct{}{} }
+
+// TryLock takes the lock if nobody has it, and reports whether it did.
+func (l *longLock) TryLock() bool {
+	select {
+	case l.channel() <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func (l *longLock) Unlock() {
+	select {
+	case <-l.channel():
+	default:
+		panic("a lock that nobody has is given back")
 	}
 }
 

@@ -450,6 +450,7 @@ func (a *application) postScreen(ctx context.Context, chatID int64, text string,
 		chatID, _, err := a.sendText(ctx, chatID, text)
 		return screenKey{chatID: chatID}, err
 	}
+	ctx = toSay(ctx)
 	var message *models.Message
 	chatID, err := a.post(ctx, chatID, func(chatID int64, thread int) (err error) {
 		params := &telegram.SendMessageParams{
@@ -500,6 +501,7 @@ func (a *application) editScreen(ctx context.Context, key screenKey, text string
 	if keyboard != nil {
 		params.ReplyMarkup = keyboard
 	}
+	ctx = toSay(ctx)
 	err := a.retryTelegram(ctx, func() error {
 		_, err := a.bot.EditMessageText(ctx, params)
 		return err
@@ -508,9 +510,9 @@ func (a *application) editScreen(ctx context.Context, key screenKey, text string
 		return nil // a refresh with nothing new
 	}
 	if err != nil {
-		clean := redact(a.token, err.Error())
-		a.logger.Printf("[ERROR] Edit: %s", clean)
-		return errors.New(clean)
+		err = a.redactError(err)
+		a.logger.Printf("[ERROR] Edit: %s", err)
+		return err
 	}
 	return nil
 }
@@ -524,7 +526,7 @@ func (a *application) handleCallback(ctx context.Context, query *models.Callback
 
 // answer answers a button press with text, in an alert or a toast.
 func (a *application) answer(ctx context.Context, query *models.CallbackQuery, text string, alert bool) {
-	if _, err := a.bot.AnswerCallbackQuery(ctx, &telegram.AnswerCallbackQueryParams{
+	if _, err := a.bot.AnswerCallbackQuery(toSay(ctx), &telegram.AnswerCallbackQueryParams{
 		CallbackQueryID: query.ID, Text: cutText(text, maxToastLength), ShowAlert: alert,
 	}); err != nil {
 		a.logger.Printf("[ERROR] Answer button: %s", redact(a.token, err.Error()))
@@ -703,7 +705,9 @@ func (a *application) pressButton(ctx context.Context, query *models.CallbackQue
 	case "a":
 		return a.cardAction(ctx, key, scr, arg)
 	case "nt":
-		return a.pressNotify(ctx, key, arg)
+		if arg == "on" || arg == "off" || allEvents()[arg] {
+			return a.pressNotify(ctx, key, arg)
+		}
 	case "y":
 		return a.confirmRemoval(ctx, key, scr, arg)
 	}
@@ -782,7 +786,7 @@ func (a *application) confirmRemoval(ctx context.Context, key screenKey, scr *sc
 		if err != nil {
 			return plainError(err), true
 		}
-		if err := a.rtorrent.DeleteMetadataContext(ctx, torrent); err != nil {
+		if err := a.remove(ctx, torrent); err != nil {
 			return "Remove: " + plainError(err), true
 		}
 		done = "Removed: " + torrent.Name

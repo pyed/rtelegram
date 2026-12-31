@@ -7,9 +7,12 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -111,7 +114,7 @@ func TestUploadsAreFetchedAgain(t *testing.T) {
 	}
 	app, telegramFake, _, _ = uploadApp(t, 10)
 	telegramFake.downloadErrors = 100
-	if got := upload(t, app, telegramFake, ""); !strings.HasPrefix(got, "receiver: download Telegram file: the server answered ") || telegramFake.downloads != maxTelegramAttempts {
+	if got := upload(t, app, telegramFake, ""); !strings.HasPrefix(got, "receiver: the file did not come: the server answered ") || telegramFake.downloads != maxTelegramAttempts {
 		t.Errorf("after %d failed downloads: %q", telegramFake.downloads, got)
 	}
 }
@@ -251,6 +254,115 @@ func TestOutagesReadPlainly(t *testing.T) {
 	}
 }
 
+// Whatever kept rTorrent from answering is told without where it is.
+func TestOutagesHaveNoAddress(t *testing.T) {
+	nas := &net.TCPAddr{IP: net.IPv4(192, 0, 2, 77), Port: 5000}
+	app, telegramFake, _ := buttonApp(t, handlerTorrents())
+	for _, test := range []struct {
+		err  error
+		want string
+	}{
+		{&net.OpError{Op: "dial", Net: "tcp", Addr: nas, Err: os.NewSyscallError("connect", errors.New("connection refused"))}, "connect: connection refused"},
+		{&net.OpError{Op: "read", Net: "tcp", Source: nas, Addr: nas, Err: os.NewSyscallError("read", errors.New("connection reset by peer"))}, "read: connection reset by peer"},
+		{&net.OpError{Op: "dial", Net: "tcp", Err: &net.DNSError{Err: "no such host", Name: "nas.example", Server: "192.0.2.77:53", IsNotFound: true}}, "looking up its name: no such host"},
+		{io.EOF, "it closed the connection"},
+		{io.ErrUnexpectedEOF, "it closed the connection"},
+		{errors.New("tls: handshake failure"), "tls: handshake failure"},
+		{context.DeadlineExceeded, "it took too long"},
+	} {
+		app.rtorrent.HTTPClient = &http.Client{Transport: roundTripper(func(*http.Request) (*http.Response, error) { return nil, test.err })}
+		if got := lastSentText(t, telegramFake, app, "stop aaa"); got != "stop: rTorrent is not answering: "+test.want {
+			t.Errorf("%v = %q", test.err, got)
+		}
+	}
+	// A command that is cut short says nothing of rTorrent.
+	if unanswered(fmt.Errorf("%w (%w)", rtapi.ErrNoAnswer, context.Canceled)) {
+		t.Error("a request that was cancelled was not answered")
+	}
+}
+
+// A torrent that rTorrent loads without an answer was added all the same, and
+// one it never heard of was not.
+func TestLoadsWithoutAnAnswer(t *testing.T) {
+	for _, arrives := range []bool{true, false} {
+		app, telegramFake, rtorrentFake, _ := uploadApp(t, 10)
+		_, hash := torrentFile("big", 10)
+		rtorrentFake.onLoad(func(body string) *rtapi.Torrent {
+			if strings.Contains(body, "magnet:") {
+				return &rtapi.Torrent{Name: "x", Hash: hashOf("x"), State: rtapi.Leeching}
+			}
+			return &rtapi.Torrent{Name: "big", Hash: hash, State: rtapi.Leeching}
+		})
+		healthy := app.rtorrent.HTTPClient.Transport
+		app.rtorrent.HTTPClient = &http.Client{Transport: roundTripper(func(request *http.Request) (*http.Response, error) {
+			body, err := io.ReadAll(request.Body)
+			if err != nil {
+				return nil, err
+			}
+			request.Body = io.NopCloser(bytes.NewReader(body))
+			if !bytes.Contains(body, []byte("load.")) {
+				return healthy.RoundTrip(request)
+			}
+			if arrives {
+				answer, err := healthy.RoundTrip(request)
+				if err != nil {
+					return nil, err
+				}
+				answer.Body.Close()
+			}
+			return nil, io.EOF
+		})}
+		want := "receiver: rTorrent is not answering: it closed the connection"
+		if arrives {
+			want = "Added: <"
+		}
+		if got := upload(t, app, telegramFake, ""); !strings.HasPrefix(got, want) || len(rtorrentFake.loadCalls()) != map[bool]int{true: 1}[arrives] {
+			t.Errorf("a file that arrives (%t) = %q", arrives, got)
+		}
+		want = "add: rTorrent is not answering: it closed the connection"
+		if arrives {
+			want = "Added: <"
+		}
+		if got := lastSentText(t, telegramFake, app, "add "+magnetFor("x")); !strings.HasPrefix(got, want) {
+			t.Errorf("a magnet link that arrives (%t) = %q", arrives, got)
+		}
+		// Of a link to a file, only the torrent tells. The fake names it as before.
+		rtorrentFake.set(func(f *fakeRtorrent) { f.torrents = nil })
+		rtorrentFake.onLoad(func(string) *rtapi.Torrent {
+			return &rtapi.Torrent{Name: "from a link", Hash: hashOf("y"), State: rtapi.Leeching}
+		})
+		app.addTimeout = 200 * time.Millisecond
+		if want = "add: rTorrent did not load file.torrent within 200ms"; arrives {
+			want = "Added: <"
+		}
+		if got := lastSentText(t, telegramFake, app, "add https://example.org/file.torrent"); !strings.HasPrefix(got, want) {
+			t.Errorf("a link that arrives (%t) = %q", arrives, got)
+		}
+	}
+
+	// What it refuses to load is not looked for.
+	app, telegramFake, rtorrentFake := buttonApp(t, nil)
+	app.addTimeout = time.Minute
+	rtorrentFake.set(func(f *fakeRtorrent) { f.faults = map[string]bool{"load.start_verbose": true} })
+	if got := lastSentText(t, telegramFake, app, "add https://example.org/file.torrent"); got != "add: rTorrent refused: refused" {
+		t.Errorf("a link that it refuses = %q", got)
+	}
+}
+
+// Whether something was added is not known when the bot is told to stop before
+// it could see that, and it says so.
+func TestAddingWhenTheBotStops(t *testing.T) {
+	app, telegramFake, _ := buttonApp(t, nil)
+	ctx, stop := context.WithCancel(context.Background())
+	alive, end := withLifetimes(ctx)
+	defer end()
+	stop()
+	app.confirmAdded(alive, 111, "add", "x", hashOf("x"), nil)
+	if got := nextSent(t, telegramFake).text; got != "add: rtelegram was told to stop before it saw whether rTorrent loaded x" {
+		t.Errorf("it says %q", got)
+	}
+}
+
 // A refusal of rTorrent's own is passed on as it is worded.
 func TestRefusalsReadPlainly(t *testing.T) {
 	app, telegramFake, rtorrentFake := buttonApp(t, handlerTorrents())
@@ -274,7 +386,7 @@ func TestUploadsThatAreRefused(t *testing.T) {
 		"too large":               {func(f *fakeTelegram) { f.fileSize = maxTorrentFileSize + 1 }, "receiver: torrent file exceeds the 16.0 MiB limit", 0},
 		"larger than it said":     {func(f *fakeTelegram) { f.file = make([]byte, maxTorrentFileSize+1) }, "receiver: torrent file exceeds the 16.0 MiB limit", 1},
 		"empty":                   {func(f *fakeTelegram) { f.file = nil }, "receiver: telegram returned an empty torrent file", 1},
-		"no longer at Telegram's": {func(f *fakeTelegram) { f.downloadStatus = http.StatusNotFound }, "receiver: download Telegram file: the server answered Not Found", 1},
+		"no longer at Telegram's": {func(f *fakeTelegram) { f.downloadStatus = http.StatusNotFound }, "receiver: the file did not come: the server answered Not Found", 1},
 	} {
 		app, telegramFake, rtorrentFake, _ := uploadApp(t, 10)
 		test.change(telegramFake)

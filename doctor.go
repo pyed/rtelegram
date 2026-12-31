@@ -185,9 +185,8 @@ func (a *application) examineRTorrent(ctx context.Context, found *checkup) bool 
 		return false
 	}
 	*found = append(*found, answering(rtorrentVersion, loaded, took))
-	if crashProne(rtorrentVersion) {
-		found.note(doubtful, "This version of rTorrent can crash when a torrent is removed, or starts again, while its tracker is told that it stopped. "+
-			"The bot takes care, but other programs may not. rTorrent 0.16.19 fixed it")
+	if faults := knownFaults(rtorrentVersion); faults != "" {
+		found.note(doubtful, "%s", faults)
 	}
 	if stats.Session == "" {
 		found.note(wrong, "rTorrent has no session directory, so it forgets its torrents when it stops. Give it one in rtorrent.rc: session.path.set = /path/to/a/folder")
@@ -219,15 +218,34 @@ func answering(rtorrentVersion string, loaded int, took time.Duration) finding {
 	return finding{rating, fmt.Sprintf(text, rtorrentVersion, plural(loaded, "torrent"), formatTook(took))}
 }
 
-// crashProne reports whether an rTorrent with this version, as GetVersion gives
-// it, can crash when it takes back an announcement that a torrent stopped just
-// as another thread sends it. libtorrent, whose version comes second, did from
-// 0.16.0 until 0.16.19.
-func crashProne(rtorrentVersion string) bool {
+// knownFaults says what is known to go wrong with an rTorrent of this version, as
+// GetVersion gives it, or nothing.
+func knownFaults(rtorrentVersion string) string {
+	const crash = "crash when a torrent is removed, or starts again, while its tracker is told that it stopped. "
+	switch {
+	case canFreeze(rtorrentVersion):
+		return "This version of rTorrent can freeze when a tracker answers, and then does nothing until it is restarted. It can also " + crash + "rTorrent 0.16.19 fixed both"
+	case early016(rtorrentVersion, 19):
+		// As another thread takes back an announcement that it just sends.
+		return "This version of rTorrent can " + crash + "The bot takes care, but other programs may not. rTorrent 0.16.19 fixed it"
+	}
+	return ""
+}
+
+// canFreeze reports whether an rTorrent of this version can stop for good, as
+// two of its threads wait for each other when a tracker answers just as another
+// is told something.
+func canFreeze(rtorrentVersion string) bool {
+	return early016(rtorrentVersion, 13)
+}
+
+// early016 reports whether libtorrent, whose version comes second, is 0.16.0 or
+// newer, and older than the release of 0.16 that fixed something.
+func early016(rtorrentVersion string, fixed int) bool {
 	_, library, _ := strings.Cut(rtorrentVersion, "/")
 	var release int
 	_, err := fmt.Sscanf(library, "0.16.%d", &release)
-	return err == nil && release < 19
+	return err == nil && release < fixed
 }
 
 // reachable says whether peers can connect to rTorrent, which only a port that
@@ -235,7 +253,7 @@ func crashProne(rtorrentVersion string) bool {
 func reachable(port string, peers rtapi.Connections) finding {
 	switch {
 	case port == "0":
-		return finding{doubtful, "rTorrent does not listen for peers, so none can connect to it: see network.port_range in rtorrent.rc"}
+		return finding{doubtful, "rTorrent does not listen for peers, so none can connect to it: see network.port_range in rtorrent.rc, which newer versions call network.listen.port.range"}
 	case peers.Incoming > 0:
 		return finding{fine, fmt.Sprintf("Peers can reach rTorrent on port %s: %d of %d connected to it themselves", port, peers.Incoming, peers.Incoming+peers.Outgoing)}
 	case peers.Outgoing >= enoughPeers:

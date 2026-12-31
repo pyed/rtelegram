@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"path"
 	"path/filepath"
 	"slices"
@@ -60,6 +61,9 @@ type fakeRtorrent struct {
 	immovable map[string]string
 	protected map[string]bool
 	moved     []string
+	// disk, when set, is where this machine has its folder /downloads, in which
+	// it makes the files of what it starts then, moves data, and checks it.
+	disk string
 	// tells has it tell trackers what rTorrent 0.16 does: that a torrent stops,
 	// a while after it is asked to stop it, and not when the torrent is gone by
 	// then. told counts, by hash, how often it was asked for the trackers of a
@@ -67,8 +71,14 @@ type fakeRtorrent struct {
 	tells  bool
 	told   map[string]int
 	untold []string
-	load   func(body string) *rtapi.Torrent
-	stall  chan struct{} // when set, requests wait until it is closed
+	// hears does the same by the clock, for the virtual one of synctest: it is how
+	// long trackers take to hear that a torrent stopped, and halted is when each
+	// did. Only trackers that ever answered hear of it. begun is when torrents
+	// started; one that only just did has nothing to tell.
+	hears         time.Duration
+	halted, begun map[string]time.Time
+	load          func(body string) *rtapi.Torrent
+	stall         chan struct{} // when set, requests wait until it is closed
 	// onCall, when set, sees each call's method as the call arrives.
 	onCall func(method string)
 	// refuseLimits makes setting the global limits fail.
@@ -131,10 +141,24 @@ func (f *fakeRtorrent) start(torrent *rtapi.Torrent) {
 		return
 	}
 	run.started = true
-	if run.broken = run.broken || f.missing[torrentFolder(torrent)]; run.broken {
+	gone := f.disk != "" && torrent.Completed > 0 && !f.hasFiles(torrent)
+	if run.broken = run.broken || f.missing[torrentFolder(torrent)] || !f.makeFiles(torrent); run.broken {
 		return
 	}
-	torrent.Started = max(torrent.Started, 1)
+	if gone {
+		torrent.State, torrent.Message = rtapi.Error, "Download registered as completed, but hash check returned unfinished chunks."
+		torrent.Completed, torrent.Left, run.started, run.idle = 0, torrent.Size, false, true
+		return
+	}
+	if torrent.Started == 0 {
+		if torrent.Started = 1; f.disk != "" {
+			torrent.Started = uint64(time.Now().Unix())
+		}
+	}
+	if f.hears > 0 {
+		delete(f.halted, torrent.Hash)
+		f.begun[torrent.Hash] = time.Now()
+	}
 	switch {
 	case torrent.State == rtapi.Error:
 		run.idle = false // its message stays
@@ -143,6 +167,36 @@ func (f *fakeRtorrent) start(torrent *rtapi.Torrent) {
 	default:
 		torrent.State = rtapi.Leeching
 	}
+}
+
+// hasFiles reports whether the disk has all files of a torrent, but for padding.
+func (f *fakeRtorrent) hasFiles(torrent *rtapi.Torrent) bool {
+	return !slices.ContainsFunc(f.files[torrent.Hash], func(file rtapi.File) bool {
+		_, err := os.Lstat(filepath.Join(f.onDisk(torrent.Directory), filepath.FromSlash(file.Path)))
+		return err != nil && !strings.HasPrefix(file.Path, ".pad/")
+	})
+}
+
+// makeFiles makes the files of a torrent that the disk lacks, with no more than
+// the last of its folders, and reports whether it could.
+func (f *fakeRtorrent) makeFiles(torrent *rtapi.Torrent) bool {
+	if f.disk == "" {
+		return true
+	}
+	folder := f.onDisk(torrent.Directory)
+	if err := os.Mkdir(folder, 0o777); err != nil && !os.IsExist(err) {
+		return false
+	}
+	for _, file := range f.files[torrent.Hash] {
+		at := filepath.Join(folder, filepath.FromSlash(file.Path))
+		if _, err := os.Lstat(at); err == nil || strings.HasPrefix(file.Path, ".pad/") {
+			continue
+		}
+		if os.MkdirAll(filepath.Dir(at), 0o777) != nil || os.WriteFile(at, make([]byte, file.Size), 0o666) != nil {
+			return false
+		}
+	}
+	return true
 }
 
 // stop does what d.stop does.
@@ -453,9 +507,12 @@ func (f *fakeRtorrent) call(method string, args []string, body string) (string, 
 		}
 		if making {
 			delete(f.missing, path.Join(args[5], args[6]))
+			if _, err := os.Stat(f.onDisk(args[5])); f.disk != "" && (err != nil || os.MkdirAll(f.onDisk(path.Join(args[5], args[6])), 0o777) != nil) {
+				return xmlrpcFault(-503, "Bad return code."), true
+			}
 			return xmlrpcInt(0), false
 		}
-		return xmlrpcString(cmp.Or(f.immovable[args[5]], f.immovable[args[8]])), false
+		return xmlrpcString(cmp.Or(f.immovable[args[5]], f.immovable[args[8]], f.inTheWay(args[5], args[7], args[8]))), false
 	case "view.size":
 		return xmlrpcInt(int64(len(f.torrents))), false
 	case "load.start", "load.start_verbose", "load.normal", "load.verbose",
@@ -576,7 +633,7 @@ func (f *fakeRtorrent) call(method string, args []string, body string) (string, 
 		}
 		if script, ok := strings.CutPrefix(args[1], "execute.raw_nothrow="); ok {
 			words := f.words(torrent, script)
-			if !slices.Contains(f.moved, words[4]+" -> "+words[5]) {
+			if !f.hasMoved(words[4], words[5]) {
 				old, _ := strings.CutPrefix(args[2], "d.directory_base.set=")
 				torrent.Directory = f.words(torrent, old)[0]
 			}
@@ -604,9 +661,22 @@ func (f *fakeRtorrent) call(method string, args []string, body string) (string, 
 		return xmlrpcInt(0), false
 	case "d.save_resume":
 		return xmlrpcInt(0), false
+	case "d.directory_base.set":
+		if f.active(torrent) && !f.faults["d.stop"] {
+			f.t.Errorf("%s runs while its directory changes", torrent.Name)
+		}
+		if f.protected[args[1]] {
+			return xmlrpcFault(-503, "Download directory is protected: '"+args[1]+"'."), true
+		}
+		f.letGo(torrent)
+		torrent.Directory = args[1]
+		return xmlrpcInt(0), false
 	case "d.stop":
 		if f.tells && f.active(torrent) {
 			f.told[torrent.Hash] = 0
+		}
+		if f.hears > 0 && f.active(torrent) {
+			f.halted[torrent.Hash] = time.Now()
 		}
 		f.stop(torrent)
 		return xmlrpcInt(0), false
@@ -614,6 +684,10 @@ func (f *fakeRtorrent) call(method string, args []string, body string) (string, 
 		f.runOf(torrent).broken = false
 		return xmlrpcInt(0), false
 	case "d.check_hash":
+		if f.disk != "" { // where there is data to check
+			f.runOf(torrent).started = f.runOf(torrent).started || f.active(torrent)
+			torrent.State = rtapi.Hashing
+		}
 		return xmlrpcInt(0), false
 	case "d.tracker_announce":
 		if f.tracker != nil && f.active(torrent) {
@@ -624,6 +698,7 @@ func (f *fakeRtorrent) call(method string, args []string, body string) (string, 
 		if told, stopped := f.told[torrent.Hash]; f.tells && (f.active(torrent) || stopped && told < 2) {
 			f.untold = append(f.untold, torrent.Name)
 		}
+		f.letGo(torrent)
 		f.torrents = append(f.torrents[:index:index], f.torrents[index+1:]...)
 		return xmlrpcInt(0), false
 	case "t.multicall":
@@ -637,6 +712,12 @@ func (f *fakeRtorrent) call(method string, args []string, body string) (string, 
 				event = 3
 			}
 			trackers = []rtapi.Tracker{{Enabled: true, Answers: 5, Busy: stopped && told == 0}}
+		}
+		if f.hears > 0 {
+			trackers = f.listening(torrent)
+			if _, stopped := f.halted[torrent.Hash]; stopped {
+				event = 3
+			}
 		}
 		return trackerTable(args[2:], trackers, event), false
 	case "d.free_diskspace":
@@ -685,6 +766,30 @@ func (f *fakeRtorrent) trackersOf(torrent *rtapi.Torrent) []rtapi.Tracker {
 		trackers = append(trackers, rtapi.Tracker{Address: fmt.Sprintf("udp://another%d.invalid:80", i), Enabled: true, Group: i})
 	}
 	return trackers
+}
+
+// listening are a torrent's trackers for f.hears. Those it began with answered
+// it once, unless they never do.
+func (f *fakeRtorrent) listening(torrent *rtapi.Torrent) []rtapi.Tracker {
+	trackers := slices.Clone(f.trackersOf(torrent))
+	_, changed := f.trackers[torrent.Hash]
+	for i := range trackers {
+		if refusal, answers := f.tracker(trackerHost(trackers[i].URL()), torrent); answers && refusal == "" && !changed {
+			trackers[i].Answers = 1
+		}
+		trackers[i].Busy = trackers[i].Answers > 0 && time.Since(f.halted[torrent.Hash]) < f.hears
+	}
+	return trackers
+}
+
+// letGo notes a torrent whose files are closed, as rTorrent does to move or
+// remove it, before a tracker heard that it stopped.
+func (f *fakeRtorrent) letGo(torrent *rtapi.Torrent) {
+	if f.hears > 0 && time.Since(f.begun[torrent.Hash]) > 10*time.Second && slices.ContainsFunc(f.listening(torrent), func(tracker rtapi.Tracker) bool {
+		return tracker.Enabled && tracker.Answers > 0 && (tracker.Busy || f.active(torrent))
+	}) {
+		f.untold = append(f.untold, torrent.Name)
+	}
 }
 
 func (f *fakeRtorrent) setTrackers(torrent *rtapi.Torrent, trackers []rtapi.Tracker) {
@@ -830,22 +935,61 @@ func (f *fakeRtorrent) opened(torrent *rtapi.Torrent) {
 // move does what the part of rtapi's MoveData for one torrent does: it sets the
 // torrent's directory, and moves its data unless that has moved already.
 func (f *fakeRtorrent) move(torrent *rtapi.Torrent, directory string, args []string) (string, bool) {
-	if f.active(torrent) {
+	if f.active(torrent) && !f.faults["d.stop"] {
 		f.t.Errorf("%s runs while its data moves", torrent.Name)
 	}
 	if f.protected[directory] {
 		return xmlrpcFault(-503, "Download directory is protected: '"+directory+"'."), true
 	}
+	f.letGo(torrent)
 	torrent.Directory = directory
 	script, _ := strings.CutPrefix(args[3], "execute.raw=")
 	words := f.words(torrent, script)
-	if move := words[4] + " -> " + words[5]; !slices.Contains(f.moved, move) {
-		if f.faults["mv"] {
+	if from, to := words[4], words[5]; !f.hasMoved(from, to) {
+		if f.faults["mv"] || f.disk != "" && (f.inTheWay(from, path.Dir(to), to) != "" || os.Rename(f.onDisk(from), f.onDisk(to)) != nil) {
 			return xmlrpcFault(-503, "Bad return code."), true
 		}
-		f.moved = append(f.moved, move)
+		f.moved = append(f.moved, from+" -> "+to)
 	}
 	return xmlrpcInt(0), false
+}
+
+// onDisk is where this machine has a path of the fake's.
+func (f *fakeRtorrent) onDisk(remote string) string {
+	return filepath.Join(f.disk, filepath.FromSlash(strings.TrimPrefix(remote, "/downloads")))
+}
+
+// inTheWay says why data cannot move on the disk, and makes the folder it goes
+// to when it can.
+func (f *fakeRtorrent) inTheWay(from, folder, to string) string {
+	if f.disk == "" {
+		return ""
+	}
+	if _, err := os.Lstat(f.onDisk(to)); err == nil {
+		return "there is something at " + to + " already"
+	}
+	found := false
+	filepath.WalkDir(f.onDisk(from), func(_ string, entry os.DirEntry, err error) error {
+		found = found || err == nil && entry.Type().IsRegular()
+		return nil
+	})
+	if !found {
+		return "there is no data at " + from
+	}
+	if err := os.MkdirAll(f.onDisk(folder), 0o777); err != nil {
+		return "rTorrent cannot make the folder " + folder
+	}
+	return ""
+}
+
+// hasMoved reports whether data is where it was to move.
+func (f *fakeRtorrent) hasMoved(from, to string) bool {
+	if f.disk == "" {
+		return slices.Contains(f.moved, from+" -> "+to)
+	}
+	_, before := os.Lstat(f.onDisk(from))
+	_, after := os.Lstat(f.onDisk(to))
+	return before != nil && after == nil
 }
 
 // words are a command's arguments that are all text.

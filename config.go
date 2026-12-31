@@ -197,7 +197,7 @@ func chooseDataRoot(ctx context.Context, cfg config, rtorrent *rtapi.Rtorrent) (
 	}
 	stats, err := rtorrent.StatsContext(ctx)
 	if err != nil {
-		return "", finding{doubtful, "/get, /scrub, and deldata are off until rTorrent answers and says where it keeps data (" + err.Error() + "), or set -data-root"}, true
+		return "", finding{doubtful, "/get, /scrub, and deldata are off until rTorrent answers and says where it keeps data (" + plainError(err) + "), or set -data-root"}, true
 	}
 	if dir := localDirectory(cfg.paths.local(stats.Directory)); dir != "" {
 		return dir, finding{fine, "/get, /scrub, and deldata work beneath rTorrent's download directory, " + dir + " (set -data-root to change it, or -data-root off)"}, false

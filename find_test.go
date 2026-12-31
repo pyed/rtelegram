@@ -122,10 +122,10 @@ func TestIndexerDownloadsLargeTorrentFiles(t *testing.T) {
 	ix := newFakeIndexer(t)
 	client := newIndexer(ix.server.URL+"/api", indexerKey)
 	large := ix.server.URL + "/dl/large?apikey=" + indexerKey
-	if data, err := fetchRelease(context.Background(), "indexer", large, maxTorrentFileSize); err != nil || len(data) != maxTorrentFileSize {
+	if data, err := fetchRelease(context.Background(), nil, "indexer", large, maxTorrentFileSize); err != nil || len(data) != maxTorrentFileSize {
 		t.Errorf("a file as large as may be = %d bytes, %v", len(data), err)
 	}
-	if _, err := fetchRelease(context.Background(), "indexer", large+"&more=1", maxTorrentFileSize); err == nil || err.Error() != "indexer: its answer is larger than 16.0 MiB" {
+	if _, err := fetchRelease(context.Background(), nil, "indexer", large+"&more=1", maxTorrentFileSize); err == nil || err.Error() != "indexer: its answer is larger than 16.0 MiB" {
 		t.Errorf("a larger file = %v", err)
 	}
 	client.endpoint = ix.server.URL + "/dl/large?more=1"

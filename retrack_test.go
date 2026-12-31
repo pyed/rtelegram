@@ -570,6 +570,84 @@ func TestRetrackInTrouble(t *testing.T) {
 	}
 }
 
+// Torrents that are removed while trackers change are no trouble.
+func TestRetrackWhileTorrentsGo(t *testing.T) {
+	for _, test := range []struct{ on, gone, want, uses, asked string }{
+		{"session.path", "A", "Changed the tracker of 2 torrents to http://new.example.\n• torrent B\n• torrent C\n\nThe tracker takes torrent B. ", "B=new C=new", "torrent B at new.example"},
+		{"d.tracker_announce", "A", "Changed the tracker of 2 torrents to http://new.example.\n• torrent B\n• torrent C\n\nThe tracker takes torrent B. ", "B=new C=new", "torrent B at new.example"},
+		{"d.tracker_announce", "B", "Changed the tracker of 2 torrents to http://new.example.\n• torrent A\n• torrent C\n\nThe tracker takes torrent A. ", "A=new C=new", "torrent A at new.example"},
+		{"d.tracker_announce", "BC", "Changed the tracker of torrent A to http://new.example.\n\nThe tracker takes it.", "A=new", "torrent A at new.example"},
+		{"d.tracker_announce t.multicall", "A", "Changed the tracker of 2 torrents to http://new.example.\n• torrent B\n• torrent C\n\nThe tracker takes torrent B. ", "B=new C=new", "torrent A at new.example, torrent B at new.example"},
+		{"session.path", "ABC", "No tracker was changed: those torrents are gone.", "", ""},
+	} {
+		b := newRetrackBench(t)
+		for _, letter := range []string{"A", "B", "C"} {
+			b.tracked(letter, rtapi.Seeding, "old.example")
+		}
+		question := b.ask("retrack old.example new.example")
+		b.rtorrent.set(func(f *fakeRtorrent) {
+			calls := strings.Fields(test.on)
+			f.onCall = func(method string) {
+				if method == calls[0] {
+					calls = calls[1:]
+				}
+				if len(calls) == 0 {
+					f.onCall = nil
+					f.torrents = slices.DeleteFunc(f.torrents, func(torrent *rtapi.Torrent) bool { return strings.Contains(test.gone, torrent.Hash[:1]) })
+				}
+			}
+		})
+		start := time.Now()
+		if done := b.press(question, "rt:go"); !strings.HasPrefix(done.text, test.want) || b.uses() != test.uses || strings.Join(b.asked, ", ") != test.asked {
+			t.Errorf("without %s at %s, it says %q, %s, and it asked about %q", test.gone, test.on, done.text, b.uses(), b.asked)
+		}
+		if took := time.Since(start); took > b.app.trackerPatience/2 {
+			t.Errorf("without %s at %s, it waited %s", test.gone, test.on, took)
+		}
+		if logs := b.logs.String(); logs != "" {
+			t.Errorf("without %s at %s, it logged %s", test.gone, test.on, logs)
+		}
+	}
+	// That they are gone does not hide what else is wrong.
+	b := newRetrackBench(t)
+	for _, letter := range []string{"A", "B", "C"} {
+		b.tracked(letter, rtapi.Stopped, "old.example")
+	}
+	question := b.ask("retrack old.example new.example")
+	b.rtorrent.set(func(f *fakeRtorrent) {
+		f.immovable = map[string]string{strings.Repeat("B", 40) + ".torrent": "No space left on device"}
+		f.onCall = func(method string) {
+			if method == "session.path" {
+				f.onCall, f.torrents = nil, f.torrents[1:]
+			}
+		}
+	})
+	if done := b.press(question, "rt:go"); !strings.HasPrefix(done.text, "retrack: done for 1 of 3 torrents.\n\nrTorrent refused 2:") || b.uses() != "B=old C=new" {
+		t.Errorf("with something else wrong, it says %q, and %s", done.text, b.uses())
+	}
+	plan := &retrackPlan{torrents: slices.Clone(b.rtorrent.torrents)}
+	err := &rtapi.BatchError{Err: context.DeadlineExceeded, Failed: map[string]error{plan.torrents[0].Hash: rtapi.ErrNotFound}, Unconfirmed: []string{plan.torrents[1].Hash}}
+	if got := plan.withoutGone(err); got != err || len(plan.torrents) != 1 {
+		t.Errorf("without an answer about one, it says %v, and goes on with %d", got, len(plan.torrents))
+	}
+
+	// All of them may be gone when none was tried first.
+	b = newRetrackBench(t)
+	b.tracked("A", rtapi.Stopped, "old.example")
+	b.tracked("B", rtapi.Stopped, "old.example")
+	question = b.ask("retrack old.example new.example")
+	b.rtorrent.set(func(f *fakeRtorrent) {
+		f.onCall = func(method string) {
+			if method == "session.path" {
+				f.onCall, f.torrents = nil, nil
+			}
+		}
+	})
+	if done := b.press(question, "rt:go"); done.text != "No tracker was changed: those torrents are gone." {
+		t.Errorf("of stopped torrents that all went, it says %q", done.text)
+	}
+}
+
 // The message says how far it is, as changing thousands takes minutes.
 func TestProgressOfRetracking(t *testing.T) {
 	b := newRetrackBench(t)

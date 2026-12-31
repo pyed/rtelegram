@@ -364,7 +364,7 @@ func (a *application) uploadLater(ctx context.Context, chatID int64, torrent *rt
 	a.launch(ctx, func(uploadCtx context.Context) {
 		a.uploadMu.Lock()
 		defer a.uploadMu.Unlock()
-		if err := a.upload(uploadCtx, chatID, torrent, file); err != nil && uploadCtx.Err() == nil {
+		if err := a.upload(uploadCtx, chatID, torrent, file); err != nil {
 			a.send(uploadCtx, chatID, "get: "+plainError(err))
 		}
 	})
@@ -461,7 +461,7 @@ func (a *application) upload(ctx context.Context, chatID int64, torrent *rtapi.T
 		})
 		return err
 	})
-	if err != nil {
+	if err != nil && ctx.Err() == nil {
 		a.logger.Printf("[ERROR] Send file: %s", err)
 	}
 	return err

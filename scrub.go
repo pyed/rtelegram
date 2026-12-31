@@ -455,7 +455,7 @@ func (a *application) scrubEvery(ctx context.Context, chatID int64, days int) er
 	}); err != nil {
 		return err
 	}
-	a.launch(ctx, a.checkScrub)
+	a.launch(asOwn(ctx), a.checkScrub)
 	return nil
 }
 
@@ -503,7 +503,7 @@ func (a *application) scrubRest(ctx context.Context) error {
 	if !on {
 		return errors.New("reading all data is off. Turn it on with scrub every 90d, or name the torrents to read now")
 	}
-	a.launch(ctx, a.checkScrub)
+	a.launch(asOwn(ctx), a.checkScrub)
 	return nil
 }
 
@@ -656,15 +656,9 @@ func (a *application) readNow(ctx context.Context, chatID int64, torrents rtapi.
 	if err != nil {
 		return nil // which was logged, and would go for another message, too
 	}
-	a.launch(ctx, func(ctx context.Context) {
+	a.launch(asOwn(ctx), func(ctx context.Context) {
 		text, repairs := a.showReading(ctx, key, job, keyboard)
 		a.forget(key)
-		if ctx.Err() != nil {
-			// The bot is about to end. The message is not to say that it reads.
-			var cancel context.CancelFunc
-			ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-			defer cancel()
-		}
 		var keyboard *models.InlineKeyboardMarkup
 		if len(repairs) > 0 {
 			keyboard = &models.InlineKeyboardMarkup{InlineKeyboard: repairs}

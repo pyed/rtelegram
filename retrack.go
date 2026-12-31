@@ -361,12 +361,16 @@ func (a *application) retrack(ctx context.Context, key screenKey, asked *retrack
 	if plan.torrents = bulkTargets(plan.torrents, asked.hashes); len(plan.torrents) == 0 {
 		return done("No tracker was changed: none of those torrents uses the old address any more.")
 	}
+	const gone = "No tracker was changed: those torrents are gone."
 	var tried *rtapi.Torrent
 	if !asked.refused {
 		var why string
 		if tried, why, err = a.tryFirst(ctx, key, plan); err != nil {
 			a.logger.Printf("[ERROR] retrack: %s", err)
 			return done(why + plainError(err))
+		}
+		if len(plan.torrents) == 0 {
+			return done(gone)
 		}
 		if why != "" {
 			return cutText(why+"\n\nSo no tracker was changed. Look at the new address again, or change it anyway.", maxPageText),
@@ -382,12 +386,30 @@ func (a *application) retrack(ctx context.Context, key screenKey, asked *retrack
 		if tried != nil {
 			a.editScreen(ctx, key, fmt.Sprintf("%s takes %s. Changing the others…", plan.where(), cutText(tried.Name, maxCutName)), nil)
 		}
-		if err := a.changeTrackers(ctx, key, plan.change, rest); err != nil {
+		if err := plan.withoutGone(a.changeTrackers(ctx, key, plan.change, rest)); err != nil {
 			a.logger.Printf("[ERROR] retrack: %s", err)
 			return done(mutationError("retrack", rest, err) + "\n\nOnce that is solved, the same command changes the rest.")
 		}
+		if len(plan.torrents) == 0 {
+			return done(gone)
+		}
 	}
 	return done(plan.report(tried, rules))
+}
+
+// withoutGone leaves out the torrents that, by the error of a change, rTorrent no
+// longer has, and returns the error unless that is all that was wrong.
+func (p *retrackPlan) withoutGone(err error) error {
+	var batch *rtapi.BatchError
+	if !errors.As(err, &batch) {
+		return err
+	}
+	here := filterTorrents(p.torrents, func(torrent *rtapi.Torrent) bool { return !errors.Is(batch.Failed[torrent.Hash], rtapi.ErrNotFound) })
+	gone := len(p.torrents) - len(here)
+	if p.torrents = here; gone == len(batch.Failed) && len(batch.Unconfirmed) == 0 {
+		return nil
+	}
+	return err
 }
 
 // changeTrackers changes the trackers of torrents, and has the message say how far
@@ -414,6 +436,10 @@ func (a *application) tryFirst(ctx context.Context, key screenKey, plan *retrack
 	for _, torrent := range triers[:min(len(triers), maxFirstTries)] {
 		a.editScreen(ctx, key, fmt.Sprintf("Asking %s about %s first…", plan.where(), cutText(torrent.Name, maxCutName)), nil)
 		answer, err := a.tryTracker(ctx, plan.change, torrent)
+		if errors.Is(err, rtapi.ErrNotFound) {
+			plan.torrents = filterTorrents(plan.torrents, func(other *rtapi.Torrent) bool { return other != torrent })
+			continue
+		}
 		if err != nil {
 			return nil, "No tracker was changed, except perhaps that of " + cutText(torrent.Name, maxCutName) + ": ", err
 		}
@@ -477,6 +503,9 @@ func (a *application) askTracker(ctx context.Context, torrent *rtapi.Torrent, fr
 	}
 	for pause := patience / 100; waitFor(asking, pause); pause = min(2*pause, patience/20) {
 		trackers, err := a.rtorrent.GetTrackersContext(asking, torrent.Hash)
+		if errors.Is(err, rtapi.ErrNotFound) {
+			return plainError(err)
+		}
 		if err != nil {
 			continue // until time is up
 		}

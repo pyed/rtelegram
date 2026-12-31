@@ -116,6 +116,16 @@ func TestLines(t *testing.T) {
 	}
 }
 
+// Below a point there is nothing.
+func TestAreaOfAPoint(t *testing.T) {
+	c := testCanvas(20, 20)
+	c.area([]point{{10, 5}}, 15, testInk, 0.5)
+	c.area(nil, 15, testInk, 0.5)
+	if ink := inked(c); len(ink) > 0 {
+		t.Errorf("%d pixels have ink", len(ink))
+	}
+}
+
 // An area is what is below a line, down to the base, for lines that go up and
 // down.
 func TestArea(t *testing.T) {
