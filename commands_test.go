@@ -107,6 +107,44 @@ func TestREADMEHasTheBotFatherCommandList(t *testing.T) {
 	}
 }
 
+// The README's table of commands has each command, with its alias, and no other.
+func TestREADMEHasEveryCommandInItsTable(t *testing.T) {
+	readme, err := os.ReadFile("README.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, table, found := strings.Cut(strings.ReplaceAll(string(readme), "\r\n", "\n"), "| Command | Alias |")
+	if !found {
+		t.Fatal("README.md has no table of commands")
+	}
+	table, _, _ = strings.Cut(table, "\n\n")
+	code := regexp.MustCompile("`([a-z]+)[^`]*`")
+	aliases := make(map[string]string)
+	for row := range strings.SplitSeq(table, "\n") {
+		// Within a cell, | is written with a backslash before it.
+		cells := strings.Split(strings.ReplaceAll(row, `\|`, "/"), "|")
+		if len(cells) < 4 {
+			continue
+		}
+		short := code.FindAllStringSubmatch(cells[2], -1)
+		for i, name := range code.FindAllStringSubmatch(cells[1], -1) {
+			aliases[name[1]] = ""
+			if i < len(short) {
+				aliases[name[1]] = short[i][1]
+			}
+		}
+	}
+	for _, command := range botCommands {
+		if alias, ok := aliases[command.name]; !ok || alias != command.alias {
+			t.Errorf("the table lacks %s, or its alias %q: %q", command.name, command.alias, alias)
+		}
+		delete(aliases, command.name)
+	}
+	if len(aliases) > 0 {
+		t.Errorf("the table has commands that are none: %v", aliases)
+	}
+}
+
 // The bot fills an empty command menu and keeps its own up to date, but not
 // a menu set in BotFather.
 func TestRegisterCommandsKeepsItsOwnMenuCurrent(t *testing.T) {

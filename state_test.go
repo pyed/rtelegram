@@ -2,13 +2,18 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"io"
 	"log"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-telegram/bot/models"
 	"github.com/pyed/rtapi"
@@ -106,4 +111,41 @@ func TestSortOrderSurvivesRestart(t *testing.T) {
 			t.Fatalf("sort after restart = %v", data.Sorts[111])
 		}
 	})
+}
+
+// What 3.2.0 remembered, which wrote this file, is all there, and is saved as it
+// was: 3.2.0 could read it back.
+func TestStateOf320(t *testing.T) {
+	content, err := os.ReadFile(filepath.Join("testdata", "state-3.2.0.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "state.json")
+	if err := os.WriteFile(path, content, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := loadState(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := loaded.update(func(*stateData) {}); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var before, after map[string]any
+	if err := errors.Join(json.Unmarshal(content, &before), json.Unmarshal(saved, &after)); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(before, after) {
+		t.Errorf("it became %s", saved)
+	}
+	if rules := loaded.data.Watch; len(rules) != 2 || !slices.Contains(rules[0].Seen, (searchResult{GUID: "https://indexer.example/details/1"}).key()) || rules[1].Query != "film mad max" {
+		t.Errorf("the watch rules are %+v", rules)
+	}
+	if quiet := loaded.data.Quiet; quiet == nil || !quiet.on(time.Date(2026, time.October, 1, 23, 30, 0, 0, time.Local)) || *quiet.Down != 5<<20 || quiet.Up != nil {
+		t.Errorf("quiet hours are %+v", quiet)
+	}
 }

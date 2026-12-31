@@ -1,0 +1,83 @@
+{
+  "version": 1,
+  "sorts": {
+    "-1001234567890": 1,
+    "7": 10
+  },
+  "notify": {
+    "-1001234567890": {
+      "events": [
+        "completed"
+      ],
+      "thread": 5
+    },
+    "7": {
+      "events": [
+        "completed",
+        "errors",
+        "stalled",
+        "disk",
+        "rtorrent"
+      ]
+    }
+  },
+  "completedWatermark": 1791000000,
+  "completedAt": [
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+  ],
+  "quiet": {
+    "start": "23:00",
+    "end": "07:30",
+    "down": 5242880
+  },
+  "watch": [
+    {
+      "name": "Show",
+      "query": "some show 1080p",
+      "dir": "/downloads/tv",
+      "label": "TV Shows",
+      "chat": 7,
+      "seen": [
+        "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+        "https://indexer.example/details/1"
+      ]
+    },
+    {
+      "name": "max",
+      "query": "film mad max",
+      "chat": -1001234567890,
+      "thread": 5
+    }
+  ],
+  "digest": {
+    "7": {
+      "time": "08:00",
+      "every": "weekly",
+      "lastSent": "2026-10-26",
+      "since": 1793000000,
+      "uploaded": 300,
+      "downloaded": 20
+    },
+    "8": {
+      "time": "09:30",
+      "thread": 2
+    }
+  },
+  "traffic": {
+    "up": 1000,
+    "down": 200,
+    "seenUp": 5000,
+    "seenDown": 600,
+    "seen": "0123456789abcdef",
+    "since": 1790000000
+  },
+  "menu": [
+    "list",
+    "help"
+  ],
+  "status": {
+    "7": {
+      "message": 42
+    }
+  }
+}

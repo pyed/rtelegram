@@ -177,9 +177,9 @@ since command-line flags are visible to other users of the machine.
   download directories under; without it, they must be inside rTorrent's
   default directory.
 - **Files on disk.** `-data-root` is the directory, on the machine rtelegram
-  runs on, beneath which `get` sends files, `scrub` reads them to find damage,
-  `deldata` deletes them, and
-  `leftovers` looks for those no torrent uses. When rTorrent runs on the same
+  runs on, beneath which `get` and `link` give you files, `scrub` reads them to
+  find damage, `deldata` deletes them, and `leftovers` looks for those no torrent
+  uses. When rTorrent runs on the same
   machine (its address is a socket or a loopback address such as
   `localhost:5000`), it defaults to rTorrent's download directory; for an
   rTorrent elsewhere, or in a container, set it to where that data is on this
@@ -200,9 +200,9 @@ since command-line flags are visible to other users of the machine.
   or at a Torznab endpoint, and `-feed-interval` is how often watch rules look
   for new releases (default 15m).
 - **The bot itself.** `-state` is the file where the bot keeps what it must
-  remember: sort orders, subscriptions, quiet hours, rules, watch rules,
-  digests, each day's traffic, the buttons of recent lists, and messages still
-  to be sent. It defaults to `rtelegram/state.json` in the user's config
+  remember: sort orders, subscriptions, speed limits that end, rules, watch
+  rules, digests, each day's traffic, what data was read and found damaged, the
+  buttons of recent lists, and messages still to be sent. It defaults to `rtelegram/state.json` in the user's config
   directory, so a service without a home directory needs it set. `-timezone` is
   the time zone of quiet hours, digests, traffic, and the log, such as
   `Europe/Berlin`, where the system's is not yours, as in most containers.
@@ -270,6 +270,7 @@ three, a hundred four, and a few thousand six or seven.
 | `info HASH...` | `in` | Show each torrent's card |
 | `files HASH [WORDS]` | `fi` | List a torrent's files, or those matching WORDS, to skip, prioritize, or send |
 | `get HASH [N]` | | Send a torrent's finished file, up to 50 MB (see `-data-root`) |
+| `link HASH [N\|WORDS]` | | Get a link to a finished file of any size, or to all of a torrent's, for a browser or player on your network (see [Links to files of any size](#links-to-files-of-any-size)) |
 | `start`, `stop`, `check` `HASH...\|all` | `st`, `sp`, `ck` | Start, stop, or verify torrents |
 | `scrub [HASH...\|every SPAN\|now\|off]` | | Find damaged data, now or in the background (see [Damaged data](#damaged-data)) |
 | `announce HASH...\|all` | | Contact the trackers of running torrents now, rather than when they are next due |
@@ -284,7 +285,7 @@ three, a hundred four, and a few thousand six or seven.
 | `graph [DAYS]` | | Draw each day's uploads and downloads, and the free space (see [Traffic](#traffic)) |
 | `status [off]` | | Pin a status message, like ruTorrent's status bar, that stays up to date (see [Status message](#status-message)) |
 | `notify [on\|off]` | | Choose which notifications this chat gets |
-| `limit [down N] [up N]\|off` | | Show or set the global speed limits |
+| `limit [down N] [up N]\|off [for SPAN\|until HH:MM]`, `limit back` | | Show or set the global speed limits, for good or for a while (see [Speed limits](#speed-limits)) |
 | `quiet HH:MM-HH:MM down N [up N]\|off` | | Lower the limits every night |
 | `digest HH:MM [weekly\|monthly]\|now\|off` | | Get a summary in this chat every day, week, or month |
 | `find QUERY [l=LABEL] [d=DIR]` | | Search an indexer and add a result with a tap |
@@ -1053,6 +1054,8 @@ those.
 - In a private chat, a message that starts with a link adds it.
 - `/start all` leaves torrents whose data is missing, and says how to start
   them.
+- To go back to 3.2.0, keep a copy of the `-state` file: 3.2.0 reads the new one,
+  but forgets rules and whatever else it does not know.
 
 ### Upgrading to v3
 
