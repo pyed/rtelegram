@@ -55,6 +55,9 @@ type screen struct {
 	rules    []string    // the names of the rules /rules has buttons for
 	rule     string      // the rule whose card is shown, by name
 	draft    *ruleDraft  // a rule that is to be turned on or not
+	watches  []string    // the names of the rules /watch has buttons for
+	watch    string      // the watch rule whose card is shown, by name
+	dropped  *watchRule  // a watch rule that was deleted, which can be undone
 }
 
 // A savedScreen is a list, or a torrent's card, as the state file keeps it.
@@ -641,6 +644,8 @@ func (a *application) pressButton(ctx context.Context, query *models.CallbackQue
 		return a.pressRules(ctx, key, scr, arg)
 	case "rs":
 		return a.showMatches(ctx, key.chatID, arg)
+	case "wa":
+		return a.pressWatch(ctx, key, scr, arg)
 	case "sr":
 		return a.pressStatus(ctx, key)
 	case "dr":

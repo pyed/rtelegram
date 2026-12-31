@@ -504,7 +504,7 @@ func TestWatchFollowsAFeed(t *testing.T) {
 	if got := rtorrentFake.requestsContaining(passkey); len(got) > 0 {
 		t.Errorf("rTorrent got the key: %q", got)
 	}
-	if got := lastSentText(t, telegramFake, app, "watch"); got != "Watch rules:\ntv: feed "+tracker.host()+": some show s03 1080p, label tv\n    added 2 releases, the last 0s ago" {
+	if got := lastSentText(t, telegramFake, app, "watch"); got != "Watch rules:\ntv: feed "+tracker.host()+": some show s03 1080p, label tv\n    added 2 releases, the last 0s ago"+tapARule {
 		t.Errorf("watch = %q", got)
 	}
 
@@ -571,12 +571,14 @@ func TestFeedsForPeopleAreRefused(t *testing.T) {
 		if got := add(); got != want && (want != "" || !strings.HasPrefix(got, "Watching tv: ")) {
 			t.Errorf("%s:\n got %q\nwant %q", feed, got, want)
 		}
+		if _, made, _ := app.dropWatch("tv"); made != (want == "") {
+			t.Errorf("%s: made a rule = %v", feed, made)
+		}
 	}
 	tracker.set(func(f *fakeTracker) { f.status = 503 })
 	if got := add(); got != "watch: "+tracker.host()+": HTTP 503 Service Unavailable" {
 		t.Errorf("a feed that is not there = %q", got)
 	}
-	onlyRule(t, app)
 }
 
 // A size that a feed does not say is known once its .torrent file is here, and
@@ -716,7 +718,7 @@ func TestWatchTellsOfFeedsThatFail(t *testing.T) {
 		"films: feed "+tracker.host()+": film\n    ⚠️ the feed at "+tracker.host()+" has failed for 23h59m: HTTP 403 Forbidden\n"+
 		"works: feed "+other.host()+"\n"+
 		"group: feed "+tracker.host()+"\n    ⚠️ the feed at "+tracker.host()+" has failed for 23h59m: HTTP 403 Forbidden\n"+
-		"topic: feed "+tracker.host()+"\n    ⚠️ the feed at "+tracker.host()+" has failed for 23h59m: HTTP 403 Forbidden" {
+		"topic: feed "+tracker.host()+"\n    ⚠️ the feed at "+tracker.host()+" has failed for 23h59m: HTTP 403 Forbidden"+tapARule {
 		t.Errorf("watch = %q", got)
 	}
 	fails := "⚠️ The feed at " + tracker.host() + " has failed for 1d: HTTP 403 Forbidden. Until it works, nothing new comes for these watch rules: "

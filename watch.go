@@ -75,11 +75,17 @@ type watchRule struct {
 	Down int64  `json:"down,omitempty"`
 	Why  string `json:"why,omitempty"`
 	Told bool   `json:"told,omitempty"`
+	// Paused has the rule do nothing until it is resumed.
+	Paused bool `json:"paused,omitempty"`
 }
 
-const watchUsage = "watch: use watch, watch add NAME QUERY, or watch del NAME. QUERY is what to search the indexer for, or " +
-	"the address of an RSS feed and words its releases must have. After it, add can take l=LABEL, d=DIR, " +
-	"not=WORD|WORD, min=SIZE, max=SIZE, seeds=N, once=episode, and once"
+const watchUsage = "watch: use watch, watch add NAME QUERY, watch edit NAME CHANGES, or watch del NAME. QUERY is what to " +
+	"search the indexer for, or the address of an RSS feed and words its releases must have. After it, add can take " +
+	"l=LABEL, d=DIR, not=WORD|WORD, min=SIZE, max=SIZE, seeds=N, once=episode, and once. CHANGES are other words, " +
+	"another address, or options, of which one set to - goes"
+
+// unset is what an option is set to for a rule to have it no more.
+const unset = "-"
 
 // source takes a rule's query apart: a feed's address and the words its
 // releases must have, or no address and what the indexer is asked for.
@@ -107,70 +113,69 @@ func (rule watchRule) sourceName() string {
 	return "the indexer"
 }
 
-// watch answers /watch: list, add NAME QUERY [OPTIONS], del NAME.
+// watch answers /watch: the rules, add NAME QUERY [OPTIONS], edit NAME CHANGES,
+// or del NAME.
 func (a *application) watch(ctx context.Context, chatID int64, arguments []string) {
 	if len(arguments) == 0 {
-		a.send(ctx, chatID, a.watchList())
+		text, keyboard, scr := a.renderWatches()
+		if keyboard == nil {
+			a.send(ctx, chatID, text)
+			return
+		}
+		a.sendScreen(ctx, chatID, text, keyboard, scr)
 		return
 	}
-	switch strings.ToLower(arguments[0]) {
-	case "add":
+	switch action := strings.ToLower(arguments[0]); action {
+	case "add", "edit":
 		if len(arguments) < 3 {
 			a.send(ctx, chatID, watchUsage)
 			return
 		}
-		a.addWatch(ctx, chatID, arguments[1], arguments[2:])
+		a.setWatch(ctx, chatID, arguments[1], arguments[2:], action == "edit")
 	case "del", "rm", "remove":
 		if len(arguments) != 2 {
 			a.send(ctx, chatID, watchUsage)
 			return
 		}
-		found, err := a.dropWatch(arguments[1])
+		rule, found, err := a.dropWatch(arguments[1])
 		switch {
 		case err != nil:
 			a.send(ctx, chatID, "watch: "+plainError(err))
 		case !found:
-			a.send(ctx, chatID, "watch: no rule named "+arguments[1])
+			a.send(ctx, chatID, "watch: "+noWatch(arguments[1]).Error())
 		default:
-			a.send(ctx, chatID, "Stopped watching "+arguments[1])
+			text, keyboard, scr := droppedWatch(rule)
+			a.sendScreen(ctx, chatID, text, keyboard, scr)
 		}
 	default:
 		a.send(ctx, chatID, watchUsage)
 	}
 }
 
-// dropWatch removes the rule called name, and reports whether there was one.
-func (a *application) dropWatch(name string) (found bool, err error) {
-	err = a.state.update(func(data *stateData) {
-		data.Watch = slices.DeleteFunc(data.Watch, func(rule watchRule) bool {
-			matches := strings.EqualFold(rule.Name, name)
-			found = found || matches
-			return matches
-		})
-	})
-	return found, err
+func watchIndex(rules []watchRule, name string) int {
+	return slices.IndexFunc(rules, func(rule watchRule) bool { return strings.EqualFold(rule.Name, name) })
 }
 
-func (a *application) watchList() string {
-	var rules []watchRule
-	a.state.read(func(data *stateData) { rules = slices.Clone(data.Watch) })
-	if len(rules) == 0 {
-		return "No watch rules. Add one with watch add NAME QUERY."
-	}
-	now := a.clock()
-	since := func(unix int64) string { return formatSpan(now.Sub(time.Unix(unix, 0))) }
-	var text strings.Builder
-	text.WriteString("Watch rules:")
-	for _, rule := range rules {
-		fmt.Fprintf(&text, "\n%s: %s%s", rule.Name, rule.what(), rule.options())
-		if rule.Added > 0 {
-			fmt.Fprintf(&text, "\n    added %s, the last %s ago", plural(rule.Added, "release"), since(rule.Last))
+func (a *application) findWatch(name string) (rule watchRule, found bool) {
+	a.state.read(func(data *stateData) {
+		if at := watchIndex(data.Watch, name); at >= 0 {
+			rule, found = data.Watch[at], true
 		}
-		if rule.Down > 0 {
-			fmt.Fprintf(&text, "\n    ⚠️ %s has failed for %s: %s", rule.sourceName(), since(rule.Down), rule.Why)
+	})
+	return rule, found
+}
+
+func noWatch(name string) error { return errors.New("no rule named " + name) }
+
+// dropWatch removes the rule called name, and returns it.
+func (a *application) dropWatch(name string) (rule watchRule, found bool, err error) {
+	err = a.state.update(func(data *stateData) {
+		if at := watchIndex(data.Watch, name); at >= 0 {
+			rule, found = data.Watch[at], true
+			data.Watch = slices.Delete(slices.Clone(data.Watch), at, at+1)
 		}
-	}
-	return text.String()
+	})
+	return rule, found, err
 }
 
 // options describes what a rule asks besides its query, as ", label tv".
@@ -203,34 +208,59 @@ func (rule watchRule) options() string {
 	return text.String()
 }
 
-// parseWatch reads a rule's query and options.
+// parseWatch reads a new rule's query and options.
 func parseWatch(name string, terms []string) (watchRule, error) {
 	if strings.Contains(name, "://") {
 		// Names are shown, and the address of a feed is not.
 		return watchRule{}, errors.New("give the rule a name first: watch add NAME https://… WORDS")
 	}
+	return watchRule{Name: name}.with(terms)
+}
+
+// with returns the rule with what terms say of it: a feed's address, words to
+// look for, and options. What they leave out stays as it is.
+func (rule watchRule) with(terms []string) (watchRule, error) {
 	words, directory, label := addOptions(terms)
-	rule := watchRule{Name: name, Dir: directory, Label: label}
-	var query []string
-	feed := ""
+	for _, option := range []struct {
+		value string
+		field *string
+	}{{directory, &rule.Dir}, {label, &rule.Label}} {
+		switch option.value {
+		case "":
+		case unset:
+			*option.field = ""
+		default:
+			*option.field = option.value
+		}
+	}
+	feed, known := rule.source()
+	var query, not []string
+	address, exclude := "", false
 	for _, word := range words {
 		option, value, given := strings.Cut(word, "=")
+		if !given {
+			option = "" // a word such as max, as in Mad Max
+		}
+		amount := value
+		if value == unset {
+			amount = "0"
+		}
 		var err error
 		switch strings.ToLower(option) {
 		case "not":
-			rule.Not = append(rule.Not, strings.FieldsFunc(value, func(r rune) bool { return r == '|' || r == ',' })...)
+			not, exclude = append(not, strings.FieldsFunc(value, func(r rune) bool { return r == '|' || r == ',' })...), true
 		case "min":
-			rule.Min, err = parseSize(value)
+			rule.Min, err = parseSize(amount)
 		case "max":
-			rule.Max, err = parseSize(value)
+			rule.Max, err = parseSize(amount)
 		case "seeds":
-			if rule.Seeds, err = strconv.Atoi(value); err != nil || rule.Seeds < 0 {
+			if rule.Seeds, err = strconv.Atoi(amount); err != nil || rule.Seeds < 0 {
 				err = errors.New("give a number of seeders")
 			}
 		case "once":
 			switch {
-			case !given:
-				query = append(query, word)
+			case value == unset:
+				rule.Once, rule.Episodes = false, false
 			case strings.HasPrefix(strings.ToLower(value), "episode"):
 				rule.Episodes = true
 			default:
@@ -239,31 +269,34 @@ func parseWatch(name string, terms []string) (watchRule, error) {
 		default:
 			// Phones write the first letter of what is pasted in capitals.
 			scheme, rest, _ := strings.Cut(word, "://")
-			address := strings.ToLower(scheme) + "://" + rest
+			pasted := strings.ToLower(scheme) + "://" + rest
 			switch {
-			case !isFeedAddress(address):
+			case !isFeedAddress(pasted):
 				query = append(query, word)
-			case feed != "":
+			case address != "":
 				return rule, errors.New("a rule follows one feed; add a rule for each")
 			default:
-				if parsed, err := url.Parse(address); err != nil || parsed.Host == "" || strings.ContainsAny(address, " \t\n") {
+				if parsed, err := url.Parse(pasted); err != nil || parsed.Host == "" || strings.ContainsAny(pasted, " \t\n") {
 					return rule, errors.New("that is not the address of a feed")
 				}
-				feed = address
+				address = pasted
 			}
 		}
 		if err != nil {
 			return rule, fmt.Errorf("%s: %w", word, err)
 		}
 	}
+	if exclude {
+		rule.Not = slices.DeleteFunc(not, func(word string) bool { return word == unset })
+	}
 	// once is an option after the query, and a word within it.
 	if last := len(query) - 1; last >= 0 && strings.EqualFold(query[last], "once") {
 		rule.Once, query = true, query[:last]
 	}
-	if feed != "" {
-		query = append([]string{feed}, feedWords(query)...)
+	if feed = cmp.Or(address, feed); feed != "" {
+		query = feedWords(query)
 	}
-	rule.Query = strings.Join(query, " ")
+	rule.Query = strings.TrimSpace(feed + " " + cmp.Or(strings.Join(query, " "), known))
 	switch {
 	case rule.Query == "":
 		return rule, errors.New("give a search query, or the address of a feed")
@@ -303,10 +336,24 @@ func (a *application) releases(ctx context.Context, rule watchRule) ([]searchRes
 
 var errNoIndexer = errors.New("no indexer is configured; set -indexer-url and RT_INDEXER_KEY")
 
-// addWatch creates a rule. The releases there are now are marked seen, so only
-// ones that appear later are added.
-func (a *application) addWatch(ctx context.Context, chatID int64, name string, terms []string) {
-	rule, err := parseWatch(name, terms)
+// setWatch creates a rule, or changes one. The releases there are now are
+// marked seen, so only ones that appear later are added.
+func (a *application) setWatch(ctx context.Context, chatID int64, name string, terms []string, change bool) {
+	old, known := a.findWatch(name)
+	var rule watchRule
+	var err error
+	switch {
+	case change && !known:
+		err = noWatch(name)
+	case change:
+		rule, err = old.with(terms)
+	default:
+		if rule, err = parseWatch(name, terms); err == nil && known {
+			err = watchExists(name)
+		}
+		rule.ChatID = chatID
+		rule.Thread, _ = ctx.Value(messageThreadIDKey{}).(int)
+	}
 	if err == nil {
 		rule.Dir, err = a.downloadDirectory(ctx, rule.Dir)
 	}
@@ -314,56 +361,81 @@ func (a *application) addWatch(ctx context.Context, chatID int64, name string, t
 		a.send(ctx, chatID, "watch: "+plainError(err))
 		return
 	}
-	rule.ChatID = chatID
-	rule.Thread, _ = ctx.Value(messageThreadIDKey{}).(int)
-	results, err := a.releases(ctx, rule)
-	switch {
-	case errors.Is(err, errNoIndexer):
-		a.send(ctx, chatID, "watch: "+err.Error()+", or give the address of a feed: watch add NAME https://… WORDS")
-		return
-	case err == nil:
-		err = rule.try(ctx, results)
+	var results []searchResult
+	asked := !change || !rule.findsAs(old)
+	if asked {
+		results, err = a.releases(ctx, rule)
+		if errors.Is(err, errNoIndexer) {
+			a.send(ctx, chatID, "watch: "+err.Error()+", or give the address of a feed: watch add NAME https://… WORDS")
+			return
+		}
+		if err == nil {
+			err = rule.try(ctx, results)
+		}
+		if err != nil {
+			a.send(ctx, chatID, "watch: "+plainError(err))
+			return
+		}
+		rule.Indexer = ""
+		if feed, _ := rule.source(); feed == "" {
+			rule.Indexer = a.indexer.place()
+		}
+		rule.Down, rule.Why, rule.Told = 0, "", false
 	}
-	if err != nil {
-		a.send(ctx, chatID, "watch: "+plainError(err))
-		return
-	}
-	wanted := rule.wanted(results)
-	rule.skip(results)
-	if feed, _ := rule.source(); feed == "" {
-		rule.Indexer = a.indexer.place()
-	}
-	var exists bool
-	err = a.state.update(func(data *stateData) {
-		exists = slices.ContainsFunc(data.Watch, func(other watchRule) bool { return strings.EqualFold(other.Name, name) })
-		if !exists {
+	wanted := slices.DeleteFunc(rule.wanted(results), rule.knows)
+	err = nil
+	saveErr := a.state.update(func(data *stateData) {
+		at := watchIndex(data.Watch, name)
+		switch {
+		case !change && at >= 0:
+			err = watchExists(name)
+		case !change:
+			rule.skip(results)
 			data.Watch = append(data.Watch, rule)
+		case at < 0:
+			err = noWatch(name)
+		default:
+			// A check may have gone on meanwhile.
+			current := data.Watch[at]
+			rule.Seen, rule.Tries, rule.Added, rule.Last = current.Seen, current.Tries, current.Added, current.Last
+			rule.skip(results)
+			data.Watch[at] = rule
 		}
 	})
-	if err != nil {
+	if err = cmp.Or(err, saveErr); err != nil {
 		a.send(ctx, chatID, "watch: "+plainError(err))
 		return
 	}
-	if exists {
-		a.send(ctx, chatID, "watch: a rule named "+name+" already exists")
-		return
+	text := map[bool]string{false: "Watching ", true: "Changed "}[change] + cutText(rule.Name+": "+rule.what()+rule.options(), maxCutRule) + ". "
+	if rule.Paused {
+		text += "It is paused. "
 	}
-	text := "Watching " + cutText(name+": "+rule.what()+rule.options(), maxCutRule) + ". "
 	switch {
+	case !asked:
 	case len(results) == 0:
 		text += "There are no releases now; new ones are added as they appear."
+	case len(wanted) == 0 && change:
+		text += fmt.Sprintf("Of the %s there now, none is one that it newly looks for.", plural(len(results), "release"))
 	case len(wanted) == 0:
 		text += fmt.Sprintf("Of the %s there now, none is one it looks for; new ones that are will be added as they appear.", plural(len(results), "release"))
 	default:
 		// Seeing what the rule finds tells whether its words are right.
 		text += fmt.Sprintf("New releases are added as they appear. What there is now is skipped: %d of %s would do. Tap one to add it anyway.",
 			len(wanted), plural(len(results), "release"))
-		wanted = wanted[:min(len(wanted), maxFindResults)]
-		list, keyboard := renderResults(text, wanted)
-		a.sendScreen(ctx, chatID, list, keyboard, &screen{results: wanted, addTo: rtapi.DotTorrentWithOptions{Dir: rule.Dir, Label: encodeLabel(rule.Label)}})
+		a.sendFound(ctx, chatID, rule, text, wanted[:min(len(wanted), maxFindResults)], "")
 		return
 	}
-	a.send(ctx, chatID, text)
+	a.send(ctx, chatID, strings.TrimSpace(text))
+}
+
+func watchExists(name string) error {
+	return fmt.Errorf("a rule named %s already exists; watch edit %s changes it", name, name)
+}
+
+// findsAs reports whether a rule looks for just what another does.
+func (rule watchRule) findsAs(other watchRule) bool {
+	return rule.Query == other.Query && slices.Equal(rule.Not, other.Not) && rule.Min == other.Min && rule.Max == other.Max &&
+		rule.Seeds == other.Seeds && rule.Episodes == other.Episodes
 }
 
 // try returns why the releases of a rule's feed cannot be added, going by one
@@ -503,14 +575,31 @@ func (rule *watchRule) skip(results []searchResult) {
 	rule.Seen = keepSeen(seen, listed)
 }
 
-// accepts reports whether a rule wants a result. A size or a number of seeders
-// that nobody says is not held against it: it cannot be judged by them.
-func (rule watchRule) accepts(result searchResult) bool {
-	feed, words := rule.source()
-	return !slices.ContainsFunc(rule.Not, func(word string) bool { return titleHas(result.Title, word) }) &&
-		rule.fits(result.Size) == nil &&
-		(result.Seeders == unknownSeeders || result.Seeders >= rule.Seeds) &&
-		(feed == "" || titleWanted(result.Title, quotedFields(words)))
+// accepts reports whether a rule wants a result.
+func (rule watchRule) accepts(result searchResult) bool { return rule.refuses(result) == nil }
+
+// errOtherRelease says that a release has not the words its rule looks for.
+var errOtherRelease = errors.New("its title has not the words")
+
+// refuses returns why a rule does not want a result, or nil. A size or a number
+// of seeders that nobody says is not held against it: it cannot be judged by
+// them.
+func (rule watchRule) refuses(result searchResult) error {
+	if feed, words := rule.source(); feed != "" && !titleWanted(result.Title, quotedFields(words)) {
+		return errOtherRelease
+	}
+	for _, word := range rule.Not {
+		if titleHas(result.Title, word) {
+			return errUnwanted{"it has " + word}
+		}
+	}
+	if err := rule.fits(result.Size); err != nil {
+		return err
+	}
+	if result.Seeders != unknownSeeders && result.Seeders < rule.Seeds {
+		return errUnwanted{"it has " + plural(result.Seeders, "seeder")}
+	}
+	return nil
 }
 
 // wanted returns the results a rule accepts.
@@ -645,6 +734,7 @@ func (a *application) noteFailures(ctx context.Context, answers map[string]answe
 func (a *application) checkWatches(ctx context.Context) {
 	var rules []watchRule
 	a.state.read(func(data *stateData) { rules = slices.Clone(data.Watch) })
+	rules = slices.DeleteFunc(rules, func(rule watchRule) bool { return rule.Paused })
 	answers := a.askSources(ctx, rules)
 	a.noteFailures(ctx, answers)
 	for _, rule := range rules {
@@ -694,7 +784,7 @@ func (a *application) checkWatches(ctx context.Context) {
 				tell(found.gaveUp)
 			}
 			if found.taken && rule.Once {
-				if _, err := a.dropWatch(rule.Name); err != nil {
+				if _, _, err := a.dropWatch(rule.Name); err != nil {
 					a.logger.Printf("[ERROR] saving that watch %s is over: %s", rule.Name, err)
 				}
 				tell("Stopped watching " + rule.Name + ", which has found its release.")

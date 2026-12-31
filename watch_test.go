@@ -291,7 +291,7 @@ func TestWatchEncodesLabels(t *testing.T) {
 	if len(loads) != 1 || !strings.Contains(strings.Join(loads[0], " "), `d.custom1.set="tv%20shows"`) {
 		t.Fatalf("loads = %q", loads)
 	}
-	if got := lastSentText(t, telegramFake, app, "watch"); got != "Watch rules:\ntv: show, label tv shows, in /downloads/tv\n    added 1 release, the last 0s ago" {
+	if got := lastSentText(t, telegramFake, app, "watch"); got != "Watch rules:\ntv: show, label tv shows, in /downloads/tv\n    added 1 release, the last 0s ago"+tapARule {
 		t.Errorf("watch = %q", got)
 	}
 }

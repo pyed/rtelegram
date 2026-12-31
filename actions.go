@@ -255,7 +255,7 @@ func (a *application) tooLarge(ctx context.Context, torrent *rtapi.Torrent) stri
 		return ""
 	}
 	spaces, err := a.rtorrent.FreeDiskSpacesContext(ctx, torrent.Hash)
-	if err != nil || len(spaces) != 1 || spaces[0] == 0 || torrent.Left <= spaces[0] {
+	if err != nil || spaces[0] == 0 || torrent.Left <= spaces[0] {
 		return ""
 	}
 	return fmt.Sprintf("\n\n⚠️ It needs %s, and only %s is free where it goes.", formatBytes(torrent.Left), formatBytes(spaces[0]))

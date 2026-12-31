@@ -412,6 +412,7 @@ func (a *application) examineIndexer(ctx context.Context, found *checkup) {
 func (a *application) examineWatches(found *checkup) {
 	var rules []watchRule
 	a.state.read(func(data *stateData) { rules = slices.Clone(data.Watch) })
+	rules = slices.DeleteFunc(rules, func(rule watchRule) bool { return rule.Paused })
 	if len(rules) == 0 {
 		return
 	}

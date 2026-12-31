@@ -386,10 +386,10 @@ func TestWatchListsAndDeletesRules(t *testing.T) {
 		}
 	}
 	lastSentText(t, telegramFake, app, "watch add news some query l=news")
-	if got := lastSentText(t, telegramFake, app, "watch add NEWS other"); got != "watch: a rule named NEWS already exists" {
+	if got := lastSentText(t, telegramFake, app, "watch add NEWS other"); got != "watch: a rule named NEWS already exists; watch edit NEWS changes it" {
 		t.Fatalf("duplicate = %q", got)
 	}
-	if got := lastSentText(t, telegramFake, app, "watch"); got != "Watch rules:\nnews: some query, label news" {
+	if got := lastSentText(t, telegramFake, app, "watch"); got != "Watch rules:\nnews: some query, label news"+tapARule {
 		t.Fatalf("list = %q", got)
 	}
 	if got := lastSentText(t, telegramFake, app, "watch del news"); got != "Stopped watching news" {

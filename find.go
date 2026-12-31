@@ -65,6 +65,7 @@ type searchResult struct {
 	Link     string // a .torrent download or a magnet link
 	GUID     string
 	InfoHash string
+	fresh    bool // it is new to the watch rule it is shown for
 }
 
 // key identifies a result across searches, for watch rules: by info-hash when
@@ -288,6 +289,9 @@ func (r searchResult) known() string {
 	}
 	if r.Indexer != "" {
 		known = append(known, r.Indexer)
+	}
+	if r.fresh {
+		known = append(known, "new")
 	}
 	return strings.Join(known, ", ")
 }

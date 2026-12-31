@@ -538,8 +538,9 @@ func (f *fakeRtorrent) call(method string, args []string, body string) (string, 
 		return xmlrpcInt(0), false
 	case "d.free_diskspace":
 		// rTorrent knows where a torrent's data is only once it opens the
-		// torrent; active torrents are open, and the rest here are not.
-		if !f.active(torrent) {
+		// torrent; those that run or are checked are open, and the rest here
+		// are not.
+		if !f.active(torrent) && torrent.State != rtapi.Hashing {
 			return xmlrpcInt(0), false
 		}
 		if space, ok := f.spaceOf[torrent.Hash]; ok {

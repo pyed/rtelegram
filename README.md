@@ -273,7 +273,7 @@ three, a hundred four, and a few thousand six or seven.
 | `quiet HH:MM-HH:MM down N [up N]\|off` | | Lower the limits every night |
 | `digest HH:MM [weekly\|monthly]\|now\|off` | | Get a summary in this chat every day, week, or month |
 | `find QUERY [l=LABEL] [d=DIR]` | | Search an indexer and add a result with a tap |
-| `watch [add NAME [FEED] QUERY\|del NAME]` | | Add new releases from a search or an RSS feed automatically (see [Find and watch](#find-and-watch)) |
+| `watch [add NAME [FEED] QUERY\|edit NAME CHANGES\|del NAME]` | | Add new releases from a search or an RSS feed automatically (see [Find and watch](#find-and-watch)) |
 | `whoami` | | Show your user ID and this chat's ID |
 | `doctor` | | Check that everything works, and say what is wrong (see [When something does not work](#when-something-does-not-work)) |
 | `help`, `version` | | |
@@ -303,7 +303,7 @@ search - Find torrents: search WORDS, or a filter such as label:tv ratio>2 seede
 info - Show torrents' cards with buttons: info HASH...
 add - Add torrents from links or magnets: add LINK... [l=LABEL] [d=DIR]
 find - Search the indexer and add a result: find WORDS [l=LABEL] [d=DIR]
-watch - Add new releases automatically: watch add NAME [FEED] WORDS, watch del NAME
+watch - Add new releases automatically: watch add NAME [FEED] WORDS, or watch to see and change the rules
 rules - Act on torrents automatically: rules add NAME stop|start|label=X|del|deldata FILTER
 files - Skip, prioritize, or send a torrent's files: files HASH [WORDS]
 get - Send a finished file: get HASH [N]
@@ -612,10 +612,21 @@ come:
 
 A release that cannot be added, as while its tracker is down, is tried again at
 the next checks, after newer ones, and given up after eight, which the bot
-tells you. While rTorrent does not answer, releases wait for it. `/watch` lists
-the rules, with how many releases each added, and `/watch del NAME` removes one.
-When `-indexer-url` leads to another indexer, rules skip what that has already,
-as they do when they are made.
+tells you. While rTorrent does not answer, releases wait for it.
+
+`/watch` lists the rules, with how many releases each added. Tap one to pause or
+delete it, or to see what it finds now: the releases it looks for, which of them
+are new, and some that it passes over, and why. `/watch edit NAME` changes a
+rule; send only what is to be different. An option set to `-` goes:
+
+```
+/watch edit show max=8G not=-
+/watch edit show some show s04 2160p
+```
+
+What a changed rule newly looks for is skipped if it is there already, as when a
+rule is made, and so is what another indexer has when `-indexer-url` leads to
+it.
 
 ### RSS feeds
 
@@ -642,6 +653,8 @@ tracker than one for all.
 The address often has your key in it. The bot keeps it in its `-state` file, and
 shows and logs only the host. When a feed, or the indexer, has failed for a day,
 as after a key changed, the bot says so in the chats whose rules follow it.
+`/watch edit NAME https://…` gives a rule another address, and keeps its words
+and what it has seen.
 
 ## Speed limits
 
