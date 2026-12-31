@@ -234,7 +234,7 @@ func TestIntegrationAgainstRTorrent(t *testing.T) {
 
 	b.restart(film, show, gone, asleep)
 
-	b.has("/files "+asleep.hash, "1 file, 48.8 KiB", "1. ✅ asleep.mkv\n48.8 KiB · 100%")
+	b.has("/files "+asleep.hash, "1 file, 48.8 KiB.", "1. ✅ asleep.mkv\n48.8 KiB · 100%")
 	b.say("/get " + asleep.hash)
 	if sent := b.telegram.documents; len(sent) != 2 || sent[1].filename != "asleep.mkv" || sent[1].content != string(asleep.data[0]) {
 		t.Errorf("/get of a file that rTorrent has not opened: %d files were sent", len(sent))

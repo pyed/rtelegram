@@ -51,7 +51,7 @@ func TestFilesListOpensFileCards(t *testing.T) {
 
 	command(app, "files aaaaaaa")
 	list := nextSent(t, telegramFake)
-	if !strings.HasPrefix(list.text, "show\n3 files, 57.2 MiB; downloading 3 of them, 57.2 MiB.") ||
+	if !strings.HasPrefix(list.text, "show\n3 files, 57.2 MiB.\nTap a number") ||
 		!strings.Contains(list.text, "\n2. ✅ Extras/sample.mkv\n3 B · 50%") {
 		t.Fatalf("files list = %q", list.text)
 	}
@@ -86,7 +86,7 @@ func TestFilesListOpensFileCards(t *testing.T) {
 
 	press(app, master, list.messageID, "fl")
 	back := lastEdit(t, telegramFake)
-	if !strings.Contains(back.text, "downloading 2 of them") || !hasButton(back.buttons, "⬜ 2") {
+	if !strings.HasPrefix(back.text, "show\n3 files, 57.2 MiB; 1 skipped, 3 B.\nTap a number") || !hasButton(back.buttons, "⬜ 2") {
 		t.Fatalf("back to the list = %q %v", back.text, buttonTexts(back.buttons))
 	}
 	press(app, master, list.messageID, "fp:normal")
@@ -106,11 +106,14 @@ func TestFilesFilterNarrowsTheListAndBulkChoices(t *testing.T) {
 
 	command(app, "files aaaaaaa MKV extras")
 	list := nextSent(t, telegramFake)
-	if !strings.Contains(list.text, `1 match "MKV extras".`) || strings.Contains(list.text, "e01.mkv") ||
+	if !strings.Contains(list.text, `57.2 MiB. 1 matches "MKV extras".`) || strings.Contains(list.text, "e01.mkv") ||
 		!hasButton(list.buttons, "⬜ Skip these") || !hasButton(list.buttons, "✅ 2") || hasButton(list.buttons, "✅ 1") {
 		t.Fatalf("filtered list = %q %v", list.text, buttonTexts(list.buttons))
 	}
 	press(app, master, list.messageID, "fp:skip")
+	if answer := lastAnswer(t, telegramFake).text; answer != "1 file: skip" {
+		t.Errorf("answer = %q", answer)
+	}
 	rtorrentFake.set(func(f *fakeRtorrent) {
 		for _, file := range f.files[torrent.Hash] {
 			if want := file.Path == "Extras/sample.mkv"; (file.Priority == rtapi.FileSkip) != want {

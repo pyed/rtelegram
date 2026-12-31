@@ -93,18 +93,26 @@ func (a *application) renderFiles(torrent *rtapi.Torrent, files []rtapi.File, fi
 	if len(files) == 0 {
 		text.WriteString("No files yet; rTorrent is still fetching the torrent's metadata.")
 	} else {
-		var size, wanted uint64
-		selected := 0
+		var size, skipped uint64
+		skips := 0
 		for _, file := range files {
 			size += file.Size
-			if file.Priority != rtapi.FileSkip {
-				selected++
-				wanted += file.Size
+			if file.Priority == rtapi.FileSkip {
+				skips++
+				skipped += file.Size
 			}
 		}
-		fmt.Fprintf(&text, "%d files, %s; downloading %d of them, %s.", len(files), formatBytes(size), selected, formatBytes(wanted))
+		fmt.Fprintf(&text, "%s, %s", plural(len(files), "file"), formatBytes(size))
+		if skips > 0 {
+			fmt.Fprintf(&text, "; %d skipped, %s", skips, formatBytes(skipped))
+		}
+		text.WriteString(".")
 		if filter != "" {
-			fmt.Fprintf(&text, " %d match %q.", len(matches), filter)
+			verb := "match"
+			if len(matches) == 1 {
+				verb = "matches"
+			}
+			fmt.Fprintf(&text, " %d %s %q.", len(matches), verb, filter)
 		}
 		if len(matches) > 0 {
 			text.WriteString("\nTap a number to skip, prioritize, or send that file.\n")
@@ -252,7 +260,7 @@ func (a *application) pressFilePriority(ctx context.Context, key screenKey, scr 
 		for _, file := range matches {
 			priorities[file.Index] = priority
 		}
-		toast = fmt.Sprintf("%d files: %s", len(matches), priorityNames[priority])
+		toast = fmt.Sprintf("%s: %s", plural(len(matches), "file"), priorityNames[priority])
 	default:
 		indexText, name, _ := strings.Cut(choice, ":")
 		index, err := strconv.Atoi(indexText)
