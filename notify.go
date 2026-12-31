@@ -529,7 +529,7 @@ func (a *application) diskEvents(ctx context.Context, w *watcher, downloads rtap
 		w.lowDisk = true
 		return []event{{kind: eventDisk, text: fmt.Sprintf("💾 Low disk space: %s free where rTorrent saves data.", formatBytes(free))}}
 	case free >= a.lowDisk+a.lowDisk/10 && w.lowDisk:
-		errored, err := a.torrentsIn(ctx, "error", rtapi.FieldName|rtapi.FieldPath)
+		errored, err := a.torrentsIn(ctx, "error", rtapi.FieldName|rtapi.FieldSize|rtapi.FieldPath)
 		if err != nil {
 			return nil // the next check asks again
 		}

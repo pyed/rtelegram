@@ -15,7 +15,7 @@ import (
 // makes a folder that is missing, and says which do not run, and why.
 
 // startFields are what tells whether a torrent runs, and why it does not.
-const startFields = rtapi.FieldName | rtapi.FieldState | rtapi.FieldAdded | rtapi.FieldFinished | rtapi.FieldPath
+const startFields = rtapi.FieldName | rtapi.FieldState | rtapi.FieldSize | rtapi.FieldAdded | rtapi.FieldFinished | rtapi.FieldPath
 
 // startLooks is how many times torrents that were started are looked at while
 // rTorrent checks the data of some, which comes first. That is quick when

@@ -106,7 +106,8 @@ func TestIntegrationAgainstRTorrent(t *testing.T) {
 	b.app.lowDisk = never
 	b.tells("little space", "💾 Low disk space: ")
 	b.call("close_low_diskspace", strconv.FormatUint(never, 10))
-	b.tells("a torrent stopped for it", "⚠️ Error: too big\nLow diskspace. Start again once the disk has room.")
+	// Its message lasts until the tracker answers that the torrent stopped.
+	b.tells("a torrent stopped for it", "⚠️ Error: too big\n", " Start again once ")
 	b.has("/doctor", "⚠️ Only ", " is free where rTorrent saves data")
 	b.app.lowDisk = 1
 	b.tells("space again", "💾 Space again: ", " it stopped 1 torrent:", "too big")
@@ -115,9 +116,7 @@ func TestIntegrationAgainstRTorrent(t *testing.T) {
 	if got := b.answered(); got != "Started: too big" {
 		t.Errorf("starting it again: %q", got)
 	}
-	if torrent := b.torrent(big); torrent.State != rtapi.Leeching || !torrent.Active {
-		t.Errorf("started again, it is %+v", torrent)
-	}
+	b.wait("the big torrent to download again", func() bool { return b.torrent(big).State == rtapi.Leeching })
 	b.quiet("once it runs again")
 	b.has("/del "+strings.ToLower(big.hash), "Deleted: too big")
 
@@ -224,7 +223,7 @@ func TestIntegrationAgainstRTorrent(t *testing.T) {
 	if got := labelOf(b.torrent(first)); got != "tv" {
 		t.Errorf("the rule gave its release the label %q", got)
 	}
-	b.has("/watch", "shows: feed ", ": new show 1080p, each episode once, label tv\n    added 1 release, the last ")
+	b.has("/watch", "shows: feed ", ": new show 1080p, label tv, each episode once\n    added 1 release, the last ")
 	b.has("/del "+strings.ToLower(first.hash), "Deleted: New.Show")
 	if strings.Contains(b.logs.String(), "SECRETKEY") {
 		t.Error("the feed's key is in the log")

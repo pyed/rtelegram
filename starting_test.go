@@ -428,7 +428,7 @@ func TestMissingData(t *testing.T) {
 // Errors of rTorrent's own are told as such, with what they mean, also when it
 // left no message.
 func TestErrorsOfRTorrentsOwn(t *testing.T) {
-	const closed = "Closed by rTorrent, since the disk is nearly full or the data cannot be read."
+	const closed = "Closed by rTorrent: the disk is nearly full, or the data cannot be read. Start again once that is solved."
 	const lost = "Download registered as completed, but hash check returned unfinished chunks."
 	torrents := rtapi.Torrents{
 		{Name: "a", Hash: strings.Repeat("A", 40), State: rtapi.Error, Message: lost},

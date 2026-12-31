@@ -873,6 +873,28 @@ func TestSpaceAgain(t *testing.T) {
 		t.Fatalf("pressed again = %+v", answer)
 	}
 
+	// The message is gone once a tracker answers that the torrent stopped. Only
+	// downloads are stopped for lack of space.
+	check(1 << 30)
+	done := torrent("done", "D")
+	done.Completed = done.Size
+	fail("", torrents[0], done)
+	fail("Tracker: [Failure reason \"stopped\"]", torrents[1])
+	rtorrentFake.set(func(f *fakeRtorrent) {
+		f.torrents = append(slices.Clone(torrents), done)
+		for _, torrent := range []*rtapi.Torrent{torrents[0], torrents[1], done} {
+			f.runOf(torrent).hashingFailed = true
+		}
+	})
+	if sent := check(8 << 30); len(sent) != 1 || !strings.HasSuffix(sent[0].text, " it stopped 2 torrents:\n• one\n• two") {
+		t.Fatalf("without the message = %+v", sent)
+	}
+	press(app, master, sent[0].messageID, "sa")
+	if got := nextSent(t, telegramFake); got.text != "Started: one, two" {
+		t.Fatalf("started = %q", got.text)
+	}
+	rtorrentFake.set(func(f *fakeRtorrent) { f.torrents = torrents })
+
 	// Others that stopped, and none, are no reason to say so.
 	check(1 << 30)
 	fail("Tracker: [Timeout was reached]", torrents[0])

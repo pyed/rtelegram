@@ -17,10 +17,15 @@ func errorText(torrent *rtapi.Torrent) (text string, own bool) {
 	text = strings.TrimSpace(torrent.Message)
 	own = text != "" && !strings.HasPrefix(text, "Tracker: [")
 	if !own && torrent.State == rtapi.Error && !torrent.Active {
-		return "Closed by rTorrent, since the disk is nearly full or the data cannot be read.", true
+		return closedSilently, true
 	}
 	return text, own
 }
+
+// closedSilently is said of a torrent that rTorrent closed without a message, or
+// with one that is gone: a tracker's answer, as to the torrent having stopped,
+// takes its place.
+const closedSilently = "Closed by rTorrent: the disk is nearly full, or the data cannot be read. Start again once that is solved."
 
 // missingData is how rTorrent's message begins when data that was complete is
 // not all there.
@@ -36,10 +41,15 @@ func dataMissing(torrent *rtapi.Torrent) bool {
 // its disk was all but full, as close_low_diskspace has it do.
 const noSpace = "Low diskspace"
 
-// outOfSpace reports whether rTorrent stopped a torrent for lack of space. It
-// does not start it again by itself.
+// outOfSpace reports whether rTorrent stopped a torrent for lack of space, or a
+// download without saying why, which is most likely the same. It does not start
+// them again by itself.
 func outOfSpace(torrent *rtapi.Torrent) bool {
-	return torrent.State == rtapi.Error && !torrent.Active && strings.HasPrefix(torrent.Message, noSpace)
+	if torrent.State != rtapi.Error || torrent.Active {
+		return false
+	}
+	why, _ := errorText(torrent)
+	return strings.HasPrefix(why, noSpace) || why == closedSilently && torrent.Left > 0
 }
 
 // errorHints are what errors of rTorrent's own mean, and what to do about them,
