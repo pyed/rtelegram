@@ -557,8 +557,8 @@ type retry struct {
 	wait time.Duration
 }
 
-// movedMark is what the state keeps of a torrent that a rule moved.
-func movedMark(hash string) string { return strings.ToUpper(hash[:min(len(hash), 16)]) }
+// hashMark is what the state keeps of a torrent that a rule moved, or told of.
+func hashMark(hash string) string { return strings.ToUpper(hash[:min(len(hash), 16)]) }
 
 // movedBefore returns the marks of the torrents that a rule moved.
 func (a *application) movedBefore(rule torrentRule) map[string]bool {
@@ -586,7 +586,7 @@ func (a *application) toMove(ctx context.Context, now time.Time, rule torrentRul
 	before := a.movedBefore(rule)
 	return filterTorrents(targets, func(torrent *rtapi.Torrent) bool {
 		place := remotePath(torrent)
-		return place != "" && !isInside(folder, place) && !before[movedMark(torrent.Hash)] && !now.Before(memory.retries[torrent.Hash].at)
+		return place != "" && !isInside(folder, place) && !before[hashMark(torrent.Hash)] && !now.Before(memory.retries[torrent.Hash].at)
 	}), nil
 }
 
@@ -606,7 +606,7 @@ func (a *application) moveByRule(ctx context.Context, now time.Time, rule torren
 	before := a.movedBefore(rule)
 	var settled rtapi.Torrents
 	plan.groups = slices.DeleteFunc(plan.groups, func(group rtapi.Torrents) bool {
-		moved := slices.ContainsFunc(group, func(torrent *rtapi.Torrent) bool { return before[movedMark(torrent.Hash)] })
+		moved := slices.ContainsFunc(group, func(torrent *rtapi.Torrent) bool { return before[hashMark(torrent.Hash)] })
 		if moved {
 			settled = append(settled, group...)
 		}
@@ -640,7 +640,7 @@ func (a *application) noteMoved(ctx context.Context, rule torrentRule, torrents 
 	loaded := make(map[string]bool)
 	hashes, err := a.rtorrent.HashesContext(ctx)
 	for _, hash := range hashes {
-		loaded[movedMark(hash)] = true
+		loaded[hashMark(hash)] = true
 	}
 	if err := a.state.update(func(data *stateData) {
 		if ruleIndex(data.Rules, rule.Name) < 0 {
@@ -651,7 +651,7 @@ func (a *application) noteMoved(ctx context.Context, rule torrentRule, torrents 
 			marks = slices.DeleteFunc(marks, func(mark string) bool { return !loaded[mark] })
 		}
 		for _, torrent := range torrents {
-			if mark := movedMark(torrent.Hash); !slices.Contains(marks, mark) {
+			if mark := hashMark(torrent.Hash); !slices.Contains(marks, mark) {
 				marks = append(marks, mark)
 			}
 		}

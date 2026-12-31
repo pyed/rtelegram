@@ -310,7 +310,7 @@ info - Show torrents' cards with buttons: info HASH...
 add - Add torrents from links or magnets: add LINK... [l=LABEL] [d=DIR]
 find - Search the indexer and add a result: find WORDS [l=LABEL] [d=DIR]
 watch - Add new releases automatically: watch add NAME [FEED] WORDS, or watch to see and change the rules
-rules - Act on torrents automatically: rules add NAME stop|start|label=X|move=DIR|del|deldata FILTER
+rules - Act on torrents automatically: rules add NAME tell|stop|start|label=X|move=DIR|del|deldata FILTER
 files - Skip, prioritize, or send a torrent's files: files HASH [WORDS]
 get - Send a finished file: get HASH [N]
 start - Start torrents: start HASH... or start all
@@ -480,6 +480,7 @@ A rule acts by itself on the torrents that match a filter, written as
 [`/search`](#searching) takes it:
 
 ```
+/rules add enough tell is:private ratio>1 seeded>14d
 /rules add done stop is:seeding ratio>2 seeded>30d
 /rules add linux label=iso tracker:linux.example
 /rules add films move=movies label:film is:finished
@@ -488,14 +489,21 @@ A rule acts by itself on the torrents that match a filter, written as
 /rules add room deldata keep=200G is:seeding seeded>30d -label:keep
 ```
 
-After its name comes what it does: `stop`, `start`, `label=NAME` (`label=-`
-removes labels), `move=FOLDER`, which [moves their data](#moving-data), `del`,
-or `deldata`, which removes torrents with their data.
+After its name comes what it does: `tell`, `stop`, `start`, `label=NAME`
+(`label=-` removes labels), `move=FOLDER`, which
+[moves their data](#moving-data), `del`, or `deldata`, which removes torrents
+with their data.
 The bot answers with the torrents the rule would act on now, and does nothing
 until you tap ✅ Turn on. Then the rule acts on those, and every 15 minutes on
 torrents that come to match, and says what it did in the chat that added it.
 `/rules` lists the rules. Tap one to see what it would do now, to pause it, to
 mute it, so that it only says what went wrong, or to delete it.
+
+A rule with `tell` only tells you of torrents, such as those that have seeded
+for as long as their tracker asks. It leaves out what matches when you turn it
+on, and tells you of each other torrent once, when two checks in a row found it.
+It does so again only after the torrent has not matched for a day, since a speed
+or an error comes and goes.
 
 Rules that remove torrents take care, since nobody is watching:
 
@@ -767,6 +775,9 @@ about. Each is a button to turn on or off:
   even between two checks. The bot starts
   while rTorrent is down, as after a reboot that starts rTorrent later, so it
   can say so.
+
+For anything else, make a [rule](#rules) with `tell`, which tells you of
+torrents that come to match a filter.
 
 `/notify on` and `/notify off` turn everything on or off at once. In a group
 with topics, notifications go to the topic `/notify` was sent from.

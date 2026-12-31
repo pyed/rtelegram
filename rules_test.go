@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -78,6 +79,7 @@ func (b *ruleBench) rules() []torrentRule {
 func TestParseRule(t *testing.T) {
 	for text, want := range map[string]torrentRule{
 		"stop ratio>2":                             {Action: bulkStop, Filter: "ratio>2"},
+		"Tell is:downloading downspeed<10K":        {Action: ruleTell, Filter: "is:downloading downspeed<10K"},
 		"START is:stopped -label:keep":             {Action: bulkStart, Filter: "is:stopped -label:keep"},
 		"label=tv tracker:tv.example":              {Action: bulkLabel, Label: "tv", Filter: "tracker:tv.example"},
 		`label="TV Shows"  "some show" -label:tv`:  {Action: bulkLabel, Label: "TV Shows", Filter: `"some show" -label:tv`},
@@ -105,7 +107,10 @@ func TestParseRule(t *testing.T) {
 		}
 	}
 	for text, want := range map[string]string{
-		"pause ratio>2":             `"pause" is not something a rule does: use stop, start, label=NAME, move=FOLDER, del, or deldata`,
+		"pause ratio>2":             `"pause" is not something a rule does: use tell, stop, start, label=NAME, move=FOLDER, del, or deldata`,
+		"tell=me ratio>2":           "tell takes no value",
+		"tell max=5 ratio>2":        `"max=5" is not a term`,
+		"tell x limit:5":            "a rule acts on every torrent that matches",
 		"stop=1 ratio>2":            "stop takes no value",
 		"stop":                      "give something to look for",
 		"label ratio>2":             "say which label, as label=tv",
@@ -181,8 +186,8 @@ func TestAddingARuleShowsItsWorkFirst(t *testing.T) {
 	if edit := lastEdit(t, telegramFake); !strings.HasPrefix(edit.text, "Rule old is on: it stops torrents matching is:seeding.\n\nStopped ") || !strings.Contains(edit.text, names) {
 		t.Fatalf("turned on = %q", edit.text)
 	}
-	if rules := bench.rules(); len(rules) != 1 || rules[0] != (torrentRule{Name: "old", Action: bulkStop, Filter: "is:seeding", ChatID: 111}) {
-		t.Fatalf("rules = %+v", rules)
+	if rules := bench.rules(); len(rules) != 1 || rules[0] != (torrentRule{Name: "old", Action: bulkStop, Filter: "is:seeding", ChatID: 111}) || app.state.data.Told != nil {
+		t.Fatalf("rules = %+v, and it keeps %v", rules, app.state.data.Told)
 	}
 	press(app, master, draft.messageID, "ru:on")
 	if answer := lastAnswer(t, telegramFake); !answer.alert || len(bench.rules()) != 1 {
@@ -269,6 +274,182 @@ func TestRulesActOnWhatComesToMatch(t *testing.T) {
 	}
 	if !strings.Contains(bench.logs.String(), "[INFO] rule enough: Stopped 1 torrent. • delta") {
 		t.Errorf("log = %q", bench.logs)
+	}
+}
+
+// tells checks the rules, and returns what a rule that tells of torrents says,
+// with its buttons.
+func (b *ruleBench) tells() string {
+	b.Helper()
+	b.now = b.now.Add(rulesInterval)
+	b.app.checkRules(context.Background(), b.now)
+	var said []string
+	for len(b.telegram.sent) > 0 {
+		message := <-b.telegram.sent
+		said = append(said, strings.Join(append([]string{message.text}, buttonTexts(message.buttons)...), "|"))
+	}
+	return strings.Join(said, "\n\n")
+}
+
+// A rule can only tell of torrents. It leaves out those that match when it is
+// turned on, and tells of each other one once, when two checks in a row found
+// it, and again when it has not matched for a day.
+func TestRulesThatTell(t *testing.T) {
+	names := []string{"alpha", "beta", "gamma", "delta"}
+	var torrents rtapi.Torrents
+	for i, name := range names {
+		torrents = append(torrents, &rtapi.Torrent{Name: name, Hash: strings.Repeat(string(rune('A'+i)), 40), State: rtapi.Seeding, Size: 100, Completed: 100, Ratio: 1})
+	}
+	torrents[0].Ratio = 3
+	bench := newRuleBench(t, torrents)
+	ratio := func(ratio float64, names ...string) {
+		bench.rtorrent.set(func(f *fakeRtorrent) {
+			for _, torrent := range f.torrents {
+				if slices.Contains(names, torrent.Name) {
+					torrent.Ratio = ratio
+				}
+			}
+		})
+	}
+	groupCommand(bench.app, -5, 7, "/rules add rich tell ratio>2")
+	draft := nextSent(t, bench.telegram)
+	if draft.text != "Rule rich tells you of torrents matching ratio>2.\n\nIt matches 1 torrent now:\n• alpha\n\n"+
+		"Once it is on, it tells you of each torrent that comes to match, once two checks in a row, 15 minutes apart, find it." {
+		t.Fatalf("draft = %q", draft.text)
+	}
+	press(bench.app, master, draft.messageID, "ru:on") // in the chat of presses, 111
+	if len(bench.rules()) != 0 {
+		t.Fatal("another chat's draft was turned on")
+	}
+	if _, alert := bench.app.pressRules(context.Background(), screenKey{-5, draft.messageID}, bench.app.screenAt(screenKey{-5, draft.messageID}), "on"); alert {
+		t.Fatal("the rule was not turned on")
+	}
+	if edit := lastEdit(t, bench.telegram); edit.text != "Rule rich is on: it tells you of torrents matching ratio>2." || edit.buttons != nil {
+		t.Fatalf("turned on = %q", edit.text)
+	}
+	quiet := func(checks int, when string) {
+		t.Helper()
+		for range checks {
+			if said := bench.tells(); said != "" {
+				t.Fatalf("%s, it says %q", when, said)
+			}
+		}
+	}
+	quiet(3, "while only alpha matches")
+	ratio(3, "beta")
+	quiet(1, "when beta matches for the first time")
+	if said := bench.tells(); said != "🤖 Rule rich\nbeta matches ratio>2.|ℹ️ Details=t:"+torrents[1].Hash {
+		t.Fatalf("of beta, it says %q", said)
+	}
+	if chats, threads := bench.telegram.chatIDs, bench.telegram.threadIDs; chats[len(chats)-1] != -5 || threads[len(threads)-1] != 7 {
+		t.Errorf("told in chat %d, topic %d", chats[len(chats)-1], threads[len(threads)-1])
+	}
+	quiet(3, "once it told of beta")
+
+	// One that matches only now and then is not told of, nor again.
+	ratio(1, "beta")
+	ratio(3, "gamma")
+	quiet(1, "when gamma matches for the first time")
+	ratio(3, "beta")
+	ratio(1, "gamma")
+	quiet(1, "when gamma does not match any more")
+	ratio(3, "gamma")
+	quiet(1, "when gamma matches again")
+	ratio(3, "delta")
+	bench.rtorrent.set(func(f *fakeRtorrent) { f.torrents[3].State = rtapi.Hashing })
+	if said := bench.tells(); said != "🤖 Rule rich\ngamma matches ratio>2.|ℹ️ Details=t:"+torrents[2].Hash {
+		t.Fatalf("of gamma, it says %q", said)
+	}
+	quiet(1, "while delta is checked")
+
+	// A restart forgets nothing it told of.
+	bench.app.state.path = filepath.Join(t.TempDir(), "state.json")
+	restart := func() {
+		t.Helper()
+		loaded, err := loadState(bench.app.state.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bench.app.state, bench.app.ruleMemories, bench.app.rulesPID = loaded, nil, 0
+	}
+	bench.rtorrent.set(func(f *fakeRtorrent) { f.torrents[3].State = rtapi.Seeding })
+	quiet(1, "when delta is checked")
+	if said := bench.tells(); said != "🤖 Rule rich\ndelta matches ratio>2.|ℹ️ Details=t:"+torrents[3].Hash {
+		t.Fatalf("of delta, it says %q", said)
+	}
+	told := bench.now
+	restart()
+	quiet(3, "after a restart")
+	restart()
+	bench.now = told.Add(40 * oneDay)
+	quiet(3, "after it did not run for long")
+
+	// What has not matched for a day is news again, and not before.
+	last := bench.now
+	ratio(1, "beta", "gamma")
+	bench.now = last.Add(oneDay - 3*rulesInterval)
+	quiet(1, "when two do not match")
+	ratio(3, "beta", "gamma")
+	quiet(2, "when they match again within a day")
+	last = bench.now
+	ratio(1, "beta", "gamma")
+	bench.now = last.Add(oneDay - rulesInterval)
+	quiet(1, "when they did not match for a day")
+	ratio(3, "beta", "gamma")
+	quiet(1, "when they match again after a day")
+	if said := bench.tells(); said != "🤖 Rule rich\n2 torrents match ratio>2:\n• beta\n• gamma|🔍 Show them=rs:rich" {
+		t.Fatalf("of two, it says %q", said)
+	}
+	quiet(1, "once it told of both")
+	if marks := bench.app.state.data.Told["rich"]; len(marks) != 4 {
+		t.Errorf("it remembers %v", marks)
+	}
+	// rTorrent has restarted, so what a check found before it does not count.
+	ratio(1, "alpha")
+	bench.now = bench.now.Add(oneDay)
+	quiet(1, "when alpha does not match")
+	ratio(3, "alpha")
+	quiet(1, "when alpha matches again")
+	bench.rtorrent.set(func(f *fakeRtorrent) { f.pid++ })
+	quiet(1, "after a restart of rTorrent")
+	if said := bench.tells(); !strings.Contains(said, "alpha matches") {
+		t.Errorf("after two checks since rTorrent's restart, it says %q", said)
+	}
+
+	// What it says is short, however long names and filters are.
+	long := strings.Repeat("x", 3000)
+	if got := foundText(torrentRule{Filter: long}, rtapi.Torrents{{Name: long}}); telegramLength(got) > maxCutName+maxCutMessage+10 {
+		t.Errorf("of a long name and filter it says %d characters", telegramLength(got))
+	}
+
+	// A rule that was deleted meanwhile tells nothing, and leaves nothing behind.
+	rule := bench.rules()[0]
+	if _, found, err := bench.app.dropRule("RICH"); !found || err != nil || len(bench.app.state.data.Told) != 0 {
+		t.Fatalf("deleted: %v, %v, and kept %v", found, err, bench.app.state.data.Told)
+	}
+	if found := bench.app.newMatches(bench.now, rule, torrents, map[string]bool{torrents[0].Hash: true}); found != nil || len(bench.app.state.data.Told) != 0 {
+		t.Errorf("a rule that was deleted finds %v, and keeps %v", found, bench.app.state.data.Told)
+	}
+}
+
+// The card of a rule that tells has no button to mute it, since to tell is all
+// it does.
+func TestCardOfARuleThatTells(t *testing.T) {
+	bench := newRuleBench(t, seedingTorrents(2), torrentRule{Name: "big", Action: ruleTell, Filter: "size>1T"})
+	command(bench.app, "rules")
+	list := nextSent(t, bench.telegram)
+	press(bench.app, master, list.messageID, "ru:0")
+	card := lastEdit(t, bench.telegram)
+	if got := strings.Join(buttonTexts(card.buttons), ","); got != "⏸ Pause=ru:pause,🔍 Show matches=rs:big,🗑 Delete rule=ru:del,« Rules=ru:list" ||
+		card.text != "Rule big tells you of torrents matching size>1T.\n\nNo torrent matches now." {
+		t.Errorf("card = %q, %s", card.text, got)
+	}
+	press(bench.app, master, list.messageID, "ru:del")
+	if got := lastSentText(t, bench.telegram, bench.app, "rules add big tell size>1T"); !strings.HasPrefix(got, "Deleted the rule big. This adds it again:\n/rules add big tell size>1T") {
+		t.Errorf("deleted = %q", got)
+	}
+	if draft := nextSent(t, bench.telegram); !strings.HasPrefix(draft.text, "Rule big tells you of torrents matching size>1T.\n\nNo torrent matches now.\n\nOnce it is on, it tells you of each torrent") {
+		t.Errorf("draft = %q", draft.text)
 	}
 }
 

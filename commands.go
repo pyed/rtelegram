@@ -36,7 +36,7 @@ var botCommands = []botCommand{
 	{"add", "ad", "Add torrents from links or magnets: add LINK... [l=LABEL] [d=DIR]"},
 	{"find", "", "Search the indexer and add a result: find WORDS [l=LABEL] [d=DIR]"},
 	{"watch", "", "Add new releases automatically: watch add NAME [FEED] WORDS, or watch to see and change the rules"},
-	{"rules", "", "Act on torrents automatically: rules add NAME stop|start|label=X|move=DIR|del|deldata FILTER"},
+	{"rules", "", "Act on torrents automatically: rules add NAME tell|stop|start|label=X|move=DIR|del|deldata FILTER"},
 	{"files", "fi", "Skip, prioritize, or send a torrent's files: files HASH [WORDS]"},
 	{"get", "", "Send a finished file: get HASH [N]"},
 	{"start", "st", "Start torrents: start HASH... or start all"},

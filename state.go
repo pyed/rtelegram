@@ -32,11 +32,12 @@ type stateData struct {
 	// Watch holds the rules that add new search results automatically.
 	Watch []watchRule `json:"watch,omitempty"`
 	// Rules act on the torrents their filters choose. Removals are what each,
-	// by name, removed in the last day, and Moved the torrents it moved, as
-	// movedMark has them.
-	Rules    []torrentRule             `json:"rules,omitempty"`
-	Removals map[string][]removalCount `json:"removals,omitempty"`
-	Moved    map[string][]string       `json:"moved,omitempty"`
+	// by name, removed in the last day, Moved the torrents it moved, and Told
+	// those it told of, with when they matched last, as hashMark has them.
+	Rules    []torrentRule               `json:"rules,omitempty"`
+	Removals map[string][]removalCount   `json:"removals,omitempty"`
+	Moved    map[string][]string         `json:"moved,omitempty"`
+	Told     map[string]map[string]int64 `json:"told,omitempty"`
 	// Scrub is how often all data is read, and how far that is, and Damaged what
 	// is wrong with torrents' data, by hash.
 	Scrub   *scrubbing        `json:"scrub,omitempty"`
