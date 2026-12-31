@@ -167,8 +167,14 @@ func (a *application) pressBulkAction(ctx context.Context, key screenKey, scr *s
 // still shows.
 func (a *application) redrawBulk(ctx context.Context, key screenKey, scr *screen, toast string) (string, bool) {
 	bulk := scr.bulk
-	// The question whether to delete data says how much there is.
-	current, _, err := a.listTorrents(ctx, key.chatID, bulk.spec, rtapi.FieldSize)
+	var more rtapi.Fields
+	switch bulk.action {
+	case bulkStart:
+		more = rtapi.FieldState // the question says whose data is missing
+	case bulkDelData:
+		more = rtapi.FieldSize // the question says how much there is
+	}
+	current, _, err := a.listTorrents(ctx, key.chatID, bulk.spec, more)
 	if err != nil {
 		return plainError(err), true
 	}
@@ -223,6 +229,9 @@ func (a *application) renderBulk(bulk *bulkAction, targets rtapi.Torrents) (stri
 	switch bulk.action {
 	case bulkStart:
 		question, confirm = "Start "+described+"?", fmt.Sprintf("▶ Start %d", count)
+		if missing := filterTorrents(targets, dataMissing); len(missing) > 0 {
+			question += fmt.Sprintf("\n\n⚠️ The data of %d was missing. rTorrent looks for it again, and downloads what it does not find: is the disk mounted?\n", len(missing))
+		}
 	case bulkStop:
 		question, confirm = "Stop "+described+"?", fmt.Sprintf("⏸ Stop %d", count)
 	case bulkCheck:
@@ -300,30 +309,31 @@ func (a *application) runBulk(ctx context.Context, chatID int64, bulk *bulkActio
 		a.logger.Printf("[ERROR] %s %s: %s", bulk.action, plural(len(targets), "torrent"), err)
 		return mutationError(bulk.action, targets, err) + note
 	}
-	return done + namesOf(targets) + note
+	return done + note
 }
 
 // act does an action on targets, other than removing them with their data,
 // and returns what to say when it is done.
 func (a *application) act(ctx context.Context, action, label string, targets rtapi.Torrents) (done string, err error) {
-	count := plural(len(targets), "torrent")
+	count, names := plural(len(targets), "torrent"), namesOf(targets)
 	switch action {
 	case bulkStart:
-		return "Started " + count + ".", a.rtorrent.StartContext(ctx, targets...)
+		idle, err := a.startTorrents(ctx, targets)
+		return startText(targets, idle), err
 	case bulkStop:
-		return "Stopped " + count + ".", a.rtorrent.StopContext(ctx, targets...)
+		return "Stopped " + count + "." + names, a.rtorrent.StopContext(ctx, targets...)
 	case bulkCheck:
-		return "Checking " + count + ".", a.rtorrent.CheckContext(ctx, targets...)
+		return "Checking " + count + "." + names, a.rtorrent.CheckContext(ctx, targets...)
 	case bulkAnnounce:
-		return "Announced " + count + ".", a.rtorrent.AnnounceContext(ctx, targets...)
+		return "Announced " + count + "." + names, a.rtorrent.AnnounceContext(ctx, targets...)
 	case bulkLabel:
 		done = fmt.Sprintf("Labelled %s: %s.", count, label)
 		if label == "" {
 			done = "Removed the label of " + count + "."
 		}
-		return done, a.rtorrent.SetLabelContext(ctx, encodeLabel(label), targets...)
+		return done + names, a.rtorrent.SetLabelContext(ctx, encodeLabel(label), targets...)
 	case bulkDel:
-		return "Removed " + count + " from rTorrent; their data stays on disk.", a.rtorrent.DeleteMetadataContext(ctx, targets...)
+		return "Removed " + count + " from rTorrent; their data stays on disk." + names, a.rtorrent.DeleteMetadataContext(ctx, targets...)
 	}
 	return "", fmt.Errorf("there is no action %q", action)
 }

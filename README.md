@@ -321,6 +321,14 @@ The bot replies `Added:` only once the torrent appears in rTorrent, and says so
 when it is already loaded. rTorrent fetches links in the background; if nothing
 appears within 15 seconds, the bot reports that instead.
 
+rTorrent does not say so when it cannot start a torrent. So the bot looks at
+the torrents it started, and says which do not run, and why. The folder a
+torrent is added to need not exist, for example: the bot has rTorrent make it,
+inside the download root. `/start all` starts the torrents that do not run, but
+for those whose data went missing, as when rTorrent started before a disk was
+mounted: it would download all of it again. Once the disk is back, start them
+with ☰ in `/errors`, and rTorrent finds the data.
+
 Group commands must start with `/`, and replies to commands in forum topics stay
 in the same topic. `/start` without torrents named, as Telegram sends it when
 someone opens a chat with the bot, shows the list of commands.
@@ -435,9 +443,10 @@ Rules that remove torrents take care, since nobody is watching:
   data with one that stays are kept, and nothing goes while the place of some
   torrent's data is unknown.
 
-No rule touches a torrent that rTorrent is checking. Errors come and go with
-tracker outages, so to remove what a tracker deleted, use `is:unregistered`,
-not `is:error`.
+No rule touches a torrent that rTorrent is checking, and one that starts
+torrents leaves those that rTorrent stopped for an error, such as a full disk
+or missing data. Errors come and go with tracker outages, so to remove what a
+tracker deleted, use `is:unregistered`, not `is:error`.
 
 ## Acting on whole lists
 
@@ -594,9 +603,10 @@ Send `/notify` in any chat, private or group, to choose what the bot tells it
 about. Each is a button to turn on or off:
 
 - **Completed downloads**, with a button to open the torrent's card.
-- **New errors**, such as a tracker rejecting a torrent. A message about
-  several errors that include unregistered torrents has a 🧹 button that lists
-  them, to remove them (see [Unregistered torrents](#unregistered-torrents)).
+- **New errors**, such as a tracker rejecting a torrent, or a full disk, with
+  what to do about it. A message about several errors that include unregistered
+  torrents has a 🧹 button that lists them, to remove them (see
+  [Unregistered torrents](#unregistered-torrents)).
 - **Stalled downloads**, when a download makes no progress for `-stall-after`.
 - **Low disk space**, when free space where rTorrent saves data drops below
   `-low-disk`. The bot warns again only after space recovers.
@@ -715,6 +725,8 @@ and why.
 - `RT_` variables now set every setting, not just the five they did. One set
   for something else, such as `RT_STATE`, takes effect.
 - In a private chat, a message that starts with a link adds it.
+- `/start all` leaves torrents whose data is missing, and says how to start
+  them.
 
 ### Upgrading to v3
 

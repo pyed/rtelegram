@@ -136,7 +136,7 @@ func TestAddConfirmationListsOnlyHashes(t *testing.T) {
 		"https://tracker.example/new.torrent",
 	} {
 		rtorrentFake, client := newFakeRtorrent(t, library...)
-		added := &rtapi.Torrent{Name: "New", Hash: strings.Repeat("F", 40), Age: 1 << 40}
+		added := &rtapi.Torrent{Name: "New", Hash: strings.Repeat("F", 40), Age: 1 << 40, State: rtapi.Leeching}
 		telegramFake := &fakeTelegram{sent: make(chan sentMessage, 4)}
 		app := &application{
 			bot: newTestBot(t, telegramFake, "123:SECRET"), rtorrent: client,

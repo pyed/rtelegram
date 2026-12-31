@@ -337,10 +337,11 @@ func TestCommandsAskOnlyForTheTorrentsNamed(t *testing.T) {
 	command(app, "stop all")
 	command(app, "start all")
 	lists := rtorrentFake.lists()
-	for _, call := range lists[len(lists)-2:] {
-		if fields := strings.Join(call[2:], " "); fields != "d.hash= d.name=" {
-			t.Errorf("listed %s to stop or start all, want the names", fields)
-		}
+	if fields := strings.Join(lists[len(lists)-2][2:], " "); fields != "d.hash= d.name=" {
+		t.Errorf("listed %s to stop all, want the names", fields)
+	}
+	if fields := strings.Join(lists[len(lists)-1][2:], " "); !strings.HasPrefix(fields, "not=$d.is_active= d.hash= d.name= ") || strings.Contains(fields, "rate") {
+		t.Errorf("listed %s to start all, want those that do not run", fields)
 	}
 	rtorrentFake.set(func(f *fakeRtorrent) { f.torrents = nil })
 	drain(telegramFake)

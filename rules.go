@@ -189,12 +189,13 @@ func (r torrentRule) targets(filter *filter, torrents rtapi.Torrents, now time.T
 		if state == rtapi.Hashing || !filter.matches(torrent, now) {
 			return false
 		}
-		stopped := state == rtapi.Stopped || state == rtapi.Complete
 		switch r.Action {
 		case bulkStart:
-			return stopped
+			// Not one that an error stopped: rTorrent would download data that is
+			// missing again, or go on filling a disk that is nearly full.
+			return state == rtapi.Stopped || state == rtapi.Complete
 		case bulkStop:
-			return !stopped
+			return torrent.Active
 		case bulkLabel:
 			return labelOf(torrent) != r.Label
 		}
@@ -296,9 +297,10 @@ func (a *application) applyRules(ctx context.Context, now time.Time, rules []tor
 			listed = true
 		}
 		targets := rule.targets(filter, torrents, now)
+		before := memory.match(targets)
 		if rule.removes() {
 			var tooMany string
-			if targets, tooMany = memory.due(rule, targets, now); tooMany != "" && memory.news("max", "told") {
+			if targets, tooMany = memory.due(rule, targets, before, now); tooMany != "" && memory.news("max", "told") {
 				say(true, tooMany, []models.InlineKeyboardButton{button("🔍 Show them", "rs:"+rule.Name)})
 			}
 		}
@@ -313,11 +315,10 @@ func (a *application) applyRules(ctx context.Context, now time.Time, rules []tor
 	return notices
 }
 
-// due returns those of matching, the torrents a rule that removes them
-// matches now, that it is to remove: the ones it matched at the last check
-// too. When they are more than it may remove, it is none, and tooMany says so.
-func (m *ruleMemory) due(rule torrentRule, matching rtapi.Torrents, now time.Time) (due rtapi.Torrents, tooMany string) {
-	before := m.matched
+// match notes the torrents a rule matches now, and returns the hashes of those
+// it matched at the last check.
+func (m *ruleMemory) match(matching rtapi.Torrents) (before map[string]bool) {
+	before = m.matched
 	m.matched = make(map[string]bool, len(matching))
 	for _, torrent := range matching {
 		m.matched[torrent.Hash] = true
@@ -327,6 +328,13 @@ func (m *ruleMemory) due(rule torrentRule, matching rtapi.Torrents, now time.Tim
 			delete(m.told, hash) // it is news again if it comes back
 		}
 	}
+	return before
+}
+
+// due returns those of matching, the torrents a rule that removes them
+// matches now, that it is to remove: the ones it matched at the last check
+// too. When they are more than it may remove, it is none, and tooMany says so.
+func (m *ruleMemory) due(rule torrentRule, matching rtapi.Torrents, before map[string]bool, now time.Time) (due rtapi.Torrents, tooMany string) {
 	m.removed = slices.DeleteFunc(m.removed, func(at time.Time) bool { return now.Sub(at).Abs() >= oneDay })
 	if len(matching)+len(m.removed) <= rule.limit() {
 		delete(m.told, "max")
@@ -345,13 +353,30 @@ func (m *ruleMemory) due(rule torrentRule, matching rtapi.Torrents, now time.Tim
 func (a *application) applyRule(ctx context.Context, now time.Time, rule torrentRule, memory *ruleMemory, targets rtapi.Torrents) (text string, problem bool) {
 	removed := func(count int) { memory.removed = append(memory.removed, slices.Repeat([]time.Time{now}, count)...) }
 	if rule.Action != bulkDelData {
-		done, err := a.act(ctx, rule.Action, rule.Label, targets)
+		var done string
+		var idle map[*rtapi.Torrent]string
+		var err error
+		if rule.Action == bulkStart {
+			if idle, err = a.startTorrents(ctx, targets); err == nil {
+				// What does not start for the reason it did not before is no news.
+				targets = filterTorrents(targets, func(torrent *rtapi.Torrent) bool {
+					if reason, ok := idle[torrent]; ok && !memory.news(torrent.Hash, reason) {
+						delete(idle, torrent)
+						return false
+					}
+					return true
+				})
+				done = startText(targets, idle)
+			}
+		} else {
+			done, err = a.act(ctx, rule.Action, rule.Label, targets)
+		}
 		if rule.removes() {
 			removed(len(targets)) // or fewer, when err says so
 		}
 		if err == nil {
 			delete(memory.told, "error")
-			return done + namesOf(targets), false
+			return done, len(idle) > 0
 		}
 		if text = mutationError(rule.Action, targets, err); !memory.news("error", text) {
 			return "", true

@@ -77,6 +77,8 @@ func TestBulkActionsAskAndActOnlyOnWhatTheListShowed(t *testing.T) {
 	if answer := lastAnswer(t, telegramFake); !answer.alert || len(rtorrentFake.called("d.stop")) != 2 {
 		t.Fatalf("bc on the outcome = %+v", answer)
 	}
+	// Someone starts Alpha and Beta again.
+	rtorrentFake.set(func(f *fakeRtorrent) { f.torrents[0].State, f.torrents[1].State = rtapi.Seeding, rtapi.Seeding })
 	press(app, master, list.messageID, "back")
 	if back := lastEdit(t, telegramFake); !strings.Contains(back.text, "Epsilon") || !hasButton(back.buttons, "☰ All 3…") {
 		t.Fatalf("back to the list = %q %v", back.text, buttonTexts(back.buttons))

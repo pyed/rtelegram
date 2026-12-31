@@ -90,16 +90,14 @@ func stateIs(state string) func(*rtapi.Torrent) bool {
 
 // torrentStates are the values of is:.
 var torrentStates = map[string]torrentState{
-	"downloading": {rtapi.FieldState, &rtapi.IsDownloading, stateIs(rtapi.Leeching)},
-	"seeding":     {rtapi.FieldState, nil, stateIs(rtapi.Seeding)},
-	"complete":    {rtapi.FieldState, &rtapi.IsInactive, stateIs(rtapi.Complete)},
-	"stopped": {rtapi.FieldState, &rtapi.IsInactive, func(t *rtapi.Torrent) bool {
-		return stateOf(t) == rtapi.Stopped || stateOf(t) == rtapi.Complete
-	}},
+	"downloading":  {rtapi.FieldState, &rtapi.IsDownloading, stateIs(rtapi.Leeching)},
+	"seeding":      {rtapi.FieldState, nil, stateIs(rtapi.Seeding)},
+	"complete":     {rtapi.FieldState, &rtapi.IsInactive, stateIs(rtapi.Complete)},
+	"stopped":      {rtapi.FieldState, &rtapi.IsInactive, stopped},
 	"checking":     {rtapi.FieldState, &rtapi.IsChecking, stateIs(rtapi.Hashing)},
-	"error":        {rtapi.FieldState, &rtapi.HasMessage, stateIs(rtapi.Error)},
+	"error":        {rtapi.FieldState, &rtapi.MayHaveError, stateIs(rtapi.Error)},
 	"active":       {rtapi.FieldSpeed, &rtapi.IsTransferring, func(t *rtapi.Torrent) bool { return t.DownRate > 0 || t.UpRate > 0 }},
-	"unregistered": {rtapi.FieldState | rtapi.FieldPrivate, &rtapi.HasMessage, unregistered},
+	"unregistered": {rtapi.FieldState | rtapi.FieldPrivate, &rtapi.MayHaveError, unregistered},
 	"private":      {rtapi.FieldPrivate, nil, func(t *rtapi.Torrent) bool { return t.Private }},
 	"finished":     {hasAllFields, nil, hasAll},
 	"unfinished":   {hasAllFields, nil, func(t *rtapi.Torrent) bool { return !hasAll(t) }},

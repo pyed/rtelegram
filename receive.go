@@ -239,15 +239,22 @@ func (a *application) downloadDirectory(ctx context.Context, requested string) (
 	if requested == "" {
 		return "", nil
 	}
-	root := a.downloadRoot
-	if root == "" {
-		stats, err := a.rtorrent.StatsContext(ctx)
-		if err != nil {
-			return "", err
-		}
-		root = stats.Directory
+	root, err := a.downloadRootPath(ctx)
+	if err != nil {
+		return "", err
 	}
 	return confineDirectory(root, requested)
+}
+
+func (a *application) downloadRootPath(ctx context.Context) (string, error) {
+	if a.downloadRoot != "" {
+		return a.downloadRoot, nil
+	}
+	stats, err := a.rtorrent.StatsContext(ctx)
+	if err != nil {
+		return "", err
+	}
+	return stats.Directory, nil
 }
 
 // confineDirectory places a relative directory under root and accepts an

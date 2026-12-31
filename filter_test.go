@@ -20,7 +20,7 @@ var filterNow = time.Date(2026, 10, 5, 14, 0, 0, 0, time.UTC)
 func libraryToFilter() rtapi.Torrents {
 	ago := func(d time.Duration) uint64 { return uint64(filterNow.Add(-d).Unix()) }
 	hash := func(c string) string { return strings.Repeat(c, 40) }
-	return rtapi.Torrents{
+	torrents := rtapi.Torrents{
 		{Name: "Big.Bunny 1080p", Hash: hash("A"), State: rtapi.Seeding, Size: 10 << 30, Completed: 10 << 30, Ratio: 2.5, UpTotal: 25 << 30, UpRate: 1 << 20,
 			Label: "Movies", Started: ago(41 * oneDay), Finished: ago(40 * oneDay), Directory: "/downloads/films/Big.Bunny", MultiFile: true, Private: true, TrackerCount: 1,
 			Tracker: &url.URL{Scheme: "https", Host: "tracker.example.org"}},
@@ -35,6 +35,10 @@ func libraryToFilter() rtapi.Torrents {
 			Message: `Tracker: [Failure reason "Unregistered torrent"]`, Started: ago(5 * oneDay), Finished: ago(5 * oneDay)},
 		{Name: "check -x size>1G", Hash: hash("1"), State: rtapi.Hashing},
 	}
+	for _, torrent := range torrents {
+		torrent.Active = torrent.State == rtapi.Seeding || torrent.State == rtapi.Leeching || torrent.State == rtapi.Error
+	}
+	return torrents
 }
 
 func shortNames(torrents rtapi.Torrents) string {
@@ -154,18 +158,18 @@ func TestFiltersChooseTorrents(t *testing.T) {
 // is left to it.
 func TestFiltersHaveRTorrentChoose(t *testing.T) {
 	for query, want := range map[string]*rtapi.Condition{
-		"is:error":               &rtapi.HasMessage,
+		"is:error":               &rtapi.MayHaveError,
 		"is:downloading":         &rtapi.IsDownloading,
 		"is:checking":            &rtapi.IsChecking,
 		"is:active":              &rtapi.IsTransferring,
 		"is:stopped":             &rtapi.IsInactive,
 		"is:complete":            &rtapi.IsInactive,
-		"is:unregistered":        &rtapi.HasMessage,
+		"is:unregistered":        &rtapi.MayHaveError,
 		"message:timeout":        &rtapi.HasMessage,
 		"is:stopped|complete":    &rtapi.IsInactive,
-		"is:error|unregistered":  &rtapi.HasMessage,
-		"bunny size>1G is:error": &rtapi.HasMessage,
-		"is:error is:active":     &rtapi.HasMessage,
+		"is:error|unregistered":  &rtapi.MayHaveError,
+		"bunny size>1G is:error": &rtapi.MayHaveError,
+		"is:error is:active":     &rtapi.MayHaveError,
 		// These hold for torrents that rTorrent would leave out.
 		"is:error|active":      nil,
 		"is:seeding|error":     nil,

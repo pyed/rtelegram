@@ -92,8 +92,9 @@ func TestCommandHandlers(t *testing.T) {
 		{"info takes a bracketed prefix", []string{"info <bbb>"}, []reply{{has: []string{"Ubuntu\nSeeding"}}}, nil},
 		{"stop takes short prefixes", []string{"sp a cc"}, []reply{{is: "Stopped: Debian, Arch"}}, calledWith("d.stop", "A", "C")},
 		{"stop", []string{"sp aaaaaaa"}, []reply{{is: "Stopped: Debian"}}, calledWith("d.stop", "A")},
-		{"start all", []string{"st all"}, []reply{{is: "Started: Debian, Ubuntu, Arch, Fedora, Gentoo"}},
-			calledWith("d.start", "A", "B", "C", "D", "E")},
+		{"stop all and more", []string{"stop all a"}, []reply{{is: `stop: no torrent matches hash prefix "all"`}}, calledWith("d.stop")},
+		// Those that run already are left alone.
+		{"start all", []string{"st all"}, []reply{{is: "Started: Arch, Fedora"}}, calledWith("d.start", "C", "D")},
 		{"check", []string{"ck ccccccc"}, []reply{{is: "Checking: Arch"}}, calledWith("d.check_hash", "C")},
 		{"announce", []string{"announce a b"}, []reply{{is: "Announced: Debian, Ubuntu"}}, calledWith("d.tracker_announce", "A", "B")},
 		{"announce all", []string{"announce all"}, []reply{{is: "Announced: Debian, Ubuntu, Arch, Fedora, Gentoo"}},
@@ -296,7 +297,7 @@ func TestCommandsOverSCGI(t *testing.T) {
 	loadByName(rtorrentFake, "release")
 	for text, want := range map[string]string{
 		"list":                        "<aaa> Debian\n",
-		"info aaa":                    "Debian\nLeeching",
+		"info ccc":                    "Arch\nStopped",
 		"stop aaa bbb":                "Stopped: Debian, Ubuntu",
 		"check zzz":                   `check: no torrent matches hash prefix "zzz"`,
 		"add " + magnetFor("release"): "Added: <",

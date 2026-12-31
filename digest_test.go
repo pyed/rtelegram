@@ -258,7 +258,7 @@ func TestDigestSummarizesTheDay(t *testing.T) {
 	torrents = append(torrents,
 		&rtapi.Torrent{Name: "old", Hash: strings.Repeat("A", 40), State: rtapi.Seeding, Finished: unix(now.Add(-48 * time.Hour)), Age: unix(now.Add(-96 * time.Hour))},
 		&rtapi.Torrent{Name: "fresh", Hash: strings.Repeat("B", 40), State: rtapi.Leeching, Age: unix(now.Add(-time.Hour))},
-		&rtapi.Torrent{Name: "broken", Hash: strings.Repeat("C", 40), State: rtapi.Error, Message: "failed", Age: unix(now.Add(-96 * time.Hour))},
+		&rtapi.Torrent{Name: "broken", Hash: strings.Repeat("C", 40), State: rtapi.Error, Message: "Tracker: [failed]", Age: unix(now.Add(-96 * time.Hour))},
 		// It has all of the files it is to have, and seeds them.
 		&rtapi.Torrent{Name: "some of its files", Hash: strings.Repeat("D", 40), State: rtapi.Leeching, Partial: true, Size: 10, Completed: 5, Age: unix(now.Add(-96 * time.Hour))},
 	)
@@ -292,7 +292,7 @@ func TestDigestSummarizesTheDay(t *testing.T) {
 			"\n• gone.example, 3 torrents: Tracker: [Failure reason \"Unregistered torrent\"]" +
 			"\n• slow.example, 2 torrents: Tracker: [Timeout was reached]" +
 			"\n• gone.example: Tracker: [Timeout was reached] (error 5)" +
-			"\n• unknown: failed (broken)" +
+			"\n• unknown: Tracker: [failed] (broken)" +
 			"\n\nFree space: 10.0 GiB",
 	} {
 		if !strings.Contains(got, want) {

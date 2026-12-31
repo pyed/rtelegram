@@ -56,8 +56,9 @@ func TestIntegrationAgainstRTorrent(t *testing.T) {
 	// A single file in a folder of its own, private, from a tracker that lets
 	// the bot's rTorrent in.
 	film := swarm.torrent(t, "Film é 2160p.mkv", true, testFile{"", 700_001})
+	// Neither of its folders is there, and rTorrent makes only the last.
 	reply := b.upload(film, "movies/new l=Movies")
-	if !strings.Contains(reply, "> Film é 2160p.mkv") {
+	if !strings.HasSuffix(reply, "> Film é 2160p.mkv") {
 		t.Fatalf("adding the film: %q", reply)
 	}
 	b.wait("the film to connect to its peer", func() bool { return film.requested() })

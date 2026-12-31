@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"path"
 	"strconv"
 	"strings"
 	"sync"
@@ -34,8 +35,12 @@ type fakeRtorrent struct {
 	freeSpace uint64                  // d.free_diskspace for every active torrent
 	spaceOf   map[string]uint64       // d.free_diskspace for some, by hash
 	files     map[string][]rtapi.File // by torrent hash
-	load      func(body string) *rtapi.Torrent
-	stall     chan struct{} // when set, requests wait until it is closed
+	runs      map[string]*fakeRun     // by torrent hash
+	// missing are the folders that are not there, nor the one they go in, so
+	// that rTorrent cannot make them when it starts a torrent in one.
+	missing map[string]bool
+	load    func(body string) *rtapi.Torrent
+	stall   chan struct{} // when set, requests wait until it is closed
 	// onCall, when set, sees each call's method as the call arrives.
 	onCall func(method string)
 	// refuseLimits makes setting the global limits fail.
@@ -54,6 +59,75 @@ type fakeRtorrent struct {
 	// listed counts the values lists were answered with, by getter: what
 	// writing them costs rTorrent.
 	listed map[string]int
+}
+
+// A fakeRun is what an rTorrent knows of whether it runs a torrent, besides the
+// torrent's state.
+type fakeRun struct {
+	started       bool // d.state: it was told to start the torrent, which may not run
+	hashingFailed bool // d.hashing_failed
+	idle          bool // it does not run, for a torrent in the state Error
+	// broken is one it failed to start, which fails again until it is closed.
+	broken bool
+}
+
+func (f *fakeRtorrent) runOf(torrent *rtapi.Torrent) *fakeRun {
+	run := f.runs[torrent.Hash]
+	if run == nil {
+		run = &fakeRun{}
+		if f.runs == nil {
+			f.runs = make(map[string]*fakeRun)
+		}
+		f.runs[torrent.Hash] = run
+	}
+	return run
+}
+
+// active reports whether the fake runs a torrent.
+func (f *fakeRtorrent) active(torrent *rtapi.Torrent) bool {
+	switch torrent.State {
+	case rtapi.Leeching, rtapi.Seeding:
+		return true
+	case rtapi.Error:
+		return !f.runOf(torrent).idle
+	}
+	return false
+}
+
+// start does what d.start does: nothing for a torrent it has down as started,
+// though it may not run, and nothing that shows when it fails.
+func (f *fakeRtorrent) start(torrent *rtapi.Torrent) {
+	run := f.runOf(torrent)
+	run.hashingFailed = false
+	if run.started || f.active(torrent) || torrent.State == rtapi.Hashing {
+		return
+	}
+	run.started = true
+	if run.broken = run.broken || f.missing[torrentFolder(torrent)]; run.broken {
+		return
+	}
+	torrent.Started = max(torrent.Started, 1)
+	switch {
+	case torrent.State == rtapi.Error:
+		run.idle = false // its message stays
+	case torrent.State == rtapi.Complete:
+		torrent.State = rtapi.Seeding
+	default:
+		torrent.State = rtapi.Leeching
+	}
+}
+
+// stop does what d.stop does.
+func (f *fakeRtorrent) stop(torrent *rtapi.Torrent) {
+	f.runOf(torrent).started = false
+	switch torrent.State {
+	case rtapi.Leeching:
+		torrent.State = rtapi.Stopped
+	case rtapi.Seeding:
+		torrent.State = rtapi.Complete
+	case rtapi.Error:
+		f.runOf(torrent).idle = true
+	}
 }
 
 type fakeCall struct {
@@ -223,6 +297,8 @@ func (v xmlrpcCallValue) text() string {
 		return *v.Base64
 	case v.I8 != nil:
 		return *v.I8
+	case v.Array != nil:
+		return strings.Join(texts(v.Array), " ")
 	}
 	return v.Text
 }
@@ -324,6 +400,13 @@ func (f *fakeRtorrent) call(method string, args []string, body string) (string, 
 			rows = append(rows, xmlrpcArray(fields...))
 		}
 		return xmlrpcArray(rows...), false
+	case "execute.throw":
+		if len(args) != 7 || args[1] != "sh" || args[2] != "-c" || !strings.Contains(args[3], "mkdir") {
+			f.t.Errorf("unexpected command %q", args)
+			return xmlrpcFault(-503, "bad call"), true
+		}
+		delete(f.missing, path.Join(args[5], args[6]))
+		return xmlrpcInt(0), false
 	case "view.size":
 		return xmlrpcInt(int64(len(f.torrents))), false
 	case "load.start", "load.start_verbose", "load.normal", "load.verbose",
@@ -331,6 +414,13 @@ func (f *fakeRtorrent) call(method string, args []string, body string) (string, 
 		if f.load != nil {
 			if torrent := f.load(body); torrent != nil {
 				f.torrents = append(f.torrents, torrent)
+				starts := strings.Contains(method, "start")
+				if torrent.State == "" || starts && f.missing[torrentFolder(torrent)] {
+					torrent.State = rtapi.Stopped
+					if starts {
+						f.start(torrent)
+					}
+				}
 			}
 		}
 		return xmlrpcInt(0), false
@@ -407,7 +497,30 @@ func (f *fakeRtorrent) call(method string, args []string, body string) (string, 
 			return xmlrpcFault(-501, "Invalid index."), true
 		}
 		return xmlrpcString(torrent.Tracker.String()), false
-	case "d.start", "d.stop", "d.check_hash", "d.tracker_announce":
+	case "branch":
+		// Conditions, each with the commands it is for, up to the first that holds.
+		for i := 1; i+1 < len(args); i += 2 {
+			if !f.holds(torrent, args[i]) {
+				continue
+			}
+			for _, command := range strings.Fields(args[i+1]) {
+				if value, fault := f.call(strings.TrimSuffix(command, "="), args[:1], body); fault {
+					return value, true
+				}
+			}
+			break
+		}
+		return xmlrpcInt(0), false
+	case "d.start":
+		f.start(torrent)
+		return xmlrpcInt(0), false
+	case "d.stop":
+		f.stop(torrent)
+		return xmlrpcInt(0), false
+	case "d.close":
+		f.runOf(torrent).broken = false
+		return xmlrpcInt(0), false
+	case "d.check_hash", "d.tracker_announce":
 		return xmlrpcInt(0), false
 	case "d.erase":
 		f.torrents = append(f.torrents[:index:index], f.torrents[index+1:]...)
@@ -415,7 +528,7 @@ func (f *fakeRtorrent) call(method string, args []string, body string) (string, 
 	case "d.free_diskspace":
 		// rTorrent knows where a torrent's data is only once it opens the
 		// torrent; active torrents are open, and the rest here are not.
-		if torrent.State != rtapi.Leeching && torrent.State != rtapi.Seeding && torrent.State != rtapi.Error {
+		if !f.active(torrent) {
 			return xmlrpcInt(0), false
 		}
 		if space, ok := f.spaceOf[torrent.Hash]; ok {
@@ -505,9 +618,11 @@ func (f *fakeRtorrent) value(torrent *rtapi.Torrent, name string) (value any, ok
 	case "d.base_path":
 		value = torrent.Path
 	case "d.is_active":
-		value = bit(state == rtapi.Leeching || state == rtapi.Seeding || state == rtapi.Error)
-	case "d.connection_current":
-		value = map[bool]string{true: "seed", false: "leech"}[state == rtapi.Seeding]
+		value = bit(f.active(torrent))
+	case "d.state":
+		value = bit(f.active(torrent) || f.runOf(torrent).started)
+	case "d.hashing_failed":
+		value = bit(f.runOf(torrent).hashingFailed)
 	case "d.complete":
 		value = bit(state == rtapi.Seeding || state == rtapi.Complete)
 	case "d.hashing":

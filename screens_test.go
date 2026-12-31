@@ -405,9 +405,9 @@ func TestListsAndCardsOutliveARestart(t *testing.T) {
 	}
 
 	app = restarted(t, app)
-	press(app, master, list.messageID, "a:stop")
-	if stopped := rtorrentFake.called("d.stop"); len(stopped) != 1 || stopped[0][0] != torrents[21].Hash {
-		t.Fatalf("stopped %v from a card after a restart", stopped)
+	press(app, master, list.messageID, "a:check")
+	if checked := rtorrentFake.called("d.check_hash"); len(checked) != 1 || checked[0][0] != torrents[21].Hash {
+		t.Fatalf("checked %v from a card after a restart", checked)
 	}
 	press(app, master, list.messageID, "back")
 	if page := lastEdit(t, telegramFake); !strings.Contains(page.text, "Page 3 of 3, 24 torrents") {

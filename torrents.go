@@ -262,8 +262,8 @@ func formatTorrentInfo(torrent *rtapi.Torrent) string {
 	if label := labelOf(torrent); label != "" {
 		info.WriteString("\nLabel: " + label)
 	}
-	if torrent.Message != "" {
-		info.WriteString("\n" + cutText(torrent.Message, maxCardMessage))
+	if text, _ := errorText(torrent); text != "" {
+		info.WriteString("\n" + withHint(cutText(text, maxCardMessage)))
 	}
 	if unregistered(torrent) {
 		info.WriteString("\nIts tracker no longer has it.")

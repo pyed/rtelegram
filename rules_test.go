@@ -51,6 +51,15 @@ func (b *ruleBench) check() []string {
 	return drain(b.telegram)
 }
 
+// seed has every torrent seed, as when someone starts those that were stopped.
+func (b *ruleBench) seed() {
+	b.rtorrent.set(func(f *fakeRtorrent) {
+		for _, torrent := range f.torrents {
+			torrent.State = rtapi.Seeding
+		}
+	})
+}
+
 // called returns the first letters of the hashes a method was called with
 // since the last time.
 func (b *ruleBench) called(method string) string {
@@ -503,9 +512,11 @@ func TestPausedRulesDoNothing(t *testing.T) {
 		}
 	}
 	pause(false)
+	bench.seed()
 	if sent := bench.check(); len(sent) != 1 || !strings.HasPrefix(sent[0], "🤖 Rule halt\nStopped 2 torrents.") {
 		t.Fatalf("resumed = %q", sent)
 	}
+	bench.seed()
 	if sent := bench.check(); len(sent) != 2 || !strings.HasPrefix(sent[1], "🤖 Rule gone\nRemoved 1 torrent") {
 		t.Fatalf("at the second check since = %q", sent)
 	}
@@ -556,9 +567,11 @@ func TestRulesTellRefusalsOnce(t *testing.T) {
 		t.Fatalf("refused = %q", sent)
 	}
 	bench.called("")
+	bench.seed()
 	if sent := bench.check(); len(sent) != 0 || bench.called("d.stop") != "AB" {
 		t.Fatalf("refused again = %q", sent)
 	}
+	bench.seed()
 	// It is muted, so what it does is not told.
 	bench.rtorrent.set(func(f *fakeRtorrent) { f.faults = nil })
 	if sent := bench.check(); len(sent) != 0 || bench.called("d.stop") != "AB" {
@@ -568,6 +581,7 @@ func TestRulesTellRefusalsOnce(t *testing.T) {
 		t.Errorf("log = %q", bench.logs)
 	}
 	bench.rtorrent.set(func(f *fakeRtorrent) { f.faults = map[string]bool{"d.stop " + f.torrents[0].Hash: true} })
+	bench.seed()
 	if sent := bench.check(); len(sent) != 1 {
 		t.Fatalf("refused after it worked = %q", sent)
 	}
@@ -586,6 +600,7 @@ func TestRulesThatCannotBeReadDoNothing(t *testing.T) {
 		!strings.HasPrefix(sent[1], `🤖 Rule stranger`+"\n"+`archive: there is no action "archive"`) || !strings.HasPrefix(sent[2], "🤖 Rule halt\nStopped 1 torrent.") {
 		t.Fatalf("first check = %q", sent)
 	}
+	bench.seed()
 	if sent := bench.check(); len(sent) != 1 || bench.called("d.erase") != "" {
 		t.Fatalf("second check = %q", sent)
 	}

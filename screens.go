@@ -260,14 +260,6 @@ func (spec listSpec) emptyText() string {
 	return listKinds[spec.kind].empty
 }
 
-func renderTorrentErrors(torrents rtapi.Torrents, prefixes map[string]string) string {
-	var output strings.Builder
-	for _, torrent := range torrents {
-		fmt.Fprintf(&output, "<%s> %s\n%s\n\n", torrentRef(torrent, prefixes), torrent.Name, torrent.Message)
-	}
-	return output.String()
-}
-
 // listTorrents returns the torrents spec selects, with what the list shows of
 // them and more, and the hash prefixes of every loaded torrent, so that
 // references stay unique.
@@ -401,7 +393,7 @@ func (a *application) renderCard(torrent *rtapi.Torrent, scr *screen) (string, *
 		return text, &models.InlineKeyboardMarkup{InlineKeyboard: append(rows, []models.InlineKeyboardButton{button("« Back", "n")})}
 	}
 	toggle := button("⏸ Stop", "a:stop")
-	if torrent.State == rtapi.Stopped || torrent.State == rtapi.Complete {
+	if stopped(torrent) {
 		toggle = button("▶ Start", "a:start")
 	}
 	removals := []models.InlineKeyboardButton{button("🗑 Remove", "a:del")}
@@ -413,8 +405,8 @@ func (a *application) renderCard(torrent *rtapi.Torrent, scr *screen) (string, *
 		last = append(last, button("« Back", "back"))
 	}
 	second := []models.InlineKeyboardButton{button("🏷 Label", "a:label")}
-	if torrent.State != rtapi.Stopped && torrent.State != rtapi.Complete {
-		second = append(second, button("📣 Announce", "a:announce")) // stopped torrents do not
+	if torrent.Active {
+		second = append(second, button("📣 Announce", "a:announce")) // others do not
 	}
 	return formatTorrentInfo(torrent), &models.InlineKeyboardMarkup{InlineKeyboard: [][]models.InlineKeyboardButton{
 		{toggle, button("🔍 Check", "a:check")}, second, removals, last,
@@ -693,9 +685,14 @@ func (a *application) cardAction(ctx context.Context, key screenKey, scr *screen
 		return plainError(err), true
 	}
 	var toast string
+	idle := false
 	switch action {
 	case "start":
-		err, toast = a.rtorrent.StartContext(ctx, torrent), "Started"
+		var why map[*rtapi.Torrent]string
+		why, err = a.startTorrents(ctx, rtapi.Torrents{torrent})
+		if toast = "Started"; why[torrent] != "" {
+			toast, idle = "It did not start: "+why[torrent], true
+		}
 	case "stop":
 		err, toast = a.rtorrent.StopContext(ctx, torrent), "Stopped"
 	case "check":
@@ -710,7 +707,8 @@ func (a *application) cardAction(ctx context.Context, key screenKey, scr *screen
 	if err != nil {
 		return action + ": " + plainError(err), true
 	}
-	return a.redrawCard(ctx, key, scr, toast)
+	text, alert := a.redrawCard(ctx, key, scr, toast)
+	return text, alert || idle
 }
 
 func (a *application) confirmRemoval(ctx context.Context, key screenKey, scr *screen, action string) (string, bool) {

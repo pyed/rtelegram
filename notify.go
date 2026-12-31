@@ -109,17 +109,6 @@ func sameRun(pid int, totals [2]uint64, stats *rtapi.Stats) bool {
 	return stats.PID == pid && now[0] >= totals[0] && now[1] >= totals[1]
 }
 
-// errorKey is what errors are grouped by: the tracker, and its message.
-type errorKey struct{ tracker, message string }
-
-func errorKeyOf(torrent *rtapi.Torrent) errorKey {
-	return errorKey{trackerHost(torrent.Tracker), strings.TrimSpace(torrent.Message)}
-}
-
-func compareErrorKeys(x, y errorKey) int {
-	return cmp.Or(cmp.Compare(x.tracker, y.tracker), cmp.Compare(x.message, y.message))
-}
-
 // An errorNotice holds back new errors with the tracker and message of ones
 // just announced.
 type errorNotice struct {
@@ -521,35 +510,10 @@ func (a *application) errorEvents(ctx context.Context, w *watcher, errored rtapi
 	}
 	events := make([]event, len(due))
 	for i, torrent := range due {
-		events[i] = event{kind: eventErrors, text: fmt.Sprintf("⚠️ Error: %s\n%s", torrent.Name, cutText(torrent.Message, maxCardMessage)), hash: torrent.Hash}
+		text, _ := errorText(torrent)
+		events[i] = event{kind: eventErrors, text: fmt.Sprintf("⚠️ Error: %s\n%s", torrent.Name, withHint(cutText(text, maxCardMessage))), hash: torrent.Hash}
 	}
 	return events
-}
-
-// errorGroups lists errored torrents by tracker and message, a line each
-// starting "\n• ": torrents that share both are counted together, largest
-// group first, up to maxErrorKinds groups.
-func errorGroups(errored rtapi.Torrents) string {
-	groups := make(map[errorKey]rtapi.Torrents)
-	for _, torrent := range errored {
-		key := errorKeyOf(torrent)
-		groups[key] = append(groups[key], torrent)
-	}
-	kinds := slices.SortedFunc(maps.Keys(groups), func(x, y errorKey) int {
-		return cmp.Or(cmp.Compare(len(groups[y]), len(groups[x])), compareErrorKeys(x, y))
-	})
-	var text strings.Builder
-	for _, key := range kinds[:min(len(kinds), maxErrorKinds)] {
-		if torrents := groups[key]; len(torrents) == 1 {
-			fmt.Fprintf(&text, "\n• %s: %s (%s)", key.tracker, cutText(key.message, maxCutMessage), cutText(torrents[0].Name, maxCutName))
-		} else {
-			fmt.Fprintf(&text, "\n• %s, %d torrents: %s", key.tracker, len(torrents), cutText(key.message, maxCutMessage))
-		}
-	}
-	if more := len(kinds) - maxErrorKinds; more > 0 {
-		fmt.Fprintf(&text, "\n• and %d other kinds of error", more)
-	}
-	return text.String()
 }
 
 // diskEvents warns once when free space where downloads land drops below

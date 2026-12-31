@@ -202,9 +202,10 @@ func (a *application) loadedHashes(ctx context.Context) (map[string]bool, error)
 	return loaded, nil
 }
 
-// confirmAdded reports the torrent rTorrent loaded for a request, or that none
-// appeared. rTorrent acknowledges links before it fetches or parses them, so
-// the acknowledgement alone does not mean anything was added.
+// confirmAdded reports the torrent rTorrent loaded for a request, and why it
+// does not run if it does not, or that none appeared. rTorrent acknowledges
+// links before it fetches or parses them, so the acknowledgement alone does not
+// mean anything was added.
 func (a *application) confirmAdded(ctx context.Context, chatID int64, label, name, hash string, before map[string]bool) {
 	deadline := time.Now().Add(a.addTimeout)
 	var lastErr error
@@ -218,8 +219,14 @@ func (a *application) confirmAdded(ctx context.Context, chatID int64, label, nam
 				// has the metadata.
 				title = name + " (fetching its details from peers)"
 			}
+			text := fmt.Sprintf("Added: <%s> %s", torrentRef(added, prefixesOf(hashes)), title)
+			if !a.addStopped && !added.Active {
+				if why := a.notRunning(ctx, rtapi.Torrents{added})[added]; why != "" {
+					text += "\n\n⚠️ It did not start: " + why
+				}
+			}
 			// Its button needs nothing remembered, so it takes no screen.
-			a.sendScreen(ctx, chatID, fmt.Sprintf("Added: <%s> %s", torrentRef(added, prefixesOf(hashes)), title), detailsKeyboard(added.Hash), nil)
+			a.sendScreen(ctx, chatID, text, detailsKeyboard(added.Hash), nil)
 			return
 		}
 		if !time.Now().Before(deadline) || !waitFor(ctx, a.addPollInterval) {
@@ -330,7 +337,7 @@ func sourceName(source string) string {
 // to tell which are meant, and then asks for those torrents alone, as cards
 // show them: describing thousands of torrents keeps rTorrent from its peers.
 func (a *application) selected(ctx context.Context, references []string, allowAll bool) (rtapi.Torrents, error) {
-	if allowAll && len(references) == 1 && strings.EqualFold(references[0], "all") {
+	if allowAll && namesAll(references) {
 		torrents, err := a.rtorrent.ListContext(ctx, rtapi.ListOptions{Fields: rtapi.FieldName})
 		if err == nil && len(torrents) == 0 {
 			err = errors.New("no torrents are loaded")
@@ -360,6 +367,11 @@ func (a *application) selected(ctx context.Context, references []string, allowAl
 	return torrents, nil
 }
 
+// namesAll reports whether references stand for every torrent.
+func namesAll(references []string) bool {
+	return len(references) == 1 && strings.EqualFold(references[0], "all")
+}
+
 // changeTorrents answers a command that changes the torrents references name:
 // it applies change to them and says what it did, as "Stopped: NAMES".
 func (a *application) changeTorrents(ctx context.Context, chatID int64, action, done string, references []string, allowAll bool,
@@ -379,10 +391,6 @@ func (a *application) changeTorrents(ctx context.Context, chatID int64, action, 
 		return
 	}
 	a.send(ctx, chatID, done+": "+pluralNames(torrents))
-}
-
-func (a *application) start(ctx context.Context, chatID int64, references []string) {
-	a.changeTorrents(ctx, chatID, "start", "Started", references, true, a.rtorrent.StartContext)
 }
 
 func (a *application) stop(ctx context.Context, chatID int64, references []string) {
