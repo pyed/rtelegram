@@ -105,7 +105,7 @@ func TestIntegrationAgainstRTorrent(t *testing.T) {
 	const never uint64 = 1 << 62
 	b.app.lowDisk = never
 	b.tells("little space", "💾 Low disk space: ")
-	b.call("close_low_diskspace", strconv.FormatUint(never, 10))
+	b.call("close_low_diskspace", "", strconv.FormatUint(never, 10))
 	// Its message lasts until the tracker answers that the torrent stopped.
 	b.tells("a torrent stopped for it", "⚠️ Error: too big\n", " Start again once ")
 	b.has("/doctor", "⚠️ Only ", " is free where rTorrent saves data")
@@ -284,6 +284,7 @@ func TestIntegrationAgainstRTorrent(t *testing.T) {
 
 	// Data goes with its torrent, and nothing else does. The tracker hears of it,
 	// and so of all that was uploaded.
+	b.announced(show)
 	before := show.stopped()
 	b.has("/deldata "+hash+" confirm", "Deleted with data: Some Show")
 	b.wait("the tracker to hear that the show stopped", func() bool { return show.stopped() > before })
@@ -304,6 +305,7 @@ func TestIntegrationAgainstRTorrent(t *testing.T) {
 	if got := contentOf(t, filepath.Join(b.root, "both", film.name)); !bytes.Equal(got, film.data[0]) || !b.loaded(film) || !b.loaded(twin) {
 		t.Error("deldata of one of two torrents that share their data did not leave both as they were")
 	}
+	b.announced(film)
 	before = film.stopped()
 	b.has("/del "+strings.ToLower(film.hash), "Deleted: Film")
 	b.wait("the tracker to hear that the film stopped", func() bool { return film.stopped() > before })
@@ -522,11 +524,15 @@ func (b *realBench) torrent(of *swarmTorrent) *rtapi.Torrent {
 	return torrent
 }
 
-// call has rTorrent run a command that rtapi has no method for, over SCGI.
-func (b *realBench) call(command, argument string) {
+// call has rTorrent run a command that rtapi has no method for, over SCGI, and
+// returns its answer. The first argument is what the command is about.
+func (b *realBench) call(command string, arguments ...string) string {
 	b.t.Helper()
-	body := `<?xml version="1.0"?><methodCall><methodName>` + command + `</methodName><params><param><value><string></string></value></param>` +
-		`<param><value><string>` + argument + `</string></value></param></params></methodCall>`
+	body := `<?xml version="1.0"?><methodCall><methodName>` + command + `</methodName><params>`
+	for _, argument := range arguments {
+		body += `<param><value><string>` + argument + `</string></value></param>`
+	}
+	body += `</params></methodCall>`
 	header := "CONTENT_LENGTH\x00" + strconv.Itoa(len(body)) + "\x00SCGI\x001\x00"
 	conn, err := net.Dial("unix", os.Getenv("RTELEGRAM_TEST_RTORRENT"))
 	if err != nil {
@@ -534,9 +540,21 @@ func (b *realBench) call(command, argument string) {
 	}
 	defer conn.Close()
 	fmt.Fprintf(conn, "%d:%s,%s", len(header), header, body)
-	if answer, err := io.ReadAll(conn); err != nil || !bytes.Contains(answer, []byte("<methodResponse>")) || bytes.Contains(answer, []byte("<fault>")) {
+	answer, err := io.ReadAll(conn)
+	if err != nil || !bytes.Contains(answer, []byte("<methodResponse>")) || bytes.Contains(answer, []byte("<fault>")) {
 		b.t.Fatalf("%s: %q, %v", command, answer, err)
 	}
+	return string(answer)
+}
+
+// announced waits until a torrent's tracker has answered it since it started,
+// before which rTorrent does not tell a tracker that a torrent stops.
+func (b *realBench) announced(torrent *swarmTorrent) {
+	b.t.Helper()
+	b.wait("the tracker to answer "+torrent.name, func() bool {
+		answer := b.call("t.success_counter", torrent.hash+":t0")
+		return !strings.Contains(answer, ">0</i8>") && !strings.Contains(answer, ">0</i4>")
+	})
 }
 
 // checkup asks /doctor, which has to find so many things to look at, besides an
