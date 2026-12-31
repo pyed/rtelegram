@@ -109,7 +109,7 @@ func onlyRule(t *testing.T, app *application) watchRule {
 func TestWatchTakesOnlyWhatItsOptionsAllow(t *testing.T) {
 	app, telegramFake, rtorrentFake, ix, _ := watchApp(t, "good", "nosize", "small", "large", "lonely", "cam")
 	if got := lastSentText(t, telegramFake, app, "watch add movies movie not=cam|web-dl min=1G max=4G seeds=5"); got !=
-		"Watching movies: movie, not cam or web-dl, at least 1.0 GiB, at most 4.0 GiB, with 5 seeders. What there is now, 0 results, is skipped; new releases are added as they appear." {
+		"Watching movies: movie, not cam or web-dl, at least 1.0 GiB, at most 4.0 GiB, with 5 seeders. There are no releases now; new ones are added as they appear." {
 		t.Fatalf("watch add = %q", got)
 	}
 	ix.setItems("movie",
@@ -291,7 +291,7 @@ func TestWatchEncodesLabels(t *testing.T) {
 	if len(loads) != 1 || !strings.Contains(strings.Join(loads[0], " "), `d.custom1.set="tv%20shows"`) {
 		t.Fatalf("loads = %q", loads)
 	}
-	if got := lastSentText(t, telegramFake, app, "watch"); got != "Watch rules:\ntv: show, label tv shows, in /downloads/tv" {
+	if got := lastSentText(t, telegramFake, app, "watch"); got != "Watch rules:\ntv: show, label tv shows, in /downloads/tv\n    added 1 release, the last 0s ago" {
 		t.Errorf("watch = %q", got)
 	}
 }

@@ -187,7 +187,8 @@ since command-line flags are visible to other users of the machine.
   before it counts as stalled (default 30m; 0 turns it off), and `-low-disk`
   the free space below which it warns (default 5G; 0 turns it off).
 - **Find and watch.** `-indexer-url` and `-indexer-key` point them at a Torznab
-  endpoint, and `-feed-interval` is how often watch rules search (default 15m).
+  endpoint, and `-feed-interval` is how often watch rules look for new releases
+  (default 15m).
 - **The bot itself.** `-state` is the file where the bot keeps what it must
   remember: sort orders, subscriptions, quiet hours, rules, watch rules,
   digests, each day's traffic, the buttons of recent lists, and messages still
@@ -272,7 +273,7 @@ three, a hundred four, and a few thousand six or seven.
 | `quiet HH:MM-HH:MM down N [up N]\|off` | | Lower the limits every night |
 | `digest HH:MM [weekly\|monthly]\|now\|off` | | Get a summary in this chat every day, week, or month |
 | `find QUERY [l=LABEL] [d=DIR]` | | Search an indexer and add a result with a tap |
-| `watch [add NAME QUERY\|del NAME]` | | Add new releases for a search automatically (see [Find and watch](#find-and-watch)) |
+| `watch [add NAME [FEED] QUERY\|del NAME]` | | Add new releases from a search or an RSS feed automatically (see [Find and watch](#find-and-watch)) |
 | `whoami` | | Show your user ID and this chat's ID |
 | `doctor` | | Check that everything works, and say what is wrong (see [When something does not work](#when-something-does-not-work)) |
 | `help`, `version` | | |
@@ -302,7 +303,7 @@ search - Find torrents: search WORDS, or a filter such as label:tv ratio>2 seede
 info - Show torrents' cards with buttons: info HASH...
 add - Add torrents from links or magnets: add LINK... [l=LABEL] [d=DIR]
 find - Search the indexer and add a result: find WORDS [l=LABEL] [d=DIR]
-watch - Add new releases automatically: watch add NAME WORDS, watch del NAME
+watch - Add new releases automatically: watch add NAME [FEED] WORDS, watch del NAME
 rules - Act on torrents automatically: rules add NAME stop|start|label=X|del|deldata FILTER
 files - Skip, prioritize, or send a torrent's files: files HASH [WORDS]
 get - Send a finished file: get HASH [N]
@@ -585,25 +586,54 @@ rTorrent. Adds are confirmed as with `add`.
 
 `/watch add NAME QUERY` adds new releases for a search as they appear, checking
 every `-feed-interval`. Releases already there when the rule is made are
-skipped, at most five are added per check, and each is announced in the chat
-that made the rule. After the query can come:
+skipped; the reply shows which of them the rule would have taken, with buttons
+that add them anyway. At most five are added per check, and each is announced
+in the chat that made the rule. After the query can come:
 
 - `not=cam|telesync`: words, separated by `|`, that a release's title must not
   have
-- `min=1G`, `max=8G`: its size, when the indexer gives it
-- `seeds=5`: how many seeders it must have, at least
+- `min=1G`, `max=8G`: its size
+- `seeds=5`: how many seeders it must have, at least, when that is known
+- `once=episode`: add each episode once, whichever of its releases comes first.
+  Episodes are told by `S03E05`, `3x05`, or a date in the title
 - `l=LABEL`, `d=DIR`: the label and directory it gets
 - `once`, last: stop watching once a release was added
 
 ```
-/watch add show some show s03 1080p not=hdr|dv max=4G seeds=3 l=tv
+/watch add show some show s03 1080p not=hdr|dv max=4G seeds=3 once=episode l=tv
 /watch add film some film 2026 2160p l=movies once
 ```
 
 A release that cannot be added, as while its tracker is down, is tried again at
 the next checks, after newer ones, and given up after eight, which the bot
 tells you. While rTorrent does not answer, releases wait for it. `/watch` lists
-the rules and `/watch del NAME` removes one.
+the rules, with how many releases each added, and `/watch del NAME` removes one.
+
+### RSS feeds
+
+Without an indexer, or beside one, a rule can follow the RSS or Atom feed of a
+tracker. Give its address before the words:
+
+```
+/watch add show https://tracker.example/rss?passkey=… some show s03 1080p l=tv
+/watch add mine https://tracker.example/bookmarks.rss?passkey=… l=mine
+```
+
+The words are then what a release's title must have, whole and in any order:
+`1080p|2160p` is either, `-hdr` is one it must not have, `"web dl"` is the two
+next to each other, and a season such as `s03` stands for its episodes, too.
+Without words, the rule adds all that appears in the feed.
+
+The feed must be one for programs, whose links lead to `.torrent` files or are
+magnet links; the bot tries one when the rule is made, and says so if it leads
+to a web page. Where a feed does not say how large its releases are, the bot
+goes by the `.torrent` files. Rules that follow the same feed share one request
+for it each `-feed-interval`, so a rule for each show is no more work for the
+tracker than one for all.
+
+The address often has your key in it. The bot keeps it in its `-state` file, and
+shows and logs only the host. When a feed, or the indexer, has failed for a day,
+as after a key changed, the bot says so in the chats whose rules follow it.
 
 ## Speed limits
 
@@ -837,7 +867,8 @@ or the indexer key would cross the network over plain `http://`. Follow
 rTorrent's
 [official XML-RPC security guidance](https://github.com/rakshasa/rtorrent-doc/blob/master/RPC-Setup-XMLRPC.md).
 Treat the Telegram token, the authorized user list, the indexer key, the
-`-config` and `-state` files (which the bot writes with private permissions),
+`-config` and `-state` files (which the bot writes with private permissions, and
+the second of which has the addresses of the feeds that rules follow),
 and `-data-root` as security-sensitive configuration. Prefer environment
 variables or a config file to flags for secrets, since other users of the
 machine can see a program's flags. Anyone in `RT_MASTERS` can

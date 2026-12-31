@@ -3,17 +3,12 @@ package main
 import (
 	"cmp"
 	"context"
-	"encoding/xml"
-	"errors"
 	"fmt"
-	"io"
-	"net/http"
 	"net/url"
 	"path"
 	"slices"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/go-telegram/bot/models"
 	"github.com/pyed/rtapi"
@@ -24,41 +19,22 @@ const (
 	// maxCutTitle is how much of a title a result shows, so that all of them
 	// fit a message.
 	maxCutTitle = 300
-	// maxSearchResponse is how much an indexer may answer to a search.
-	maxSearchResponse     = 4 << 20
-	indexerRequestTimeout = 60 * time.Second
 )
 
 // indexer searches a Torznab endpoint, as served by Prowlarr or Jackett.
 type indexer struct {
 	endpoint string // without the API key
 	key      string
-	client   *http.Client
 }
 
-func newIndexer(endpoint, key string) *indexer {
-	return &indexer{endpoint: endpoint, key: key, client: &http.Client{
-		Timeout: indexerRequestTimeout,
-		// Indexers redirect some downloads to magnet links; hand those back
-		// instead of following them.
-		CheckRedirect: func(request *http.Request, via []*http.Request) error {
-			if request.URL.Scheme == "magnet" {
-				return http.ErrUseLastResponse
-			}
-			if len(via) >= 10 {
-				return errors.New("too many redirects")
-			}
-			return nil
-		},
-	}}
-}
+func newIndexer(endpoint, key string) *indexer { return &indexer{endpoint: endpoint, key: key} }
 
-// A searchResult is one release an indexer found.
+// A searchResult is one release an indexer found, or a feed lists.
 type searchResult struct {
 	Title    string
 	Indexer  string
-	Size     uint64
-	Seeders  int
+	Size     uint64 // 0 when it is not known
+	Seeders  int    // unknownSeeders when it is not known
 	Link     string // a .torrent download or a magnet link
 	GUID     string
 	InfoHash string
@@ -80,131 +56,88 @@ func (r searchResult) key() string {
 	return r.Title
 }
 
-type torznabFeed struct {
-	XMLName     xml.Name
-	Description string `xml:"description,attr"` // set on an <error> root
-	Items       []struct {
-		Title string `xml:"title"`
-		GUID  string `xml:"guid"`
-		Link  string `xml:"link"`
-		// Sizes are read as text: one an indexer leaves empty or writes in
-		// another form must not hide all its results.
-		Size      string `xml:"size"`
-		Enclosure struct {
-			URL    string `xml:"url,attr"`
-			Length string `xml:"length,attr"`
-		} `xml:"enclosure"`
-		Prowlarr string `xml:"prowlarrindexer"`
-		Jackett  string `xml:"jackettindexer"`
-		Attrs    []struct {
-			Name  string `xml:"name,attr"`
-			Value string `xml:"value,attr"`
-		} `xml:"attr"`
-	} `xml:"channel>item"`
-}
-
-// feedSize reads a size in bytes, or returns 0 for anything else.
-func feedSize(text string) uint64 {
-	size, err := strconv.ParseFloat(strings.TrimSpace(text), 64)
-	if err != nil || !(size > 0 && size < 1<<62) {
-		return 0
-	}
-	return uint64(size)
-}
-
 // search asks the indexer for query, or for its latest releases when query is
-// empty. Errors never include the API key.
+// empty.
 func (ix *indexer) search(ctx context.Context, query string) ([]searchResult, error) {
+	feed, err := ix.ask(ctx, "search", query)
+	if err != nil {
+		return nil, err
+	}
+	if feed.XMLName.Local == "error" {
+		return nil, fmt.Errorf("indexer: %s", redact(ix.key, feed.Description))
+	}
+	return feed.releases(ix.endpoint), nil
+}
+
+// ask has the indexer do what function says. Errors never include the API key.
+func (ix *indexer) ask(ctx context.Context, function, query string) (*releaseFeed, error) {
 	endpoint, err := url.Parse(ix.endpoint)
 	if err != nil {
 		return nil, fmt.Errorf("indexer URL: %w", err)
 	}
 	values := endpoint.Query()
-	values.Set("t", "search")
+	values.Set("t", function)
 	if query != "" {
 		values.Set("q", query)
 	}
 	values.Set("apikey", ix.key)
 	endpoint.RawQuery = values.Encode()
-	body, err := ix.get(ctx, endpoint.String(), maxSearchResponse)
+	body, err := fetchRelease(ctx, "indexer", endpoint.String(), maxFeedSize)
 	if err != nil {
 		return nil, err
 	}
-	var feed torznabFeed
-	if err := xml.Unmarshal(body, &feed); err != nil {
-		return nil, fmt.Errorf("indexer returned something other than a Torznab feed: %w", err)
+	feed, err := decodeFeed(body)
+	if err != nil {
+		return nil, fmt.Errorf("indexer: %w", err)
 	}
-	if feed.XMLName.Local == "error" {
-		return nil, fmt.Errorf("indexer: %s", redact(ix.key, feed.Description))
-	}
-	results := make([]searchResult, 0, len(feed.Items))
-	for _, item := range feed.Items {
-		result := searchResult{Title: item.Title, GUID: item.GUID, Link: cmp.Or(item.Link, item.Enclosure.URL),
-			Size: cmp.Or(feedSize(item.Size), feedSize(item.Enclosure.Length)), Indexer: cmp.Or(item.Prowlarr, item.Jackett)}
-		for _, attr := range item.Attrs {
-			switch attr.Name {
-			case "seeders":
-				result.Seeders, _ = strconv.Atoi(attr.Value)
-			case "infohash":
-				result.InfoHash = attr.Value
-			case "magneturl":
-				result.Link = attr.Value // a magnet needs no download from the indexer
-			case "size":
-				result.Size = cmp.Or(result.Size, feedSize(attr.Value))
-			}
-		}
-		if result.Title != "" && result.Link != "" {
-			results = append(results, result)
-		}
-	}
-	return results, nil
+	return feed, nil
 }
 
-// get fetches a URL from the indexer, of at most limit bytes. A redirect to a
-// magnet link returns the link itself, prefixed with "magnet:".
-func (ix *indexer) get(ctx context.Context, address string, limit int) ([]byte, error) {
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, address, nil)
-	if err != nil {
-		return nil, errors.New("indexer: bad URL")
-	}
-	response, err := ix.client.Do(request)
-	if err != nil {
-		return nil, errors.New("indexer: " + redact(ix.key, err.Error()))
-	}
-	defer response.Body.Close()
-	if location := response.Header.Get("Location"); strings.HasPrefix(location, "magnet:") {
-		return []byte(location), nil
-	}
-	if response.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("indexer: HTTP %s", response.Status)
-	}
-	body, err := io.ReadAll(io.LimitReader(response.Body, int64(limit)+1))
-	if err != nil {
-		return nil, errors.New("indexer: " + redact(ix.key, err.Error()))
-	}
-	if len(body) > limit {
-		return nil, fmt.Errorf("indexer: its answer is larger than %s", formatBytes(uint64(limit)))
-	}
-	return body, nil
-}
-
-// grab loads a search result into rTorrent and confirms it appeared. Magnet
-// links go to rTorrent directly; .torrent downloads are fetched by the bot,
-// which knows the indexer's address and key. It returns an error, and reports
-// nothing, when rTorrent was not given the result.
-func (a *application) grab(ctx context.Context, chatID int64, label string, result searchResult, options rtapi.DotTorrentWithOptions) error {
-	if strings.HasPrefix(result.Link, "magnet:") {
-		return a.addLink(ctx, chatID, label, result.Link, result.Title, options)
-	}
-	data, err := a.indexer.get(ctx, result.Link, maxTorrentFileSize)
+// grab loads a release into rTorrent and confirms it appeared. Magnet links go
+// to rTorrent directly; .torrent downloads are fetched by the bot, which can
+// reach the indexer and knows its key. fits, unless nil, says what is wrong
+// with a release's size, for one whose size only its .torrent file tells. It
+// returns an error, and reports nothing, when rTorrent was not given the
+// release.
+func (a *application) grab(ctx context.Context, chatID int64, label string, result searchResult, options rtapi.DotTorrentWithOptions, fits func(size uint64) error) error {
+	link, data, err := result.fetch(ctx)
 	if err != nil {
 		return err
 	}
-	if strings.HasPrefix(string(data), "magnet:") {
-		return a.addLink(ctx, chatID, label, string(data), result.Title, options)
+	if link != "" {
+		return a.addLink(ctx, chatID, label, link, result.Title, options)
+	}
+	if fits != nil && result.Size == 0 {
+		if err := fits(torrentSize(data)); err != nil {
+			return err
+		}
 	}
 	options.Name = result.Title
 	return a.addData(ctx, chatID, label, result.Title, data, options)
+}
+
+// fetch returns a release's magnet link, or else its .torrent file.
+func (r searchResult) fetch(ctx context.Context) (magnet string, torrent []byte, err error) {
+	if strings.HasPrefix(r.Link, "magnet:") {
+		return r.Link, nil, nil
+	}
+	data, err := fetchRelease(ctx, hostOf(r.Link), r.Link, maxTorrentFileSize)
+	switch {
+	case err != nil:
+		return "", nil, err
+	case strings.HasPrefix(string(data[:min(len(data), 10)]), "magnet:"):
+		return string(data), nil, nil
+	case webPage(data):
+		return "", nil, errWebPage{hostOf(r.Link)}
+	}
+	return "", data, nil
+}
+
+// errWebPage says that a web page came in place of a .torrent file.
+type errWebPage struct{ host string }
+
+func (e errWebPage) Error() string {
+	return e.host + " sent a web page, not a .torrent file"
 }
 
 // find answers /find QUERY with the best results as buttons to add.
@@ -237,24 +170,41 @@ func (a *application) find(ctx context.Context, chatID int64, arguments []string
 		}
 		slices.SortStableFunc(results, func(x, y searchResult) int { return cmp.Compare(y.Seeders, x.Seeders) })
 		results = results[:min(len(results), maxFindResults)]
-		text, keyboard := renderResults(query, results)
+		text, keyboard := renderResults("Results for "+cutText(query, maxCutTitle)+". Tap one to add it.", results)
 		a.sendScreen(findCtx, chatID, text, keyboard, &screen{results: results,
 			addTo: rtapi.DotTorrentWithOptions{Dir: directory, Label: encodeLabel(label)}})
 	})
 }
 
-func renderResults(query string, results []searchResult) (string, *models.InlineKeyboardMarkup) {
+// renderResults lists results below a heading, with a button for each.
+func renderResults(heading string, results []searchResult) (string, *models.InlineKeyboardMarkup) {
 	var text strings.Builder
-	fmt.Fprintf(&text, "Results for %s. Tap one to add it.\n", cutText(query, maxCutTitle))
+	text.WriteString(heading + "\n")
 	var rows [][]models.InlineKeyboardButton
 	for i, result := range results {
-		fmt.Fprintf(&text, "\n%d. %s\n%s, %d seeders", i+1, cutText(result.Title, maxCutTitle), formatBytes(result.Size), result.Seeders)
-		if result.Indexer != "" {
-			text.WriteString(", " + result.Indexer)
+		fmt.Fprintf(&text, "\n%d. %s", i+1, cutText(result.Title, maxCutTitle))
+		if known := result.known(); known != "" {
+			text.WriteString("\n" + known)
 		}
 		rows = append(rows, []models.InlineKeyboardButton{button(strconv.Itoa(i+1)+". "+buttonName(result.Title), "fd:"+strconv.Itoa(i))})
 	}
 	return text.String(), &models.InlineKeyboardMarkup{InlineKeyboard: rows}
+}
+
+// known is what is known of a release besides its title, as "1.4 GiB, 5
+// seeders, Some Indexer".
+func (r searchResult) known() string {
+	var known []string
+	if r.Size > 0 {
+		known = append(known, formatBytes(r.Size))
+	}
+	if r.Seeders != unknownSeeders {
+		known = append(known, plural(r.Seeders, "seeder"))
+	}
+	if r.Indexer != "" {
+		known = append(known, r.Indexer)
+	}
+	return strings.Join(known, ", ")
 }
 
 // pressFind adds the result a button names.
@@ -265,7 +215,7 @@ func (a *application) pressFind(ctx context.Context, key screenKey, scr *screen,
 	}
 	result := scr.results[index]
 	a.launch(ctx, func(grabCtx context.Context) {
-		if err := a.grab(grabCtx, key.chatID, "find", result, scr.addTo); err != nil {
+		if err := a.grab(grabCtx, key.chatID, "find", result, scr.addTo, nil); err != nil {
 			a.addFailed(grabCtx, key.chatID, "find", err)
 		}
 	})

@@ -383,7 +383,7 @@ func TestDoctorAsksTheIndexer(t *testing.T) {
 	t.Cleanup(page.Close)
 	for _, test := range []struct{ endpoint, key, want string }{
 		{indexerFake.server.URL + "/api", indexerKey, ""},
-		{indexerFake.server.URL + "/api", "wrong", "❌ /find and /watch do not work: the indexer says Invalid API Key"},
+		{indexerFake.server.URL + "/api", "wrong", "❌ /find and /watch do not work: the indexer says Invalid API Key [REDACTED]"},
 		{indexerFake.server.URL + "/elsewhere", indexerKey, "❌ /find and /watch do not work: indexer: HTTP 404 Not Found"},
 		{page.URL, indexerKey, "❌ /find and /watch do not work: what answers at " + indexerName(page.URL) + " is not a Torznab indexer"},
 	} {

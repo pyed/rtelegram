@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
@@ -10,7 +9,6 @@ import (
 	"maps"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -143,6 +141,7 @@ func (a *application) examine(ctx context.Context) checkup {
 		a.examineData(ctx, &found)
 	}
 	a.examineIndexer(ctx, &found)
+	a.examineWatches(&found)
 	a.examineSelf(&found)
 	for _, warning := range a.warnings {
 		found.note(doubtful, "%s", sentence(warning))
@@ -408,25 +407,40 @@ func (a *application) examineIndexer(ctx context.Context, found *checkup) {
 	found.note(fine, "The indexer answers in %s", formatTook(time.Since(began)))
 }
 
+// examineWatches looks at how the last check for new releases went. The indexer
+// is looked at by itself.
+func (a *application) examineWatches(found *checkup) {
+	var rules []watchRule
+	a.state.read(func(data *stateData) { rules = slices.Clone(data.Watch) })
+	if len(rules) == 0 {
+		return
+	}
+	now, failing := a.clock(), make(map[string][]string)
+	for _, rule := range rules {
+		feed, _ := rule.source()
+		if rule.Down == 0 || feed == "" && a.indexer != nil {
+			continue
+		}
+		what := fmt.Sprintf("%s has failed for %s: %s", sentence(rule.sourceName()), formatSpan(now.Sub(time.Unix(rule.Down, 0))), rule.Why)
+		failing[what] = append(failing[what], rule.Name)
+	}
+	for _, what := range slices.Sorted(maps.Keys(failing)) {
+		found.note(doubtful, "%s. Until it works, nothing new comes for these watch rules: %s", strings.TrimSuffix(what, "."), strings.Join(failing[what], ", "))
+	}
+	if len(failing) == 0 {
+		found.note(fine, "New releases are looked for every %s, for %s", formatMinutes(a.feedInterval), plural(len(rules), "watch rule"))
+	}
+}
+
 // check asks the indexer what it can do, which needs no search.
 func (ix *indexer) check(ctx context.Context) error {
-	endpoint, err := url.Parse(ix.endpoint)
-	if err != nil {
-		return fmt.Errorf("indexer URL: %w", err)
-	}
-	values := endpoint.Query()
-	values.Set("t", "caps")
-	values.Set("apikey", ix.key)
-	endpoint.RawQuery = values.Encode()
-	body, err := ix.get(ctx, endpoint.String(), maxSearchResponse)
-	if err != nil {
-		return err
-	}
-	var answer torznabFeed
-	if err := xml.Unmarshal(body, &answer); err != nil || answer.XMLName.Local != "caps" && answer.XMLName.Local != "error" {
+	answer, err := ix.ask(ctx, "caps", "")
+	switch {
+	case errors.Is(err, errNoFeed) || err == nil && answer.XMLName.Local != "caps" && answer.XMLName.Local != "error":
 		return errors.New("what answers at " + indexerName(ix.endpoint) + " is not a Torznab indexer")
-	}
-	if answer.XMLName.Local == "error" {
+	case err != nil:
+		return err
+	case answer.XMLName.Local == "error":
 		return errors.New("the indexer says " + redact(ix.key, answer.Description))
 	}
 	return nil

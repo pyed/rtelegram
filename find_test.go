@@ -34,7 +34,7 @@ func newFakeIndexer(t *testing.T) *fakeIndexer {
 	ix := &fakeIndexer{items: make(map[string][]string)}
 	ix.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Query().Get("apikey") != indexerKey {
-			io.WriteString(w, `<?xml version="1.0"?><error code="100" description="Invalid API Key"/>`)
+			io.WriteString(w, `<?xml version="1.0"?><error code="100" description="Invalid API Key `+r.URL.Query().Get("apikey")+`"/>`)
 			return
 		}
 		switch {
@@ -121,10 +121,10 @@ func TestIndexerDownloadsLargeTorrentFiles(t *testing.T) {
 	ix := newFakeIndexer(t)
 	client := newIndexer(ix.server.URL+"/api", indexerKey)
 	large := ix.server.URL + "/dl/large?apikey=" + indexerKey
-	if data, err := client.get(context.Background(), large, maxTorrentFileSize); err != nil || len(data) != maxTorrentFileSize {
+	if data, err := fetchRelease(context.Background(), "indexer", large, maxTorrentFileSize); err != nil || len(data) != maxTorrentFileSize {
 		t.Errorf("a file as large as may be = %d bytes, %v", len(data), err)
 	}
-	if _, err := client.get(context.Background(), large+"&more=1", maxTorrentFileSize); err == nil || err.Error() != "indexer: its answer is larger than 16.0 MiB" {
+	if _, err := fetchRelease(context.Background(), "indexer", large+"&more=1", maxTorrentFileSize); err == nil || err.Error() != "indexer: its answer is larger than 16.0 MiB" {
 		t.Errorf("a larger file = %v", err)
 	}
 	client.endpoint = ix.server.URL + "/dl/large"
@@ -134,7 +134,7 @@ func TestIndexerDownloadsLargeTorrentFiles(t *testing.T) {
 
 	app, telegramFake, _, _, _ := watchApp(t)
 	app.indexer = newIndexer(ix.server.URL+"/api", indexerKey)
-	err := app.grab(context.Background(), 111, "find", searchResult{Title: "large", Link: large}, rtapi.DotTorrentWithOptions{})
+	err := app.grab(context.Background(), 111, "find", searchResult{Title: "large", Link: large}, rtapi.DotTorrentWithOptions{}, nil)
 	if err == nil || strings.Contains(err.Error(), "larger than") {
 		t.Errorf("adding 16 MiB of zeroes = %v %q", err, drain(telegramFake))
 	}
@@ -144,7 +144,7 @@ func TestIndexerSearchParsesTorznab(t *testing.T) {
 	ix := newFakeIndexer(t)
 	ix.setItems("ubuntu",
 		torznabItem("Ubuntu 24.04", ix.download("file"), 6<<30, 120),
-		`<item><title>Enclosure only</title><enclosure url="https://example.org/e.torrent" length="2048"/></item>`,
+		`<item><title>Enclosure only</title><enclosure url="https://example.org/e.torrent" length="2147483648"/></item>`,
 		`<item><title>Magnet attr</title><link>https://example.org/m.torrent</link>`+
 			`<torznab:attr name="magneturl" value="magnet:?xt=urn:btih:`+hashOf("m")+`"/><torznab:attr name="infohash" value="`+hashOf("m")+`"/></item>`,
 		`<item><title>No link</title></item>`,
@@ -159,7 +159,7 @@ func TestIndexerSearchParsesTorznab(t *testing.T) {
 	if r := results[0]; r.Title != "Ubuntu 24.04" || r.Size != 6<<30 || r.Seeders != 120 || r.Indexer != "TestIndexer" || r.GUID != "guid-Ubuntu 24.04" {
 		t.Fatalf("first result = %+v", r)
 	}
-	if r := results[1]; r.Link != "https://example.org/e.torrent" || r.Size != 2048 {
+	if r := results[1]; r.Link != "https://example.org/e.torrent" || r.Size != 2<<30 || r.Seeders != unknownSeeders {
 		t.Fatalf("enclosure result = %+v", r)
 	}
 	if r := results[2]; !strings.HasPrefix(r.Link, "magnet:") || r.key() != hashOf("m") {
@@ -185,12 +185,15 @@ func TestIndexerSearchTakesOddSizes(t *testing.T) {
 		{"plain", "<size>2048</size>", 2048},
 		{"empty", "<size></size>", 0},
 		{"spaced", "<size> 2048\n</size>", 2048},
-		{"words", "<size>1.4 GB</size>", 0},
+		{"units", "<size>1.5 GB</size>", 3 << 29},
+		{"words", "<size>large</size>", 0},
 		{"exponent", "<size>1.5e9</size>", 1500000000},
 		{"negative", "<size>-1</size>", 0},
 		{"huge", "<size>99999999999999999999999</size>", 0},
 		{"nan", "<size>NaN</size>", 0},
-		{"enclosed", `<size/><enclosure url="https://example.org/x" length="4096"/>`, 4096},
+		{"enclosed", `<size/><enclosure url="https://example.org/x" length="1048576"/>`, 1 << 20},
+		// That of the .torrent file, as RSS has it.
+		{"file", `<enclosure url="https://example.org/x.torrent" length="1048575"/>`, 0},
 		{"attribute", `<torznab:attr name="size" value="8192"/>`, 8192},
 		{"both", `<size>2048</size><torznab:attr name="size" value="8192"/>`, 2048},
 	} {
@@ -211,7 +214,7 @@ func TestIndexerSearchTakesOddSizes(t *testing.T) {
 
 func TestIndexerErrorsHideTheKey(t *testing.T) {
 	ix := newFakeIndexer(t)
-	if _, err := newIndexer(ix.server.URL+"/api", "wrong").search(context.Background(), "x"); err == nil || err.Error() != "indexer: Invalid API Key" {
+	if _, err := newIndexer(ix.server.URL+"/api", "wrong").search(context.Background(), "x"); err == nil || err.Error() != "indexer: Invalid API Key [REDACTED]" {
 		t.Fatalf("wrong key = %v", err)
 	}
 	if _, err := newIndexer(ix.server.URL+"/missing", indexerKey).search(context.Background(), "x"); err == nil || !strings.Contains(err.Error(), "404") {
@@ -290,7 +293,8 @@ func TestWatchAddsOnlyNewReleases(t *testing.T) {
 	}
 	loadByName(rtorrentFake, names...)
 
-	if got := lastSentText(t, telegramFake, app, "watch add tv show l=tv d=tv"); got != "Watching tv: show, label tv, in /downloads/tv. What there is now, 1 result, is skipped; new releases are added as they appear." {
+	if got := lastSentText(t, telegramFake, app, "watch add tv show l=tv d=tv"); got != "Watching tv: show, label tv, in /downloads/tv. New releases are added as they appear. "+
+		"What there is now is skipped: 1 of 1 release would do. Tap one to add it anyway.\n\n1. Show S01E01\n1.0 GiB, 9 seeders, TestIndexer" {
 		t.Fatalf("watch add = %q", got)
 	}
 	app.checkWatches(context.Background())
@@ -373,7 +377,7 @@ func TestWatchListsAndDeletesRules(t *testing.T) {
 	for text, want := range map[string]string{
 		"watch":             "No watch rules. Add one with watch add NAME QUERY.",
 		"watch add":         watchUsage,
-		"watch add x l=tv":  "watch: give a search query",
+		"watch add x l=tv":  "watch: give a search query, or the address of a feed",
 		"watch del missing": "watch: no rule named missing",
 	} {
 		if got := lastSentText(t, telegramFake, app, text); got != want {
@@ -453,13 +457,19 @@ func TestFindChecksItsDirectory(t *testing.T) {
 
 // Results keep their buttons however long the titles and the search are.
 func TestFindResultsFitAMessage(t *testing.T) {
+	app, telegramFake, _, ix, _ := watchApp(t)
 	long := strings.TrimSpace(strings.Repeat("long ", 500))
-	var results []searchResult
-	for i := range maxFindResults {
-		results = append(results, searchResult{Title: fmt.Sprint(i, " ", long), Size: 1 << 40, Seeders: 1000, Indexer: "TestIndexer"})
+	var items []string
+	for i := range maxFindResults + 1 {
+		items = append(items, torznabItem(fmt.Sprint(i, " ", long), magnetFor(fmt.Sprint(i)), 1<<40, 1000))
 	}
-	text, keyboard := renderResults(long, results)
-	if length := telegramLength(text); length > maxTelegramMessage || len(keyboard.InlineKeyboard) != maxFindResults || !strings.Contains(text, "\n8. 7 long ") {
-		t.Errorf("results are %d units long, with %d rows of buttons", length, len(keyboard.InlineKeyboard))
+	ix.setItems(long, items...)
+	for _, text := range []string{"find " + long, "watch add long " + long + " l=" + strings.Repeat("x", 500)} {
+		command(app, text)
+		app.wg.Wait()
+		sent := nextSent(t, telegramFake)
+		if rows := buttonTexts(sent.buttons); telegramLength(sent.text) > maxTelegramMessage || len(rows) != maxFindResults || !strings.Contains(sent.text, "\n8. 7 long ") {
+			t.Errorf("%s: %d units long, with %d buttons", text[:10], telegramLength(sent.text), len(rows))
+		}
 	}
 }

@@ -336,9 +336,9 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 	app.launch(ctx, app.watchDigest)
 	app.launch(ctx, app.watchStatus)
 	app.launch(ctx, app.watchRules)
+	app.launch(ctx, app.watchFeeds)
 	if app.indexer != nil {
 		logger.Printf("[INFO] Indexer: %s", indexerName(cfg.indexerURL))
-		app.launch(ctx, app.watchFeeds)
 	}
 	if telegramErr != nil {
 		logger.Printf("[WARN] Telegram is not answering (%s); rtelegram tries until it does", telegramErr)
@@ -389,7 +389,7 @@ func parseConfig(args []string, getenv func(string) string, stderr io.Writer) (c
 	lowDisk := fs.String("low-disk", "5G", "Report low disk space below this much free space where rTorrent saves data (0 disables)")
 	fs.StringVar(&cfg.indexerURL, "indexer-url", "", "Torznab endpoint of Prowlarr or Jackett, for find and watch")
 	fs.StringVar(&cfg.indexerKey, "indexer-key", "", "API key of the indexer")
-	fs.DurationVar(&cfg.feedInterval, "feed-interval", defaultFeedInterval, "How often watch rules search for new releases")
+	fs.DurationVar(&cfg.feedInterval, "feed-interval", defaultFeedInterval, "How often watch rules look for new releases")
 	fs.StringVar(&cfg.dataRoot, "data-root", "", "Local directory beneath which /get and deldata may read and delete data "+
 		"(default: rTorrent's download directory, when rTorrent runs on this machine; off turns them off)")
 	fs.StringVar(&cfg.downloadRoot, "download-root", "", "Absolute rTorrent directory that upload captions may choose download directories under (default: rTorrent's default directory)")

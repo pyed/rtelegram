@@ -97,6 +97,30 @@ func TestIntegrationAgainstRTorrent(t *testing.T) {
 		"The data of the 1 torrent looked at is there, beneath "+b.root)
 	b.counted("after the upload", film.size(), film.size())
 
+	// rTorrent stops what downloads to a disk that is nearly full, and does not
+	// start it again. Here no disk has what it is told to go by.
+	big := swarm.torrent(t, "too big", true, testFile{"", 300_000})
+	b.upload(big, "")
+	b.wait("the big torrent to connect to its peer", big.requested)
+	const never uint64 = 1 << 62
+	b.app.lowDisk = never
+	b.tells("little space", "💾 Low disk space: ")
+	b.call("close_low_diskspace", strconv.FormatUint(never, 10))
+	b.tells("a torrent stopped for it", "⚠️ Error: too big\nLow diskspace. Start again once the disk has room.")
+	b.has("/doctor", "⚠️ Only ", " is free where rTorrent saves data")
+	b.app.lowDisk = 1
+	b.tells("space again", "💾 Space again: ", " it stopped 1 torrent:", "too big")
+	b.press("sa")
+	b.app.wg.Wait()
+	if got := b.answered(); got != "Started: too big" {
+		t.Errorf("starting it again: %q", got)
+	}
+	if torrent := b.torrent(big); torrent.State != rtapi.Leeching || !torrent.Active {
+		t.Errorf("started again, it is %+v", torrent)
+	}
+	b.quiet("once it runs again")
+	b.has("/del "+strings.ToLower(big.hash), "Deleted: too big")
+
 	// A folder whose files are there already, next to one that is not the
 	// torrent's. rTorrent finds them when it checks the torrent.
 	show := swarm.torrent(t, "Some Show", false, testFile{"episode 1.mkv", 40_000}, testFile{"extras/sub/readme.txt", 33})
@@ -185,6 +209,26 @@ func TestIntegrationAgainstRTorrent(t *testing.T) {
 		t.Errorf("the film is still there: %v", err)
 	}
 	b.has("/list", "list: No torrents")
+
+	// A tracker's feed gets releases, of which a rule adds one.
+	b.has("/watch add shows "+swarm.tracker.URL+"/rss?passkey=SECRETKEY new show 1080p once=episode l=tv", "There are no releases now")
+	first, second := swarm.torrent(t, "New.Show.S01E01.1080p", true, testFile{"", 20_000}), swarm.torrent(t, "New.Show.S01E01.REPACK.1080p", true, testFile{"", 20_000})
+	swarm.publish(swarm.torrent(t, "New.Show.S01E01.720p", true, testFile{"", 20_000}), first, second)
+	for range 2 {
+		b.app.checkWatches(b.ctx)
+		b.app.wg.Wait()
+	}
+	if got := b.answered(); !strings.HasPrefix(got, "Added: <") || !strings.HasSuffix(got, "> New.Show.S01E01.1080p") || !b.loaded(first) || b.loaded(second) {
+		t.Errorf("of the feed's releases, the rule added %q", got)
+	}
+	if got := labelOf(b.torrent(first)); got != "tv" {
+		t.Errorf("the rule gave its release the label %q", got)
+	}
+	b.has("/watch", "shows: feed ", ": new show 1080p, each episode once, label tv\n    added 1 release, the last ")
+	b.has("/del "+strings.ToLower(first.hash), "Deleted: New.Show")
+	if strings.Contains(b.logs.String(), "SECRETKEY") {
+		t.Error("the feed's key is in the log")
+	}
 }
 
 // A realBench is the bot over a real rTorrent, and a fake Telegram.
@@ -311,6 +355,23 @@ func (b *realBench) torrent(of *swarmTorrent) *rtapi.Torrent {
 		b.t.Fatalf("%s: %v", of.name, err)
 	}
 	return torrent
+}
+
+// call has rTorrent run a command that rtapi has no method for, over SCGI.
+func (b *realBench) call(command, argument string) {
+	b.t.Helper()
+	body := `<?xml version="1.0"?><methodCall><methodName>` + command + `</methodName><params><param><value><string></string></value></param>` +
+		`<param><value><string>` + argument + `</string></value></param></params></methodCall>`
+	header := "CONTENT_LENGTH\x00" + strconv.Itoa(len(body)) + "\x00SCGI\x001\x00"
+	conn, err := net.Dial("unix", os.Getenv("RTELEGRAM_TEST_RTORRENT"))
+	if err != nil {
+		b.t.Fatal(err)
+	}
+	defer conn.Close()
+	fmt.Fprintf(conn, "%d:%s,%s", len(header), header, body)
+	if answer, err := io.ReadAll(conn); err != nil || !bytes.Contains(answer, []byte("<methodResponse>")) || bytes.Contains(answer, []byte("<fault>")) {
+		b.t.Fatalf("%s: %q, %v", command, answer, err)
+	}
 }
 
 func (b *realBench) loaded(torrent *swarmTorrent) bool {
@@ -481,6 +542,7 @@ func contentOf(t *testing.T, path string) []byte {
 type swarm struct {
 	mu       sync.Mutex
 	torrents map[string]*swarmTorrent // by info-hash, as bytes
+	feed     []*swarmTorrent          // what the tracker's feed lists
 	events   []string                 // what rTorrent did, for when the test fails
 	tracker  *httptest.Server
 	peer     net.Listener
@@ -527,6 +589,8 @@ func newSwarm(t *testing.T) *swarm {
 	s := &swarm{torrents: make(map[string]*swarmTorrent), peer: peer}
 	tracker := http.NewServeMux()
 	tracker.HandleFunc("/announce", s.announce)
+	tracker.HandleFunc("/rss", s.list)
+	tracker.HandleFunc("/get/{hash}", s.give)
 	s.tracker = httptest.NewServer(tracker)
 	go func() {
 		for {
@@ -574,6 +638,38 @@ func (s *swarm) announce(w http.ResponseWriter, request *http.Request) {
 	address := s.peer.Addr().(*net.TCPAddr)
 	peers := binary.BigEndian.AppendUint16([]byte{127, 0, 0, 1}, uint16(address.Port))
 	fmt.Fprintf(w, "d8:intervali1800e5:peers6:%se", peers)
+}
+
+// publish has the tracker's feed list torrents.
+func (s *swarm) publish(torrents ...*swarmTorrent) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.feed = torrents
+}
+
+// list answers with the tracker's feed.
+func (s *swarm) list(w http.ResponseWriter, _ *http.Request) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	fmt.Fprint(w, `<?xml version="1.0" encoding="utf-8"?><rss version="2.0"><channel><title>Tracker</title>`)
+	for _, torrent := range s.feed {
+		fmt.Fprintf(w, `<item><title>%s</title><link>/details/%s</link><guid>%[2]s</guid><enclosure url="/get/%[2]s?passkey=SECRETKEY" length="%[3]d" type="application/x-bittorrent"/></item>`,
+			torrent.name, torrent.hash, len(torrent.metainfo))
+	}
+	fmt.Fprint(w, `</channel></rss>`)
+}
+
+// give answers with a .torrent file.
+func (s *swarm) give(w http.ResponseWriter, request *http.Request) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, torrent := range s.torrents {
+		if torrent.hash == request.PathValue("hash") {
+			w.Write(torrent.metainfo)
+			return
+		}
+	}
+	http.NotFound(w, request)
 }
 
 // torrent makes a torrent of files with random data.

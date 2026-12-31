@@ -101,28 +101,85 @@ func (a *application) loadData(ctx context.Context, data []byte, options *rtapi.
 // torrentInfoHash returns the upper-case hex SHA-1 of a .torrent file's info
 // dictionary, which is the hash rTorrent lists the torrent under.
 func torrentInfoHash(data []byte) (string, error) {
+	info, err := torrentInfo(data)
+	if err != nil {
+		return "", err
+	}
+	sum := sha1.Sum(info)
+	return strings.ToUpper(hex.EncodeToString(sum[:])), nil
+}
+
+// torrentInfo returns a .torrent file's info dictionary.
+func torrentInfo(data []byte) (info []byte, err error) {
 	if len(data) == 0 || data[0] != 'd' {
-		return "", errors.New("not a bencoded dictionary")
+		return nil, errors.New("not a bencoded dictionary")
 	}
-	for i := 1; i < len(data) && data[i] != 'e'; {
-		key, valueStart, err := bencodeString(data, i)
-		if err != nil {
-			return "", err
-		}
-		valueEnd, err := bencodeEnd(data, valueStart, 0)
-		if err != nil {
-			return "", err
-		}
+	err = bencodeEach(data, func(key string, value []byte) bool {
 		if key == "info" {
-			if data[valueStart] != 'd' {
-				return "", errors.New("info is not a dictionary")
-			}
-			sum := sha1.Sum(data[valueStart:valueEnd])
-			return strings.ToUpper(hex.EncodeToString(sum[:])), nil
+			info = value
 		}
-		i = valueEnd
+		return info == nil
+	})
+	switch {
+	case err != nil:
+		return nil, err
+	case info == nil:
+		return nil, errors.New("no info dictionary")
+	case info[0] != 'd':
+		return nil, errors.New("info is not a dictionary")
 	}
-	return "", errors.New("no info dictionary")
+	return info, nil
+}
+
+// torrentSize returns the size of what a .torrent file describes, or 0 when it
+// does not say. What is not of the kind it should be adds nothing.
+func torrentSize(data []byte) uint64 {
+	info, err := torrentInfo(data)
+	if err != nil {
+		return 0
+	}
+	total := uint64(0)
+	add := func(key string, value []byte) bool {
+		if key == "length" {
+			if length, err := strconv.ParseUint(string(value[1:len(value)-1]), 10, 62); err == nil {
+				total += length
+			}
+		}
+		return true
+	}
+	bencodeEach(info, func(key string, value []byte) bool {
+		if key == "files" {
+			bencodeEach(value, func(_ string, file []byte) bool {
+				bencodeEach(file, add)
+				return true
+			})
+		}
+		return add(key, value)
+	})
+	return total
+}
+
+// bencodeEach calls visit with each value of a bencoded dictionary, and its
+// key, or of a list, until visit returns false.
+func bencodeEach(data []byte, visit func(key string, value []byte) bool) error {
+	for i := 1; i < len(data) && data[i] != 'e'; {
+		key, start := "", i
+		if data[0] == 'd' {
+			var err error
+			if key, start, err = bencodeString(data, i); err != nil {
+				return err
+			}
+		}
+		end, err := bencodeEnd(data, start, 0)
+		if err != nil {
+			return err
+		}
+		if !visit(key, data[start:end]) {
+			return nil
+		}
+		i = end
+	}
+	return nil
 }
 
 // bencodeString decodes the byte string at data[i:] and returns it with the
