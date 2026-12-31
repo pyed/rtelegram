@@ -183,6 +183,8 @@ type application struct {
 	bulkMu   sync.Mutex
 	// leftoversMu lets one /leftovers look at a time.
 	leftoversMu sync.Mutex
+	// typed answers what is typed after the bot's name.
+	typed typedList
 	// ruleMemories are what the checks keep of each rule, and rulesPID and
 	// rulesTotals tell which run of rTorrent the last check saw; bulkMu guards
 	// them.
@@ -279,7 +281,7 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 	b, err := telegram.New(cfg.token,
 		telegram.WithSkipGetMe(),
 		telegram.WithHTTPClient(60*time.Second, fileSender{httpClient}),
-		telegram.WithAllowedUpdates(telegram.AllowedUpdates{models.AllowedUpdateMessage, models.AllowedUpdateCallbackQuery}),
+		telegram.WithAllowedUpdates(telegram.AllowedUpdates{models.AllowedUpdateMessage, models.AllowedUpdateCallbackQuery, models.AllowedUpdateInlineQuery}),
 		telegram.WithNotAsyncHandlers(),
 		telegram.WithErrorsHandler(func(err error) { app.telegramFailed(err) }),
 		telegram.WithDefaultHandler(func(handlerCtx context.Context, _ *telegram.Bot, update *models.Update) {
@@ -617,6 +619,10 @@ func documentOptions(message *models.Message, botUsername string) (string, bool)
 func (a *application) handle(ctx context.Context, update *models.Update) {
 	if update != nil && update.CallbackQuery != nil {
 		a.handleCallback(ctx, update.CallbackQuery)
+		return
+	}
+	if update != nil && update.InlineQuery != nil {
+		a.answerTyped(ctx, update.InlineQuery)
 		return
 	}
 	if update == nil || update.Message == nil {

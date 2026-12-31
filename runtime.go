@@ -119,7 +119,13 @@ const chatQueueSize = 64
 // side by side, and each chat's updates in order: a slow call to rTorrent, as
 // while rTorrent checks a large torrent, holds up only the chat that made it.
 // Updates from anyone but the masters are answered at once, and make no queue.
+// What is typed after the bot's name belongs to no chat the bot knows, and is
+// answered beside all else.
 func (a *application) dispatch(ctx context.Context, update *models.Update) {
+	if update != nil && update.InlineQuery != nil {
+		a.launch(ctx, func(ctx context.Context) { a.handle(ctx, update) })
+		return
+	}
 	chatID, from := updateOrigin(update)
 	if !a.masters.authorized(from) {
 		a.guard("a stranger's message", func() { a.handle(ctx, update) })

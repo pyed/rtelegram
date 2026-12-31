@@ -5,6 +5,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -252,6 +253,53 @@ func TestBulkLabelsPickThenAsk(t *testing.T) {
 	app.wg.Wait()
 	if labelOfFake(rtorrentFake, 2) != "" {
 		t.Fatalf("label after unlabelling = %q", labelOfFake(rtorrentFake, 2))
+	}
+}
+
+// The buttons that delete data as soon as they are tapped are red, and no others.
+func TestButtonsThatDeleteDataAreRed(t *testing.T) {
+	root := t.TempDir()
+	torrents := rtapi.Torrents{
+		dataTorrent(t, "x-a", "A", filepath.Join(root, "a"), false), dataTorrent(t, "x-b", "B", filepath.Join(root, "b"), false),
+		dataTorrent(t, "keep-c", "C", filepath.Join(root, "c"), false),
+	}
+	app, telegramFake, _ := buttonApp(t, torrents)
+	app.dataRoot = root
+	red := func(when string, message sentMessage, want string) {
+		t.Helper()
+		var texts []string
+		for _, b := range slices.Concat(message.buttons...) {
+			if b.Style == "danger" {
+				texts = append(texts, b.Text)
+			} else if b.Style != "" {
+				t.Errorf("%s, the button %s has the style %q", when, b.Text, b.Style)
+			}
+		}
+		if got := strings.Join(texts, ","); got != want || len(message.buttons) == 0 {
+			t.Errorf("%s, the red buttons are %q, not %q, of %q", when, got, want, buttonTexts(message.buttons))
+		}
+	}
+	command(app, "info "+torrents[0].Hash)
+	card := nextSent(t, telegramFake)
+	red("on a card", card, "")
+	press(app, master, card.messageID, "a:del")
+	red("before removing a torrent", lastEdit(t, telegramFake), "")
+	press(app, master, card.messageID, "n")
+	press(app, master, card.messageID, "a:deldata")
+	red("before deleting a torrent's data", lastEdit(t, telegramFake), "💣 Delete data")
+	command(app, "search x-")
+	list := nextSent(t, telegramFake)
+	press(app, master, list.messageID, "bk")
+	red("in the menu of a list", lastEdit(t, telegramFake), "")
+	press(app, master, list.messageID, "ba:del")
+	red("before removing a list", lastEdit(t, telegramFake), "")
+	press(app, master, list.messageID, "back")
+	press(app, master, list.messageID, "bk")
+	press(app, master, list.messageID, "ba:deldata")
+	red("before deleting a list's data", lastEdit(t, telegramFake), "💣 Delete 2 + data")
+	for rule, want := range map[string]string{"del": "", "deldata": "✅ Turn on", "stop": ""} {
+		command(app, "rules add x "+rule+" ratio>2")
+		red("before turning on a rule for "+rule, nextSent(t, telegramFake), want)
 	}
 }
 

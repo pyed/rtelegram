@@ -460,6 +460,7 @@ type fakeTelegram struct {
 	commands string // the command menu, as JSON
 	// incoming are the updates getUpdates gets, as JSON.
 	incoming chan string
+	allowed  string // the kinds of updates getUpdates asked for, as JSON
 	// migrated maps groups that have become supergroups to their new IDs.
 	migrated map[int64]int64
 	// goneTopics are forum topics that no longer exist.
@@ -483,6 +484,50 @@ type fakeTelegram struct {
 	// clockAhead is how far ahead of this machine's clock Telegram's is, on a
 	// fakeNet.
 	clockAhead time.Duration
+	// inline says that inline mode is on, and noSettings that Telegram does not
+	// let the bot change that. typed are the answers to inline queries.
+	inline, noSettings bool
+	typed              []typedAnswer
+}
+
+// A typedAnswer is an answer to an inline query, as Telegram gets it.
+type typedAnswer struct {
+	id, cache, next string
+	personal        bool
+	results         []typedLine
+}
+
+type typedLine struct {
+	Type, ID, Title, Description string
+	Content                      struct {
+		Text string `json:"message_text"`
+	} `json:"input_message_content"`
+}
+
+// typedAnswerOf reads an answer to an inline query, and refuses what Telegram
+// does.
+func typedAnswerOf(request *http.Request) (typedAnswer, error) {
+	answer := typedAnswer{id: request.FormValue("inline_query_id"), cache: request.FormValue("cache_time"), next: request.FormValue("next_offset"), personal: request.FormValue("is_personal") == "true"}
+	if err := json.Unmarshal([]byte(request.FormValue("results")), &answer.results); err != nil || answer.results == nil {
+		return answer, fmt.Errorf("can't parse the results %q: %v", request.FormValue("results"), err)
+	}
+	known := make(map[string]bool)
+	for _, result := range answer.results {
+		if result.Type != "article" || result.ID == "" || len(result.ID) > 64 || known[result.ID] || result.Title == "" || result.Content.Text == "" {
+			return answer, fmt.Errorf("result %+v is invalid", result)
+		}
+		known[result.ID] = true
+	}
+	if len(answer.results) > 50 {
+		return answer, fmt.Errorf("RESULTS_TOO_MUCH")
+	}
+	return answer, nil
+}
+
+// switches reports whether a request has a button that starts an inline query,
+// which Telegram refuses for a bot without inline mode.
+func switches(request *http.Request) bool {
+	return slices.ContainsFunc(slices.Concat(keyboard(request)...), func(button models.InlineKeyboardButton) bool { return button.SwitchInlineQueryCurrentChat != nil })
 }
 
 type telegramReply struct {
@@ -578,6 +623,12 @@ func (f *fakeTelegram) Do(request *http.Request) (*http.Response, error) {
 		f.onEdit(request.FormValue("text"))
 	}
 	if method == "getUpdates" {
+		if err := request.ParseMultipartForm(1 << 20); err != nil {
+			return nil, err
+		}
+		f.mu.Lock()
+		f.allowed = request.FormValue("allowed_updates")
+		f.mu.Unlock()
 		// Telegram holds the request until there is something to answer.
 		select {
 		case update := <-f.incoming:
@@ -607,8 +658,25 @@ func (f *fakeTelegram) Do(request *http.Request) (*http.Response, error) {
 	if err := request.ParseMultipartForm(1 << 20); err != nil && !errors.Is(err, http.ErrNotMultipart) {
 		return nil, err
 	}
+	if !f.inline && switches(request) {
+		return response(http.StatusBadRequest, `{"ok":false,"error_code":400,"description":"Bad Request: BUTTON_TYPE_INVALID"}`), nil
+	}
 	var result string
 	switch method {
+	case "answerInlineQuery":
+		answer, err := typedAnswerOf(request)
+		if err != nil {
+			return response(http.StatusBadRequest, fmt.Sprintf(`{"ok":false,"error_code":400,"description":%q}`, "Bad Request: "+err.Error())), nil
+		}
+		f.typed = append(f.typed, answer)
+		result = "true"
+	case "setMySettings":
+		if f.noSettings {
+			return response(http.StatusNotFound, `{"ok":false,"error_code":404,"description":"Not Found: method not found"}`), nil
+		}
+		f.methods = append(f.methods, method+" "+request.FormValue("supports_inline_queries")+" "+request.FormValue("inline_query_placeholder"))
+		f.inline = request.FormValue("supports_inline_queries") == "true"
+		result = "true"
 	case "sendChatAction":
 		f.chatActions++
 		result = "true"
@@ -736,7 +804,7 @@ func (f *fakeTelegram) Do(request *http.Request) (*http.Response, error) {
 			}
 			return response(reply.status, reply.body), nil
 		}
-		result = `{"id":1,"is_bot":true,"first_name":"rtelegram","username":"rtelegram_bot"}`
+		result = fmt.Sprintf(`{"id":1,"is_bot":true,"first_name":"rtelegram","username":"rtelegram_bot","supports_inline_queries":%t}`, f.inline)
 	case "getFile":
 		f.getFileCalls++
 		if f.getFileErrors > 0 {

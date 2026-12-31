@@ -169,7 +169,7 @@ func TestWatchTriesFailedReleasesAgain(t *testing.T) {
 	app, telegramFake, rtorrentFake, ix, logs := watchApp(t, "late", "new")
 	lastSentText(t, telegramFake, app, "watch add tv show")
 	broken := torznabItem("Broken", ix.download("missing"), 1<<30, 9)
-	ix.setItems("show", broken)
+	ix.setItems("show", broken, broken) // one release that is listed twice has one try a check
 	for try := 1; try < maxWatchTries; try++ {
 		if sent := checkWatchesOnce(app, telegramFake); len(sent) != 0 {
 			t.Fatalf("try %d said %q", try, sent)

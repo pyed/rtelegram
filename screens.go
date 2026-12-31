@@ -307,6 +307,12 @@ func button(text, data string) models.InlineKeyboardButton {
 	return models.InlineKeyboardButton{Text: text, CallbackData: data}
 }
 
+// dangerButton is a button that deletes data as soon as it is tapped, which
+// Telegram shows in red.
+func dangerButton(text, data string) models.InlineKeyboardButton {
+	return models.InlineKeyboardButton{Text: text, CallbackData: data, Style: "danger"}
+}
+
 func buttonName(name string) string {
 	if utf8.RuneCountInString(name) <= maxButtonRunes {
 		return name
@@ -389,7 +395,7 @@ func (a *application) renderCard(torrent *rtapi.Torrent, scr *screen) (string, *
 			&models.InlineKeyboardMarkup{InlineKeyboard: [][]models.InlineKeyboardButton{{button("✅ Remove", "y:del"), button("Cancel", "n")}}}
 	case "deldata":
 		return fmt.Sprintf("Remove %s and delete its data from disk? This cannot be undone.", torrent.Name),
-			&models.InlineKeyboardMarkup{InlineKeyboard: [][]models.InlineKeyboardButton{{button("💣 Delete data", "y:deldata"), button("Cancel", "n")}}}
+			&models.InlineKeyboardMarkup{InlineKeyboard: [][]models.InlineKeyboardButton{{dangerButton("💣 Delete data", "y:deldata"), button("Cancel", "n")}}}
 	case "label":
 		text := "Choose a label for " + torrent.Name + ", or reply to this message with a new one."
 		if label := labelOf(torrent); label != "" {
@@ -470,9 +476,9 @@ func (a *application) postScreen(ctx context.Context, chatID int64, text string,
 // "nt" changes the chat's notifications, "lm" the speed limits, "sr" brings a
 // status message up to date, "sv:NAME" sends more about what it shows, "dr"
 // has /doctor look again, "sa" starts what was stopped for lack of space,
-// "gh:DAYS" sends a graph, "sb" is all that /scrub offers, and "sf:HASH" repairs
-// damaged data.
-var statelessVerbs = map[string]bool{"t": true, "un": true, "rs": true, "nt": true, "lm": true, "sr": true, "sv": true, "dr": true, "sa": true, "gh": true, "sb": true, "sf": true}
+// "gh:DAYS" sends a graph, "sb" is all that /scrub offers, "sf:HASH" repairs
+// damaged data, and "in:on" turns on search as you type.
+var statelessVerbs = map[string]bool{"in": true, "t": true, "un": true, "rs": true, "nt": true, "lm": true, "sr": true, "sv": true, "dr": true, "sa": true, "gh": true, "sb": true, "sf": true}
 
 // editScreen replaces a screen's text and buttons; nil keyboard removes them.
 func (a *application) editScreen(ctx context.Context, key screenKey, text string, keyboard *models.InlineKeyboardMarkup) error {
@@ -667,6 +673,8 @@ func (a *application) pressButton(ctx context.Context, query *models.CallbackQue
 		return a.pressScrub(ctx, key, scr, arg)
 	case "sf":
 		return a.pressRepair(ctx, key, arg)
+	case "in":
+		return a.turnOnTyping(ctx, key)
 	case "gh":
 		return a.pressGraph(ctx, key, len(message.Photo) > 0, arg)
 	case "sv":

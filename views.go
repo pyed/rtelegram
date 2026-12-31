@@ -159,7 +159,7 @@ func (a *application) latest(ctx context.Context, chatID int64, arguments []stri
 
 func (a *application) search(ctx context.Context, chatID int64, arguments []string) {
 	if len(arguments) == 0 {
-		a.send(ctx, chatID, "search: give "+filterUsage)
+		a.searchHelp(ctx, chatID)
 		return
 	}
 	a.showList(ctx, chatID, listSpec{kind: "search", query: strings.Join(arguments, " ")})

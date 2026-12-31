@@ -738,9 +738,12 @@ func (a *application) draftRule(ctx context.Context, chatID int64, name, text st
 	if rule.removes() && errorState.MatchString(rule.Filter) {
 		preview.WriteString("\n\n⚠️ Errors come and go with tracker outages. is:unregistered finds only torrents that their tracker deleted.")
 	}
-	a.sendScreen(ctx, chatID, preview.String(), &models.InlineKeyboardMarkup{InlineKeyboard: [][]models.InlineKeyboardButton{
-		{button("✅ Turn on", "ru:on"), button("Cancel", "ru:cancel")},
-	}}, &screen{draft: &ruleDraft{rule: rule, hashes: hashesOf(targets)}})
+	yes := button("✅ Turn on", "ru:on")
+	if rule.Action == bulkDelData {
+		yes = dangerButton("✅ Turn on", "ru:on")
+	}
+	a.sendScreen(ctx, chatID, preview.String(), &models.InlineKeyboardMarkup{InlineKeyboard: [][]models.InlineKeyboardButton{{yes, button("Cancel", "ru:cancel")}}},
+		&screen{draft: &ruleDraft{rule: rule, hashes: hashesOf(targets)}})
 }
 
 // whatNow says what a rule would do now, and returns the torrents it would do

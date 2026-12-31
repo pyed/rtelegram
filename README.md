@@ -413,6 +413,20 @@ quotes, as `"re:zero"`. What is not known of a torrent chooses it neither way:
 one that never finished matches neither `seeded>30d` nor `-seeded>30d`. While a
 torrent is checked or incomplete, its ratio counts against its whole size.
 
+### Search as you type
+
+Start a message with `@` and the bot's name, followed by what you would give
+`/search`, and Telegram lists the torrents that match while you type, the newest
+first:
+
+```
+@yourbot is:downloading ubu
+```
+
+Tap one, and the bot shows its card. Telegram has this off for new bots: send
+`/search` by itself, and tap 🔎 Turn on search as you type. It works in the chat
+with the bot and in groups the bot is in. Only the bot's masters get results.
+
 ## Files
 
 `/files HASH`, or 📂 Files on a torrent's card, lists the torrent's files, ten

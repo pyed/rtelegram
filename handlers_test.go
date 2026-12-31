@@ -67,7 +67,7 @@ func TestCommandHandlers(t *testing.T) {
 		{"checking", []string{"checking"}, []reply{{is: "<ddd> Fedora\n"}}, nil},
 		{"errors", []string{"er"}, []reply{{is: "<eee> Gentoo\nTracker: [Timeout was reached]\n\n"}}, nil},
 		{"search", []string{"se ub"}, []reply{{is: "<bbb> Ubuntu\n"}}, nil},
-		{"search usage", []string{"search"}, []reply{{is: "search: give " + filterUsage}}, nil},
+		{"search usage", []string{"search"}, []reply{{has: []string{"search: give " + filterUsage}}}, nil},
 		{"search by a filter", []string{"search is:seeding ratio>1 -arch"}, []reply{{is: "<bbb> Ubuntu\n"}}, nil},
 		{"search refuses unknown terms", []string{"search size>big"}, []reply{{is: "search: size>big: sizes look like 500K, 5M, or 1.5G"}}, nil},
 		{"search without matches", []string{"search zz"}, []reply{{is: "No matches"}}, nil},

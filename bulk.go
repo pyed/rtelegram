@@ -277,9 +277,11 @@ func (a *application) renderBulk(bulk *bulkAction, targets rtapi.Torrents) (stri
 		question = fmt.Sprintf("Remove %s and delete their data, %s, from disk? This cannot be undone.", described, formatBytes(size))
 		confirm = fmt.Sprintf("💣 Delete %d + data", count)
 	}
-	return question + namesOf(targets), &models.InlineKeyboardMarkup{InlineKeyboard: [][]models.InlineKeyboardButton{
-		{button(confirm, "bc"), button("Cancel", "back")},
-	}}
+	yes := button(confirm, "bc")
+	if bulk.action == bulkDelData {
+		yes = dangerButton(confirm, "bc")
+	}
+	return question + namesOf(targets), &models.InlineKeyboardMarkup{InlineKeyboard: [][]models.InlineKeyboardButton{{yes, button("Cancel", "back")}}}
 }
 
 // confirmBulk does a confirmed bulk action.

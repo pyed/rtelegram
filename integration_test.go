@@ -604,6 +604,22 @@ func (b *realBench) sameSearch(all rtapi.Torrents, query string) {
 	if got := shortNames(found); err != nil || got != want {
 		b.t.Errorf("a search for %s found %q, %v, want %q", query, got, err, want)
 	}
+	// What is typed after the bot's name finds the same, in an order of its own.
+	var names []string
+	for _, result := range typed(b.t, b.app, b.telegram, "sender", query, "").results {
+		names = append(names, result.Title)
+	}
+	slices.Sort(names)
+	for _, torrent := range found {
+		if at, ok := slices.BinarySearch(names, torrent.Name); ok {
+			names = slices.Delete(names, at, at+1)
+		} else {
+			b.t.Errorf("typing %s does not find %s", query, torrent.Name)
+		}
+	}
+	if len(names) > 0 {
+		b.t.Errorf("typing %s finds %q as well", query, names)
+	}
 }
 
 // counted counts traffic, and fails unless it is what was transferred since

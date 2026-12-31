@@ -136,11 +136,28 @@ func TestTheWholeBot(t *testing.T) {
 	if got := nextSent(t, telegramFake); got.chatID != 7 || !strings.HasPrefix(got.text, "<aaa> Debian\n") || len(got.buttons) == 0 {
 		t.Fatalf("answered /list with %+v", got)
 	}
-	telegramFake.incoming <- privately(3, 7, "/doctor")
+	telegramFake.incoming <- `{"update_id":3,"inline_query":{"id":"typed","from":{"id":7,"first_name":"x"},"query":"ubu","offset":"","chat_type":"sender"}}`
+	for tries := 0; ; tries++ {
+		telegramFake.mu.Lock()
+		answers := telegramFake.typed
+		telegramFake.mu.Unlock()
+		if len(answers) == 1 && answers[0].id == "typed" && strings.HasSuffix(answers[0].lines(), "|/info bbb") {
+			break
+		}
+		if tries == 500 {
+			t.Fatalf("typing ubu got %+v", answers)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	telegramFake.incoming <- privately(4, 7, "/doctor")
 	if got := nextSent(t, telegramFake); !strings.Contains(got.text, ", running for ") || strings.Contains(got.text, "clock") {
 		t.Fatalf("answered /doctor with %+v", got)
 	}
 	bot.stop()
+	if telegramFake.mu.Lock(); telegramFake.allowed != `["message","callback_query","inline_query"]` {
+		t.Errorf("asked for updates of %s", telegramFake.allowed)
+	}
+	telegramFake.mu.Unlock()
 	if err, logs := bot.end(t); err != nil || !strings.Contains(logs, "[WARN] Telegram is not answering (") || !strings.Contains(logs, "[INFO] Authorized as @rtelegram_bot\n") ||
 		!strings.Contains(logs, "Telegram user ID 8 is not a master") || strings.Contains(logs, "[ERROR]") || strings.Contains(logs, "SECRET") {
 		t.Errorf("the bot ended with %v, and logged %s", err, logs)
