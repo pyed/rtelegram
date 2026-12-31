@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path"
 	"regexp"
 	"slices"
 	"strconv"
@@ -16,7 +17,7 @@ import (
 )
 
 // Rules act on the torrents a filter chooses, as they come to match it: they
-// stop, start, label, or remove them. /rules add shows what a rule would do
+// stop, start, label, move, or remove them. /rules add shows what a rule would do
 // now, and turning it on does that; from then on it is checked every
 // rulesInterval.
 //
@@ -44,8 +45,9 @@ const (
 // A torrentRule acts on the torrents its filter chooses.
 type torrentRule struct {
 	Name   string `json:"name"`
-	Action string `json:"action"`          // bulkStart, bulkStop, bulkLabel, bulkDel, or bulkDelData
-	Label  string `json:"label,omitempty"` // the label bulkLabel sets; "" removes labels
+	Action string `json:"action"`           // bulkStart, bulkStop, bulkLabel, bulkMove, bulkDel, or bulkDelData
+	Label  string `json:"label,omitempty"`  // the label bulkLabel sets; "" removes labels
+	Folder string `json:"folder,omitempty"` // where bulkMove moves data, inside the download root
 	Filter string `json:"filter"`
 	Max    int    `json:"max,omitempty"`  // how many torrents it may remove in a day; 0 is maxRuleRemovals
 	Keep   uint64 `json:"keep,omitempty"` // it deletes data only while less than this is free
@@ -68,6 +70,9 @@ type ruleMemory struct {
 	// is how much it deleted since that last made room.
 	readings map[string]reading
 	unproven uint64
+	// retries are when a rule that moves data tries again with torrents, by
+	// hash, whose data did not move.
+	retries map[string]retry
 }
 
 // news reports whether a problem has not been told yet, and notes that it is
@@ -81,7 +86,7 @@ func (m *ruleMemory) news(key, problem string) bool {
 	return !told || before != problem
 }
 
-const ruleUsage = "rules: use rules, rules add NAME ACTION FILTER, or rules del NAME. ACTION is stop, start, label=NAME, " +
+const ruleUsage = "rules: use rules, rules add NAME ACTION FILTER, or rules del NAME. ACTION is stop, start, label=NAME, move=FOLDER, " +
 	"del, or deldata, which removes torrents with their data, and with keep=200G does so only while less is free; " +
 	"FILTER is as search takes it, such as is:seeding ratio>2 seeded>30d"
 
@@ -108,6 +113,8 @@ func (r torrentRule) does() string {
 			return "removes the label of " + torrents
 		}
 		return fmt.Sprintf("gives the label %s to %s", r.Label, torrents)
+	case bulkMove:
+		return fmt.Sprintf("moves %s to %s", torrents, r.Folder)
 	case bulkDel:
 		return "removes " + torrents + ", and leaves their data on disk"
 	case bulkDelData:
@@ -127,10 +134,12 @@ func (r torrentRule) does() string {
 func (r torrentRule) command() string {
 	action := r.Action
 	switch {
-	case action == bulkLabel && strings.ContainsAny(r.Label, " \t"):
-		action = fmt.Sprintf(`label="%s"`, r.Label)
-	case action == bulkLabel:
-		action = "label=" + cmp.Or(r.Label, noLabel)
+	case action == bulkLabel || action == bulkMove:
+		value := cmp.Or(r.Label, r.Folder, noLabel)
+		if strings.ContainsAny(value, " \t") {
+			value = `"` + value + `"`
+		}
+		action += "=" + value
 	case r.removes():
 		if r.Keep > 0 {
 			action += " keep=" + compactSize(r.Keep)
@@ -166,12 +175,17 @@ func parseRule(name, text string) (torrentRule, error) {
 			}
 			rule.Label = label
 		}
+	case bulkMove:
+		if value == "" {
+			return rule, errors.New("say to which folder, as move=movies")
+		}
+		rule.Folder = path.Clean(value)
 	case bulkStart, bulkStop, bulkDel, bulkDelData:
 		if valued {
 			return rule, fmt.Errorf("%s takes no value", rule.Action)
 		}
 	default:
-		return rule, fmt.Errorf("%q is not something a rule does: use stop, start, label=NAME, del, or deldata", word)
+		return rule, fmt.Errorf("%q is not something a rule does: use stop, start, label=NAME, move=FOLDER, del, or deldata", word)
 	}
 	for rule.removes() {
 		word, after := cutWord(rest)
@@ -260,6 +274,8 @@ func (a *application) ruleTorrents(ctx context.Context, rules []torrentRule) (rt
 		switch rule.Action {
 		case bulkLabel:
 			options.Fields |= rtapi.FieldLabel
+		case bulkMove:
+			options.Fields |= moveFields
 		case bulkDelData:
 			options.Fields |= rtapi.FieldSize
 			if rule.Keep > 0 {
@@ -358,6 +374,14 @@ func (a *application) applyRules(ctx context.Context, now time.Time, rules []tor
 			listed = !acted
 			continue
 		}
+		if rule.Action == bulkMove {
+			if targets, err = a.toMove(ctx, now, rule, memory, targets); err != nil {
+				if memory.news("error", err.Error()) {
+					say(true, "It moves nothing: "+plainError(err))
+				}
+				continue
+			}
+		}
 		if rule.removes() {
 			var tooMany string
 			if targets, tooMany = memory.due(rule, targets, before, a.removedLately(rule, now)); tooMany != "" && memory.news("max", "told") {
@@ -452,6 +476,9 @@ func (a *application) countRemoved(rule torrentRule, count int, now time.Time) {
 // applyRule does what a rule does to targets, and says what came of it, or ""
 // when it is nothing new. problem says that something went wrong.
 func (a *application) applyRule(ctx context.Context, now time.Time, rule torrentRule, memory *ruleMemory, targets rtapi.Torrents) (text string, problem bool) {
+	if rule.Action == bulkMove {
+		return a.moveByRule(ctx, now, rule, memory, targets)
+	}
 	if rule.Action != bulkDelData {
 		var done string
 		var idle map[*rtapi.Torrent]string
@@ -528,6 +555,7 @@ func (a *application) dropRule(name string) (rule torrentRule, found bool, err e
 			rule, found = data.Rules[at], true
 			data.Rules = slices.Delete(data.Rules, at, at+1)
 			delete(data.Removals, rule.Name)
+			delete(data.Moved, rule.Name)
 		}
 	})
 	return rule, found, err
@@ -603,6 +631,9 @@ func (a *application) draftRule(ctx context.Context, chatID int64, name, text st
 	if err == nil {
 		err = a.checkRule(rule)
 	}
+	if err == nil && rule.Action == bulkMove {
+		err = a.checkFolder(ctx, rule.Folder)
+	}
 	if err != nil {
 		a.send(ctx, chatID, "rules: "+plainError(err))
 		return
@@ -649,6 +680,11 @@ func (a *application) whatNow(ctx context.Context, rule torrentRule) (string, rt
 		return "", nil, err
 	}
 	targets := rule.targets(filter, torrents, a.clock())
+	if rule.Action == bulkMove {
+		if targets, err = a.toMove(ctx, a.clock(), rule, &ruleMemory{}, targets); err != nil {
+			return "", nil, err
+		}
+	}
 	if rule.Keep == 0 {
 		return matchesNow(rule, targets), targets, nil
 	}
@@ -860,9 +896,12 @@ func (a *application) turnOnRule(ctx context.Context, key screenKey, draft *rule
 		a.bulkMu.Lock()
 		defer a.bulkMu.Unlock()
 		outcome := on + "\n\n"
-		if rule.Keep > 0 {
+		switch {
+		case rule.Keep > 0:
 			outcome += a.keepNow(ctx, rule, draft.hashes)
-		} else {
+		case rule.Action == bulkMove:
+			outcome += a.moveMatching(ctx, rule, draft.hashes)
+		default:
 			outcome += a.runBulk(ctx, key.chatID, &bulkAction{
 				spec: listSpec{kind: "search", query: rule.Filter}, hashes: draft.hashes, action: rule.Action, label: rule.Label})
 		}

@@ -105,7 +105,7 @@ func TestParseRule(t *testing.T) {
 		}
 	}
 	for text, want := range map[string]string{
-		"pause ratio>2":             `"pause" is not something a rule does: use stop, start, label=NAME, del, or deldata`,
+		"pause ratio>2":             `"pause" is not something a rule does: use stop, start, label=NAME, move=FOLDER, del, or deldata`,
 		"stop=1 ratio>2":            "stop takes no value",
 		"stop":                      "give something to look for",
 		"label ratio>2":             "say which label, as label=tv",

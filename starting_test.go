@@ -40,7 +40,7 @@ func TestAddingToAFolderThatIsNotThere(t *testing.T) {
 		"the download root": {rtapi.Torrent{Directory: "/downloads"}, "/downloads", nil,
 			notStarted + "rTorrent does not say why. Does /downloads exist, and may rTorrent write to it?", "", 0},
 		"where rTorrent may not make folders": {rtapi.Torrent{Directory: "/downloads/a/b"}, "/downloads/a/b",
-			func(_ *application, f *fakeRtorrent) { f.faults = map[string]bool{"execute.throw": true} },
+			func(_ *application, f *fakeRtorrent) { f.faults = map[string]bool{"execute.raw": true} },
 			notStarted + "rTorrent does not say why. Does /downloads/a/b exist, and may rTorrent write to it?", "/downloads a/b", 0},
 		// Newer versions say why.
 		"where rTorrent says so": {rtapi.Torrent{Directory: "/other/a", Message: "Could not resume download: Permission denied"}, "/other/a", nil,
@@ -69,7 +69,7 @@ func TestAddingToAFolderThatIsNotThere(t *testing.T) {
 				t.Errorf("reply = %q, want %q", got, want)
 			}
 			made := ""
-			for _, args := range rtorrentFake.called("execute.throw") {
+			for _, args := range rtorrentFake.called("execute.raw") {
 				made += strings.Join(args[len(args)-2:], " ")
 			}
 			if starts := rtorrentFake.countCalls("d.start"); made != test.made || starts != test.starts {
@@ -102,7 +102,7 @@ func TestStartingSaysWhatDoesNotRun(t *testing.T) {
 	some := "Started 2 torrents.\n• fine\n• new\n\n1 torrent did not start:\n• unmounted: " + unmounted
 	folders := func(t *testing.T, rtorrentFake *fakeRtorrent) {
 		t.Helper()
-		if made := rtorrentFake.called("execute.throw"); len(made) != 1 || made[0][6] != "a/b" {
+		if made := rtorrentFake.called("execute.raw"); len(made) != 1 || made[0][6] != "a/b" {
 			t.Errorf("made %q, want the folder of the one that never ran", made)
 		}
 	}
@@ -292,8 +292,8 @@ func TestFoldersAreMadeForNewTorrentsOnly(t *testing.T) {
 		{Name: "nowhere"},
 		{Name: "new", Directory: "/downloads/e/f"},
 	})
-	if len(ready) != 1 || ready[0].Name != "new" || rtorrentFake.countCalls("execute.throw") != 1 || logs.Len() != 0 {
-		t.Errorf("ready: %s; made %q; log %q", pluralNames(ready), rtorrentFake.called("execute.throw"), logs)
+	if len(ready) != 1 || ready[0].Name != "new" || rtorrentFake.countCalls("execute.raw") != 1 || logs.Len() != 0 {
+		t.Errorf("ready: %s; made %q; log %q", pluralNames(ready), rtorrentFake.called("execute.raw"), logs)
 	}
 	// Without the download directory, none is made.
 	rtorrentFake.set(func(f *fakeRtorrent) { f.faults = map[string]bool{"directory.default": true} })
@@ -317,7 +317,7 @@ func TestStartingManyTorrents(t *testing.T) {
 	if err != nil || len(idle) != 0 {
 		t.Errorf("idle = %v, %v", idle, err)
 	}
-	if made := rtorrentFake.countCalls("execute.throw"); made != 1 {
+	if made := rtorrentFake.countCalls("execute.raw"); made != 1 {
 		t.Errorf("made the folder %d times", made)
 	}
 	if asked := rtorrentFake.countCalls("d.name"); asked != 0 {
@@ -341,11 +341,11 @@ func TestStartingManyTorrents(t *testing.T) {
 	}
 	rtorrentFake.set(func(f *fakeRtorrent) {
 		f.runs, f.calls, f.missing = nil, nil, map[string]bool{"/downloads/a/b": true}
-		f.faults = map[string]bool{"execute.throw": true}
+		f.faults = map[string]bool{"execute.raw": true}
 	})
 	idle, err = app.startTorrents(context.Background(), torrents[:len(torrents)-1])
-	if err != nil || len(idle) != len(torrents)-1 || rtorrentFake.countCalls("execute.throw") != 1 {
-		t.Errorf("%d idle, %v; tried to make the folder %d times", len(idle), err, rtorrentFake.countCalls("execute.throw"))
+	if err != nil || len(idle) != len(torrents)-1 || rtorrentFake.countCalls("execute.raw") != 1 {
+		t.Errorf("%d idle, %v; tried to make the folder %d times", len(idle), err, rtorrentFake.countCalls("execute.raw"))
 	}
 }
 

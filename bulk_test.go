@@ -45,7 +45,7 @@ func TestBulkActionsAskAndActOnlyOnWhatTheListShowed(t *testing.T) {
 	if menu.text != "What should happen to 3 torrents seeding?\n• Alpha\n• Beta\n• Gamma" {
 		t.Fatalf("menu = %q", menu.text)
 	}
-	if got := strings.Join(buttonTexts(menu.buttons), ","); got != "▶ Start=ba:start,⏸ Stop=ba:stop,🔍 Check=ba:check,🏷 Label=ba:pick,📣 Announce=ba:announce,🗑 Remove=ba:del,« Back=back" {
+	if got := strings.Join(buttonTexts(menu.buttons), ","); got != "▶ Start=ba:start,⏸ Stop=ba:stop,🔍 Check=ba:check,🏷 Label=ba:pick,📁 Move=ba:move,📣 Announce=ba:announce,🗑 Remove=ba:del,« Back=back" {
 		t.Fatalf("menu buttons = %s", got)
 	}
 	press(app, master, list.messageID, "ba:stop")

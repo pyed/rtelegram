@@ -18,7 +18,7 @@ import (
 )
 
 // Bulk actions act on every torrent a list shows: start, stop, check, label,
-// remove, or remove with data. Each asks first, saying how many torrents it
+// move, remove, or remove with data. Each asks first, saying how many torrents it
 // acts on, and then acts only on those of the torrents the list showed when
 // its menu opened that the list still shows, so it never touches a torrent
 // the user did not see.
@@ -31,6 +31,7 @@ const (
 	bulkCheck    = "check"
 	bulkAnnounce = "announce"
 	bulkLabel    = "label"
+	bulkMove     = "move" // which asks for a folder first
 	bulkDel      = "del"
 	bulkDelData  = "deldata"
 	bulkDone     = "done" // the outcome, with a way back to the list
@@ -99,14 +100,14 @@ func plural(count int, thing string) string {
 	return fmt.Sprintf("%d %ss", count, thing)
 }
 
-// bulkAllows reports whether a list offers an action. Removing is not
-// offered for the list of every torrent: one tap must never remove the
-// whole library.
+// bulkAllows reports whether a list offers an action. Removing and moving are
+// not offered for the list of every torrent: a few taps must never remove the
+// whole library, or put all of it in one folder.
 func (a *application) bulkAllows(spec listSpec, action string) bool {
 	switch action {
 	case bulkStart, bulkStop, bulkCheck, bulkAnnounce, bulkLabel, bulkPick:
 		return true
-	case bulkDel:
+	case bulkDel, bulkMove:
 		return spec.kind != "list" || spec.query != ""
 	case bulkDelData:
 		return a.dataRootPath() != "" && (spec.kind != "list" || spec.query != "")
@@ -183,6 +184,10 @@ func (a *application) redrawBulk(ctx context.Context, key screenKey, scr *screen
 		return a.redrawList(ctx, key, bulk.spec, bulk.page, "None of those torrents is in the list any more.")
 	}
 	next := *scr
+	if bulk.action == bulkMove {
+		next.move = &moving{hashes: hashesOf(targets)}
+		return a.redrawMove(ctx, key, &next)
+	}
 	var text string
 	var keyboard *models.InlineKeyboardMarkup
 	if bulk.action == bulkPick {
@@ -211,6 +216,9 @@ func (a *application) renderBulk(bulk *bulkAction, targets rtapi.Torrents) (stri
 		rows := [][]models.InlineKeyboardButton{
 			{button("▶ Start", "ba:"+bulkStart), button("⏸ Stop", "ba:"+bulkStop), button("🔍 Check", "ba:"+bulkCheck)},
 			{button("🏷 Label", "ba:"+bulkPick), button("📣 Announce", "ba:"+bulkAnnounce)},
+		}
+		if a.bulkAllows(bulk.spec, bulkMove) {
+			rows[1] = slices.Insert(rows[1], 1, button("📁 Move", "ba:"+bulkMove))
 		}
 		var removals []models.InlineKeyboardButton
 		if a.bulkAllows(bulk.spec, bulkDel) {
@@ -259,29 +267,49 @@ func (a *application) renderBulk(bulk *bulkAction, targets rtapi.Torrents) (stri
 	}}
 }
 
-// confirmBulk does a confirmed bulk action in the background, since removing
-// data can take minutes, and then shows the outcome in place of the
-// confirmation. The confirmation goes first, so a second tap does nothing.
+// confirmBulk does a confirmed bulk action.
 func (a *application) confirmBulk(ctx context.Context, key screenKey, scr *screen) (string, bool) {
 	bulk := scr.bulk
-	if bulk == nil || bulk.action == bulkMenu || bulk.action == bulkPick || bulk.action == bulkDone || !a.bulkAllows(bulk.spec, bulk.action) {
+	if bulk == nil || slices.Contains([]string{bulkMenu, bulkPick, bulkMove, bulkDone}, bulk.action) || !a.bulkAllows(bulk.spec, bulk.action) {
 		return "This button no longer applies.", true
 	}
+	return a.inBackground(ctx, key, scr.bulkDone(), func(ctx context.Context) string { return a.runBulk(ctx, key.chatID, bulk) })
+}
+
+// bulkDone is the screen that shows what a bulk action did.
+func (scr *screen) bulkDone() *screen {
+	return &screen{bulk: &bulkAction{spec: scr.bulk.spec, page: scr.bulk.page, action: bulkDone}}
+}
+
+// inBackground does what a message asked about in the background, since it can
+// take minutes, one at a time, and then shows the outcome in the message, with a
+// button back to the list or card of back, if any. The message loses its
+// buttons first, so a second tap does nothing.
+func (a *application) inBackground(ctx context.Context, key screenKey, back *screen, do func(context.Context) string) (string, bool) {
 	a.forget(key)
-	working := "Working on it…"
+	const working = "Working on it…"
 	if err := a.editScreen(ctx, key, working, nil); err != nil {
 		return plainError(err), true
 	}
-	a.launch(ctx, func(bulkCtx context.Context) {
+	a.launch(ctx, func(ctx context.Context) {
 		a.bulkMu.Lock()
 		defer a.bulkMu.Unlock()
-		outcome := a.runBulk(bulkCtx, key.chatID, bulk)
-		back := &models.InlineKeyboardMarkup{InlineKeyboard: [][]models.InlineKeyboardButton{{button("« Back to the list", "back")}}}
-		if err := a.editScreen(bulkCtx, key, outcome, back); err != nil {
-			a.send(bulkCtx, key.chatID, outcome)
+		outcome := do(ctx)
+		var keyboard *models.InlineKeyboardMarkup
+		if back != nil {
+			leave := button("« Back to the list", "back")
+			if back.hash != "" {
+				leave = button("« Back to the torrent", "n")
+			}
+			keyboard = &models.InlineKeyboardMarkup{InlineKeyboard: [][]models.InlineKeyboardButton{{leave}}}
+		}
+		if err := a.editScreen(ctx, key, outcome, keyboard); err != nil {
+			a.send(ctx, key.chatID, outcome)
 			return
 		}
-		a.remember(key, &screen{bulk: &bulkAction{spec: bulk.spec, page: bulk.page, action: bulkDone}})
+		if back != nil {
+			a.remember(key, back)
+		}
 	})
 	return working, false
 }

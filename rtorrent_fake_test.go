@@ -2,12 +2,15 @@ package main
 
 import (
 	"bufio"
+	"cmp"
 	"encoding/xml"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"path"
+	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -42,8 +45,14 @@ type fakeRtorrent struct {
 	// missing are the folders that are not there, nor the one they go in, so
 	// that rTorrent cannot make them when it starts a torrent in one.
 	missing map[string]bool
-	load    func(body string) *rtapi.Torrent
-	stall   chan struct{} // when set, requests wait until it is closed
+	// immovable says why data cannot move, by where it is or where it would
+	// go, protected are the directories no torrent may be in, and moved lists
+	// what was moved, as "FROM -> TO".
+	immovable map[string]string
+	protected map[string]bool
+	moved     []string
+	load      func(body string) *rtapi.Torrent
+	stall     chan struct{} // when set, requests wait until it is closed
 	// onCall, when set, sees each call's method as the call arrives.
 	onCall func(method string)
 	// refuseLimits makes setting the global limits fail.
@@ -403,13 +412,20 @@ func (f *fakeRtorrent) call(method string, args []string, body string) (string, 
 			rows = append(rows, xmlrpcArray(fields...))
 		}
 		return xmlrpcArray(rows...), false
-	case "execute.throw":
-		if len(args) != 7 || args[1] != "sh" || args[2] != "-c" || !strings.Contains(args[3], "mkdir") {
+	case "execute.raw", "execute.capture_nothrow":
+		// The scripts of rtapi's MakeDirectory, with a folder and one to make
+		// in it, and of its MoveData, which looks before it moves anything, with
+		// the data, two folders, and where the data goes.
+		making := method == "execute.raw"
+		if len(args) != map[bool]int{true: 7, false: 9}[making] || args[1] != "sh" || args[2] != "-c" || !strings.Contains(args[3], "mkdir") {
 			f.t.Errorf("unexpected command %q", args)
 			return xmlrpcFault(-503, "bad call"), true
 		}
-		delete(f.missing, path.Join(args[5], args[6]))
-		return xmlrpcInt(0), false
+		if making {
+			delete(f.missing, path.Join(args[5], args[6]))
+			return xmlrpcInt(0), false
+		}
+		return xmlrpcString(cmp.Or(f.immovable[args[5]], f.immovable[args[8]])), false
 	case "view.size":
 		return xmlrpcInt(int64(len(f.torrents))), false
 	case "load.start", "load.start_verbose", "load.normal", "load.verbose",
@@ -509,6 +525,17 @@ func (f *fakeRtorrent) call(method string, args []string, body string) (string, 
 		}
 		return xmlrpcString(torrent.Tracker.String()), false
 	case "branch":
+		if directory, ok := strings.CutPrefix(args[1], "d.directory_base.set="); ok {
+			return f.move(torrent, f.words(torrent, directory)[0], args)
+		}
+		if script, ok := strings.CutPrefix(args[1], "execute.raw_nothrow="); ok {
+			words := f.words(torrent, script)
+			if !slices.Contains(f.moved, words[4]+" -> "+words[5]) {
+				old, _ := strings.CutPrefix(args[2], "d.directory_base.set=")
+				torrent.Directory = f.words(torrent, old)[0]
+			}
+			return xmlrpcInt(0), false
+		}
 		// Conditions, each with the commands it is for, up to the first that holds.
 		for i := 1; i+1 < len(args); i += 2 {
 			if !f.holds(torrent, args[i]) {
@@ -524,6 +551,12 @@ func (f *fakeRtorrent) call(method string, args []string, body string) (string, 
 		return xmlrpcInt(0), false
 	case "d.start":
 		f.start(torrent)
+		f.opened(torrent)
+		return xmlrpcInt(0), false
+	case "d.open":
+		f.opened(torrent)
+		return xmlrpcInt(0), false
+	case "d.save_full_session":
 		return xmlrpcInt(0), false
 	case "d.stop":
 		f.stop(torrent)
@@ -570,6 +603,44 @@ func (f *fakeRtorrent) call(method string, args []string, body string) (string, 
 		return xmlrpcInt(0), false
 	}
 	return f.field(torrent, method), false
+}
+
+// opened notes where a torrent's data is as rTorrent does when it opens the
+// torrent, once that moved.
+func (f *fakeRtorrent) opened(torrent *rtapi.Torrent) {
+	if len(f.moved) > 0 && torrent.Path != "" {
+		torrent.Path = filepath.ToSlash(dataPath(torrent))
+	}
+}
+
+// move does what the part of rtapi's MoveData for one torrent does: it sets the
+// torrent's directory, and moves its data unless that has moved already.
+func (f *fakeRtorrent) move(torrent *rtapi.Torrent, directory string, args []string) (string, bool) {
+	if f.active(torrent) {
+		f.t.Errorf("%s runs while its data moves", torrent.Name)
+	}
+	if f.protected[directory] {
+		return xmlrpcFault(-503, "Download directory is protected: '"+directory+"'."), true
+	}
+	torrent.Directory = directory
+	script, _ := strings.CutPrefix(args[3], "execute.raw=")
+	words := f.words(torrent, script)
+	if move := words[4] + " -> " + words[5]; !slices.Contains(f.moved, move) {
+		if f.faults["mv"] {
+			return xmlrpcFault(-503, "Bad return code."), true
+		}
+		f.moved = append(f.moved, move)
+	}
+	return xmlrpcInt(0), false
+}
+
+// words are a command's arguments that are all text.
+func (f *fakeRtorrent) words(torrent *rtapi.Torrent, text string) []string {
+	var words []string
+	for _, argument := range f.arguments(torrent, text) {
+		words = append(words, argument.(string))
+	}
+	return words
 }
 
 // field renders what a d.* getter, or a multicall nested in a list, returns

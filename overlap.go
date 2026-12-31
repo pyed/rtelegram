@@ -26,11 +26,22 @@ type dataMap struct {
 
 // locate maps where torrents keep their data on this machine.
 func (a *application) locate(torrents rtapi.Torrents) *dataMap {
+	return mapData(torrents, func(torrent *rtapi.Torrent) string {
+		if path := a.dataPath(torrent); filepath.IsAbs(path) {
+			return path
+		}
+		return ""
+	})
+}
+
+// mapData maps torrents by where place says their data is, or "" when that is
+// not known.
+func mapData(torrents rtapi.Torrents, place func(*rtapi.Torrent) string) *dataMap {
 	m := &dataMap{paths: make(map[*rtapi.Torrent]string, len(torrents)), at: make(map[string]rtapi.Torrents, len(torrents))}
 	links := make(linkResolver)
 	for _, torrent := range torrents {
-		path := a.dataPath(torrent)
-		if !filepath.IsAbs(path) {
+		path := place(torrent)
+		if path == "" {
 			m.unknown = cmp.Or(m.unknown, torrent)
 			continue
 		}

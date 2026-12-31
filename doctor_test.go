@@ -175,7 +175,7 @@ func TestDoctorFindsWhatIsWrong(t *testing.T) {
 			app.setDataRoot(filepath.Join(root, "gone"), finding{})
 		}, []string{"❌ /get and deldata work beneath */gone, which cannot be opened: "}},
 		{"some data elsewhere", func(_ *application, f *fakeRtorrent, root string) {
-			f.torrents[0].Path = filepath.Join(filepath.Dir(root), "elsewhere", "Film.mkv")
+			f.torrents[0].Directory = filepath.Join(filepath.Dir(root), "elsewhere")
 		}, []string{"⚠️ /get and deldata work beneath *, and the data of 1 of the 2 torrents looked at is elsewhere, such as */elsewhere/Film.mkv. Set -data-root"}},
 		{"all data elsewhere", func(app *application, _ *fakeRtorrent, _ string) {
 			app.paths = mapped(t, "/downloads", filepath.ToSlash(app.dataRoot))
@@ -188,7 +188,7 @@ func TestDoctorFindsWhatIsWrong(t *testing.T) {
 			os.RemoveAll(filepath.Join(root, "Show"))
 		}, []string{"❌ The data of 2 of the 2 torrents looked at is not there, such as */Film.mkv."}},
 		{"data gone and elsewhere", func(_ *application, f *fakeRtorrent, root string) {
-			f.torrents[0].Path = filepath.Join(filepath.Dir(root), "Film.mkv")
+			f.torrents[0].Directory = filepath.Dir(root)
 			os.RemoveAll(filepath.Join(root, "Show"))
 		}, []string{"❌ /get and deldata work beneath *, and the data of 1 of", "❌ The data of 1 of the 2 torrents looked at is not there"}},
 		{"no way to save", func(app *application, _ *fakeRtorrent, root string) {

@@ -175,6 +175,30 @@ func TestIntegrationAgainstRTorrent(t *testing.T) {
 	}
 	b.has("/limit off", "↓ unlimited ↑ unlimited")
 
+	// Data moves to another folder, and rTorrent goes on seeding it from there
+	// without checking it again.
+	b.moves(film.hash+" films/2160p", "Move Film é 2160p.mkv from movies/new to films/2160p?\n\nNo torrent has data in films/2160p yet.",
+		"Moved Film é 2160p.mkv to films/2160p.")
+	b.seedsFrom(film, "films/2160p")
+	film.leech(t, "127.0.0.1:"+stats.Port)
+	b.wait("the film to be uploaded from its new place", func() bool { return b.torrent(film).UpTotal >= 2*film.size() })
+	b.moves(hash+` "tv shows"`, "Move Some Show from the download folder to tv shows?\n\nNo torrent has data in tv shows yet.", "Moved Some Show to tv shows.")
+	b.seedsFrom(show, "tv shows")
+	if there := b.onDisk("tv shows"); !slices.Equal(there, []string{"tv shows/Some Show/episode 1.mkv", "tv shows/Some Show/extras/notes.txt", "tv shows/Some Show/extras/sub/readme.txt"}) {
+		t.Errorf("the show moved as %q", there)
+	}
+	// rTorrent's own look at the disk, before it moves anything.
+	if err := os.MkdirAll(filepath.Join(b.root, "taken", "Some Show"), 0o777); err != nil {
+		t.Fatal(err)
+	}
+	b.moves(hash+" "+gone.hash+" taken", "Move 2 torrents to taken?", "Nothing moved to taken.\n\nNot moved:\n• deleted by its tracker: there is no data at "+b.root+"/deleted by its tracker\n"+
+		"• Some Show: there is something at "+b.root+"/taken/Some Show already")
+	b.seedsFrom(show, "tv shows")
+	b.moves(hash+" .", "Move Some Show from tv shows to the download folder?", "Moved Some Show to the download folder.")
+	b.seedsFrom(show, "")
+	b.has("/doctor", "The data of ", " is there, beneath "+b.root)
+	b.quiet("after moving data")
+
 	b.sameAsEverything()
 
 	// A rule that labels what is private.
@@ -183,6 +207,18 @@ func TestIntegrationAgainstRTorrent(t *testing.T) {
 	b.app.wg.Wait()
 	if got := labelOf(b.torrent(film)); got != "ours" {
 		t.Errorf("the rule gave the film the label %q", got)
+	}
+	// And one that sorts what is done into a folder.
+	b.has("/rules add sort move=movies/new label:ours is:finished", "It would do this to 1 torrent now:\n• Film é 2160p.mkv")
+	b.press("ru:on")
+	b.app.wg.Wait()
+	if got := lastEdit(t, b.telegram).text; !strings.HasSuffix(got, "Moved Film é 2160p.mkv to movies/new.") {
+		t.Errorf("turning on the rule that moves: %q", got)
+	}
+	b.seedsFrom(film, "movies/new")
+	b.app.checkRules(b.ctx, time.Now().Add(rulesInterval))
+	if got := b.answered(); got != "" {
+		t.Errorf("with nothing to do, the rules said %q", got)
 	}
 
 	b.restart(film, show, gone)
@@ -198,13 +234,17 @@ func TestIntegrationAgainstRTorrent(t *testing.T) {
 	twin := swarm.torrentOf(t, "Film é 2160p.mkv", false, film.files, film.data)
 	b.upload(twin, "movies/new")
 	b.wait("the twin to be checked", func() bool { return b.torrent(twin).State == rtapi.Seeding })
+	b.moves(twin.hash+" both", "Move Film é 2160p.mkv from movies/new to both?\n\nWith the same data, and so moving along:\n• Film é 2160p.mkv",
+		"Moved 2 torrents to both.\n• Film é 2160p.mkv\n• Film é 2160p.mkv")
+	b.seedsFrom(twin, "both")
+	b.seedsFrom(film, "both")
 	b.has("/deldata "+strings.ToLower(film.hash)+" confirm", "deldata: ", "Film é 2160p.mkv")
-	if got := contentOf(t, filepath.Join(b.root, "movies/new", film.name)); !bytes.Equal(got, film.data[0]) || !b.loaded(film) || !b.loaded(twin) {
+	if got := contentOf(t, filepath.Join(b.root, "both", film.name)); !bytes.Equal(got, film.data[0]) || !b.loaded(film) || !b.loaded(twin) {
 		t.Error("deldata of one of two torrents that share their data did not leave both as they were")
 	}
 	b.has("/del "+strings.ToLower(film.hash), "Deleted: Film")
 	b.has("/deldata "+strings.ToLower(twin.hash)+" confirm", "Deleted with data: Film é 2160p.mkv")
-	if _, err := os.Stat(filepath.Join(b.root, "movies/new", film.name)); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(filepath.Join(b.root, "both", film.name)); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("the film is still there: %v", err)
 	}
 	b.has("/list", "list: No torrents")
@@ -328,6 +368,32 @@ func (b *realBench) press(data string) {
 	press(b.app, master, b.last.messageID, data)
 	if answer := lastAnswer(b.t, b.telegram); answer.alert {
 		b.t.Errorf("pressing %s: %s", data, answer.text)
+	}
+}
+
+// moves asks the bot to move torrents, checks its question, says yes, and
+// checks what it says came of it.
+func (b *realBench) moves(arguments, question, outcome string) {
+	b.t.Helper()
+	b.has("/move "+arguments, question)
+	b.press("mv:go")
+	b.app.wg.Wait()
+	if got := lastEdit(b.t, b.telegram).text; got != outcome {
+		b.t.Errorf("/move %s: got %q\nwant %q", arguments, got, outcome)
+	}
+}
+
+// seedsFrom fails unless rTorrent seeds a torrent from a folder inside its
+// download directory, with all of its data there.
+func (b *realBench) seedsFrom(torrent *swarmTorrent, folder string) {
+	b.t.Helper()
+	if now := b.torrent(torrent); now.State != rtapi.Seeding || now.Completed != torrent.size() || now.Path != filepath.Join(b.root, folder, torrent.name) {
+		b.t.Errorf("rTorrent does not seed it from %s: %+v", folder, *now)
+	}
+	for i, file := range torrent.files {
+		if got := contentOf(b.t, filepath.Join(b.root, folder, torrent.name, file.path)); !bytes.Equal(got, torrent.data[i]) {
+			b.t.Errorf("%s has %d bytes in %s, other than its %d", filepath.Join(torrent.name, file.path), len(got), folder, file.size)
+		}
 	}
 }
 

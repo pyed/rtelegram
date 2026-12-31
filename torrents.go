@@ -383,22 +383,23 @@ func containedRelative(root, target string) (string, error) {
 
 // dataPath returns where a torrent keeps its data, as rTorrent sees it, or ""
 // when rTorrent has not said; a.dataPath returns where that is on this
-// machine. d.base_path is only reported once rTorrent opens a torrent, so unopened
-// torrents are located from d.directory. A single-file torrent's file is named
-// after the torrent unless libtorrent had to replace a '/' in the name.
+// machine. Path, d.base_path, is where that was when rTorrent last opened the
+// torrent, if it has: after its directory changed while it was closed, only its
+// file's name is right. The file of a single-file torrent that was never opened
+// is named after the torrent, unless libtorrent has to replace a '/' in the name.
 func dataPath(torrent *rtapi.Torrent) string {
+	name := torrent.Name
 	switch {
-	case torrent.Path != "":
-		return torrent.Path
 	case torrent.Directory == "":
-		return ""
+		return torrent.Path
 	case torrent.MultiFile:
 		return torrent.Directory
-	case torrent.Name == "" || torrent.Name == "." || torrent.Name == ".." || strings.ContainsAny(torrent.Name, `/\`):
+	case torrent.Path != "":
+		name = path.Base(filepath.ToSlash(torrent.Path))
+	case name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`):
 		return ""
-	default:
-		return filepath.Join(torrent.Directory, torrent.Name)
 	}
+	return filepath.Join(torrent.Directory, name)
 }
 
 func validateTorrentData(rootPath, targetPath string) (*os.Root, string, error) {

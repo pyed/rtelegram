@@ -50,7 +50,8 @@ type screen struct {
 	labels  []string                    // the labels /labels has buttons for; "" is no label
 	// trackers are the hosts /trackers has buttons for.
 	trackers []string
-	picks    []string    // the labels a label picker offers
+	picks    []string    // the labels, or folders, a picker offers
+	move     *moving     // a question about moving the data of the card's torrent, or the list's
 	bulk     *bulkAction // a list's bulk actions
 	rules    []string    // the names of the rules /rules has buttons for
 	rule     string      // the rule whose card is shown, by name
@@ -407,7 +408,7 @@ func (a *application) renderCard(torrent *rtapi.Torrent, scr *screen) (string, *
 	if scr.parent != nil && scr.parent.list != nil {
 		last = append(last, button("« Back", "back"))
 	}
-	second := []models.InlineKeyboardButton{button("🏷 Label", "a:label")}
+	second := []models.InlineKeyboardButton{button("🏷 Label", "a:label"), button("📁 Move", "a:move")}
 	if torrent.Active {
 		second = append(second, button("📣 Announce", "a:announce")) // others do not
 	}
@@ -615,8 +616,10 @@ func (a *application) pressButton(ctx context.Context, query *models.CallbackQue
 			break
 		}
 		next := *scr
-		next.confirm, next.picks = "", nil
+		next.confirm, next.picks, next.move = "", nil, nil
 		return a.redrawCard(ctx, key, &next, "")
+	case "mv":
+		return a.pressMove(ctx, key, scr, arg)
 	case "bk":
 		return a.pressBulk(ctx, key, scr, arg)
 	case "ba":
@@ -680,6 +683,11 @@ func (a *application) cardAction(ctx context.Context, key screenKey, scr *screen
 		next := *scr
 		next.confirm = action
 		return a.redrawCard(ctx, key, &next, "")
+	}
+	if action == "move" {
+		next := *scr
+		next.confirm, next.move = "", &moving{hashes: []string{scr.hash}}
+		return a.redrawMove(ctx, key, &next)
 	}
 	if action == "label" {
 		choices, err := a.labelChoices(ctx)

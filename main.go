@@ -613,11 +613,18 @@ func (a *application) handle(ctx context.Context, update *models.Update) {
 		a.receiveTorrent(ctx, chatID, message, options)
 		return
 	}
-	// A reply to a label picker is a new label.
-	if reply := message.ReplyToMessage; reply != nil && message.Text != "" && !strings.HasPrefix(message.Text, "/") {
+	// A reply to a picker is a new label, or another folder, which may be a
+	// whole path: no command has a second slash.
+	if reply := message.ReplyToMessage; reply != nil && message.Text != "" {
 		key := screenKey{chatID, reply.ID}
-		if scr := a.screens.get(key); scr != nil && scr.picking() {
+		scr, command := a.screens.get(key), strings.HasPrefix(message.Text, "/")
+		switch {
+		case scr == nil:
+		case scr.picking() && !command:
 			a.typedLabel(ctx, chatID, key, scr, message.Text)
+			return
+		case scr.move != nil && scr.move.folder == "" && (!command || strings.Contains(message.Text[1:], "/")):
+			a.typedFolder(ctx, chatID, key, scr, message.Text)
 			return
 		}
 	}
@@ -657,6 +664,8 @@ func (a *application) handle(ctx context.Context, update *models.Update) {
 		a.labels(ctx, chatID, args)
 	case "setlabel":
 		a.setLabel(ctx, chatID, args)
+	case "move", "mv":
+		a.moveTorrents(ctx, chatID, args)
 	case "sort", "so":
 		a.sort(ctx, chatID, args)
 	case "leftovers":

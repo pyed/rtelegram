@@ -220,9 +220,9 @@ environment.
 
 Lists come with a button for each torrent, ten to a page with ◀ ▶ to move
 between pages. Tapping a torrent opens its card, with buttons to start or stop
-it, verify it, label it, announce it, remove it, list its files, refresh, and
-go back to the list. Removing asks for confirmation first. ☰ All under a list
-acts on every torrent it shows (see
+it, verify it, label it, move its data, announce it, remove it, list its files,
+refresh, and go back to the list. Moving and removing ask first. ☰ All under a
+list acts on every torrent it shows (see
 [Acting on whole lists](#acting-on-whole-lists)). Only the users in
 `RT_MASTERS` can use the buttons, even in groups.
 
@@ -262,7 +262,8 @@ three, a hundred four, and a few thousand six or seven.
 | `del HASH...` | | Remove torrents from rTorrent and keep their data |
 | `deldata HASH [confirm]` | | Remove a torrent and its data, after asking (see below) |
 | `setlabel HASH [LABEL\|-]` | | Set or remove a torrent's label, or choose one with buttons |
-| `rules [add NAME ACTION FILTER\|del NAME]` | | Stop, start, label, or remove torrents automatically (see [Rules](#rules)) |
+| `move HASH... [FOLDER]` | `mv` | Move torrents' data to another folder, where rTorrent goes on seeding it (see [Moving data](#moving-data)) |
+| `rules [add NAME ACTION FILTER\|del NAME]` | | Stop, start, label, move, or remove torrents automatically (see [Rules](#rules)) |
 | `leftovers` | | Find data on disk that no torrent uses (see [Leftovers](#leftovers)) |
 | `stats`, `speed`, `count` | `sa`, `ss`, `co` | Show totals, current speeds, or torrents per state |
 | `traffic [DAYS]` | | Show what was uploaded and downloaded each day and month (see [Traffic](#traffic)) |
@@ -304,7 +305,7 @@ info - Show torrents' cards with buttons: info HASH...
 add - Add torrents from links or magnets: add LINK... [l=LABEL] [d=DIR]
 find - Search the indexer and add a result: find WORDS [l=LABEL] [d=DIR]
 watch - Add new releases automatically: watch add NAME [FEED] WORDS, or watch to see and change the rules
-rules - Act on torrents automatically: rules add NAME stop|start|label=X|del|deldata FILTER
+rules - Act on torrents automatically: rules add NAME stop|start|label=X|move=DIR|del|deldata FILTER
 files - Skip, prioritize, or send a torrent's files: files HASH [WORDS]
 get - Send a finished file: get HASH [N]
 start - Start torrents: start HASH... or start all
@@ -314,6 +315,7 @@ announce - Contact torrents' trackers now: announce HASH... or announce all
 del - Remove torrents and keep their data: del HASH...
 deldata - Remove a torrent and delete its data: deldata HASH
 setlabel - Label a torrent: setlabel HASH LABEL, or setlabel HASH - to remove it
+move - Move torrents' data to another folder: move HASH... FOLDER, or move HASH to choose one
 speed - Show current speeds, updating live
 limit - Show or set speed limits: limit down 5M up 1M, or limit off
 quiet - Lower speed limits at night: quiet 01:00-07:00 down 1M up 500K, or quiet off
@@ -442,6 +444,30 @@ lists them; `/labels NAME` lists one label's torrents, ignoring case, and
 file's caption or a watch rule, are stored the way ruTorrent stores them.
 Digests count what finished and what was added per label.
 
+## Moving data
+
+`/move HASH... FOLDER` moves torrents' data to another folder, and rTorrent goes
+on seeding it from there. The folder is inside the download root (see
+`-download-root`), such as `movies` or `"tv shows/new"`, and is made if it is
+missing. `/move HASH` offers the folders where torrents have data, and so does
+📁 Move on a torrent's card, or under ☰ for all torrents of a list. For another
+folder, reply to that message with it. The bot says what goes from where to
+where, and asks first.
+
+rTorrent moves the data itself, by renaming it. That takes a moment, however
+much there is, needs no checking of the data afterwards, and works wherever the
+bot runs. It never copies, so it refuses a folder on another file system, such as
+another volume of a container, and it never overwrites. Torrents that run stop
+for that moment. When something goes wrong, the data and the torrents stay as
+they were, and the bot says why.
+
+Torrents that have the same data, as cross-seeds do, move together. Data stays
+where it is when only a part of it is another torrent's, or when its folder is
+not named after the torrent, and so may hold other files, or while rTorrent
+checks it.
+
+A [rule](#rules) can sort what finishes into folders.
+
 ## Rules
 
 A rule acts by itself on the torrents that match a filter, written as
@@ -450,13 +476,15 @@ A rule acts by itself on the torrents that match a filter, written as
 ```
 /rules add done stop is:seeding ratio>2 seeded>30d
 /rules add linux label=iso tracker:linux.example
+/rules add films move=movies label:film is:finished
 /rules add gone del is:unregistered
 /rules add rotate deldata max=5 label:tv ratio>3 seeded>90d
 /rules add room deldata keep=200G is:seeding seeded>30d -label:keep
 ```
 
 After its name comes what it does: `stop`, `start`, `label=NAME` (`label=-`
-removes labels), `del`, or `deldata`, which removes torrents with their data.
+removes labels), `move=FOLDER`, which [moves their data](#moving-data), `del`,
+or `deldata`, which removes torrents with their data.
 The bot answers with the torrents the rule would act on now, and does nothing
 until you tap ✅ Turn on. Then the rule acts on those, and every 15 minutes on
 torrents that come to match, and says what it did in the chat that added it.
@@ -501,6 +529,11 @@ of space and nothing may go, it says so once, and why.
 
 ### What rules leave alone
 
+A rule that moves data leaves what is in its folder already, or in one inside
+it. It moves each torrent once: one that you, or another rule, take elsewhere
+afterwards stays there. What cannot move it tells you once, and it tries again
+after an hour, and then less and less often.
+
 No rule touches a torrent that rTorrent is checking, and one that starts
 torrents leaves those that rTorrent stopped for an error, such as a full disk
 or missing data. Errors come and go with tracker outages, so to remove what a
@@ -509,14 +542,14 @@ tracker deleted, use `is:unregistered`, not `is:error`.
 ## Acting on whole lists
 
 A list of two or more torrents ends with ☰ All, which starts, stops, verifies,
-labels, announces, or removes every torrent the list shows, with or without
-their data.
+labels, [moves](#moving-data), announces, or removes every torrent the list
+shows, with or without their data.
 Each asks first, naming the torrents and how many there are. It then acts only
 on the torrents the list showed when ☰ was tapped that it still shows: a
 torrent that joined the list meanwhile is never touched, and the outcome says
 how many left it. The list of every torrent (`/list` without a tracker) offers
-no removal, so one tap can never remove the whole library; lists of a tracker,
-a label, a search, or a state do.
+neither moving nor removing, so a few taps can never remove the whole library;
+lists of a tracker, a label, a search, or a state do.
 
 Removing with data keeps the safeguards of `deldata` for every torrent: data
 is deleted only beneath `-data-root`, never through a symbolic link, and never
@@ -836,9 +869,10 @@ room, and if that is within 90 days. With a rule that
 deletes straight away. Either is intentionally stricter than ordinary deletion.
 It works only beneath `-data-root`, rejects roots, parents, symlink targets,
 and paths that overlap another loaded torrent, and refuses whenever rTorrent
-has not reported where another torrent keeps its data. rTorrent reports `d.base_path`
-only for torrents it has opened, so unopened torrents are located through
-`d.directory`. It removes the torrent from rTorrent, checks the list again,
+has not reported where another torrent keeps its data. That is `d.directory`,
+with the name of the file for a torrent of one file: `d.base_path` is empty until
+rTorrent opens a torrent, and out of date after its directory changed. It removes
+the torrent from rTorrent, checks the list again,
 and only then deletes the torrent's own files, as removing a whole list does
 (see [Acting on whole lists](#acting-on-whole-lists)), and says what it kept
 and why.
@@ -892,8 +926,9 @@ Treat the Telegram token, the authorized user list, the indexer key, the
 the second of which has the addresses of the feeds that rules follow),
 and `-data-root` as security-sensitive configuration. Prefer environment
 variables or a config file to flags for secrets, since other users of the
-machine can see a program's flags. Anyone in `RT_MASTERS` can
-add torrents and, with `-data-root`, delete data and read files beneath it.
+machine can see a program's flags. Anyone in `RT_MASTERS` can add torrents, move
+data inside the download root, and, with `-data-root`, delete data and read files
+beneath it.
 
 ## Development and release order
 

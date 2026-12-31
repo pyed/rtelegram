@@ -392,3 +392,19 @@ func TestDoctorLeavesPausedWatchRules(t *testing.T) {
 		t.Errorf("found %+v", found)
 	}
 }
+
+// What does not fit below the releases found is left out, and they are not.
+func TestFoundReleasesComeFirst(t *testing.T) {
+	app, telegramFake, _ := buttonApp(t, nil)
+	found := []searchResult{{Title: "Some.Show.S01E01", Link: "https://indexer.example/1.torrent"}}
+	for _, test := range []struct {
+		end  string
+		fits bool
+	}{{"\n\nIt adds one a day.", true}, {strings.Repeat("x", maxPageText), false}} {
+		app.sendFound(context.Background(), 111, watchRule{Name: "shows"}, "It finds:", found, test.end)
+		message := nextSent(t, telegramFake)
+		if !strings.Contains(message.text, "Some.Show.S01E01") || strings.HasSuffix(message.text, test.end) != test.fits || len(message.buttons) == 0 {
+			t.Errorf("with %d characters below: %.200q %v", len(test.end), message.text, buttonTexts(message.buttons))
+		}
+	}
+}

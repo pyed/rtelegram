@@ -107,3 +107,13 @@ func BenchmarkSharing(b *testing.B) {
 		}
 	}
 }
+
+// A path that starts nowhere says nothing about where data is.
+func TestRelativePathsAreUnknown(t *testing.T) {
+	root := t.TempDir()
+	torrents := rtapi.Torrents{fileTorrent("a", filepath.Join(root, "a")), {Name: "b", Directory: "downloads"}, {Name: "c"}}
+	located := new(application).locate(torrents)
+	if located.unknown != torrents[1] || len(located.paths) != 1 || located.paths[torrents[0]] == "" {
+		t.Errorf("located %v, and not %+v", located.paths, located.unknown)
+	}
+}
