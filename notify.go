@@ -216,6 +216,11 @@ func (a *application) findEvents(ctx context.Context, w *watcher, wanted map[str
 		if err != nil {
 			return events, err
 		}
+		// A repair begins with rTorrent finding that data is missing.
+		repairs := a.repairs()
+		errored = filterTorrents(errored, func(torrent *rtapi.Torrent) bool {
+			return repairs[torrent.Hash].Repair == "" || !dataMissing(torrent)
+		})
 		events = append(events, a.errorEvents(ctx, w, errored, now)...)
 	}
 	if wanted[eventStalled] && a.stallAfter > 0 {

@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"cmp"
+	"encoding/base64"
 	"encoding/xml"
 	"fmt"
 	"io"
@@ -41,6 +42,7 @@ type fakeRtorrent struct {
 	freeSpace uint64                  // d.free_diskspace for every active torrent
 	spaceOf   map[string]uint64       // d.free_diskspace for some, by hash
 	files     map[string][]rtapi.File // by torrent hash
+	metainfo  map[string][]byte       // the .torrent files it keeps, by hash
 	runs      map[string]*fakeRun     // by torrent hash
 	// missing are the folders that are not there, nor the one they go in, so
 	// that rTorrent cannot make them when it starts a torrent in one.
@@ -416,6 +418,13 @@ func (f *fakeRtorrent) call(method string, args []string, body string) (string, 
 		// The scripts of rtapi's MakeDirectory, with a folder and one to make
 		// in it, and of its MoveData, which looks before it moves anything, with
 		// the data, two folders, and where the data goes.
+		if strings.Contains(args[3], "base64") { // of its Metainfo, with a file to read
+			data, ok := f.metainfo[strings.TrimSuffix(path.Base(args[5]), ".torrent")]
+			if !ok {
+				return xmlrpcString("!cannot read " + args[5]), false
+			}
+			return xmlrpcString(base64.StdEncoding.EncodeToString(data)), false
+		}
 		making := method == "execute.raw"
 		if len(args) != map[bool]int{true: 7, false: 9}[making] || args[1] != "sh" || args[2] != "-c" || !strings.Contains(args[3], "mkdir") {
 			f.t.Errorf("unexpected command %q", args)

@@ -54,7 +54,7 @@ func TestIntegrationAgainstRTorrent(t *testing.T) {
 	b.has("/status", "Torrents: 0 · 0 downloading · 0 uploading", "Peers: none · port 500")
 	b.has("/leftovers", "Nothing is left over")
 	b.has("/doctor", "🩺 Everything looks fine.", ", with 0 torrents loaded, answers in ", "It keeps its torrents across restarts, in ",
-		"Whether peers can reach rTorrent on port 500", "No torrent has an error", "/get and deldata work beneath "+b.root+". Whether the data is there")
+		"Whether peers can reach rTorrent on port 500", "No torrent has an error", "/get, /scrub, and deldata work beneath "+b.root+". Whether the data is there")
 
 	// A single file in a folder of its own, private, from a tracker that lets
 	// the bot's rTorrent in.
@@ -224,7 +224,63 @@ func TestIntegrationAgainstRTorrent(t *testing.T) {
 		t.Errorf("with nothing to do, the rules said %q", got)
 	}
 
-	b.restart(film, show, gone)
+	// One that is stopped, which rTorrent does not open when it starts.
+	asleep := swarm.torrent(t, "asleep.mkv", false, testFile{"", 50_000})
+	asleep.write(t, b.root)
+	b.upload(asleep, "")
+	b.wait("the sleeping torrent to be checked", func() bool { return b.torrent(asleep).State == rtapi.Seeding })
+	b.has("/stop "+asleep.hash, "Stopped: asleep.mkv")
+	b.wait("it to stop", func() bool { return b.torrent(asleep).State == rtapi.Complete })
+
+	b.restart(film, show, gone, asleep)
+
+	b.has("/files "+asleep.hash, "1 file, 48.8 KiB", "1. ✅ asleep.mkv\n48.8 KiB · 100%")
+	b.say("/get " + asleep.hash)
+	if sent := b.telegram.documents; len(sent) != 2 || sent[1].filename != "asleep.mkv" || sent[1].content != string(asleep.data[0]) {
+		t.Errorf("/get of a file that rTorrent has not opened: %d files were sent", len(sent))
+	}
+
+	// The bot compares the data with the hashes in rTorrent's session, and has
+	// rTorrent repair what a disk lost.
+	b.scrubs("✅ Film é 2160p.mkv: all 43 pieces are right, 683.6 KiB in ", film)
+	b.scrubs("✅ Some Show: all 3 pieces are right, 39.1 KiB in ", show)
+	b.scrubs("✅ asleep.mkv: all 4 pieces are right, 48.8 KiB in ", asleep)
+	b.scrubs("❔ deleted by its tracker could not be read: nothing of it has finished downloading", gone)
+	episode := filepath.Join(b.root, "Some Show", "episode 1.mkv")
+	spoil(t, episode, 20_000)
+	b.scrubs("🩹 Some Show: 1 of 3 pieces is wrong, in episode 1.mkv\n\n"+repairAdvice, show)
+	b.drainEvents()
+	press(b.app, master, b.last.messageID, "sf:"+show.hash)
+	if answer := lastAnswer(t, b.telegram); !strings.HasPrefix(answer.text, "rTorrent checks it now") {
+		t.Fatalf("repairing it: %q", answer.text)
+	}
+	b.wait("the show to be checked for its repair", func() bool { return b.torrent(show).State != rtapi.Hashing })
+	b.quiet("while the show is repaired")
+	b.app.checkRepairs(b.ctx)
+	if got := b.answered(); got != "🔧 16.0 KiB of Some Show is wrong or missing, and rTorrent downloads it again." {
+		t.Errorf("once it is checked: %q", got)
+	}
+	b.wait("the show to download", func() bool { return b.torrent(show).State == rtapi.Leeching })
+	b.quiet("while the show downloads again")
+	show.release()
+	if stats, err = b.rt.Stats(); err != nil {
+		t.Fatal(err)
+	}
+	swarm.offer(t, show, "127.0.0.1:"+stats.Port)
+	b.wait("the show to be whole again", func() bool { return b.torrent(show).Completed == show.size() })
+	b.app.checkRepairs(b.ctx)
+	if got := b.answered(); got != "✅ Repaired: Some Show\nAll 3 pieces are right" {
+		t.Errorf("in the end: %q", got)
+	}
+	if got := contentOf(t, episode); !bytes.Equal(got, show.data[0]) {
+		t.Error("the episode is not what it was")
+	}
+	b.quiet("after the repair")
+	b.has("/scrub every 30d", "is read once in 30 days", "No damage is known")
+	b.answered()
+	b.has("/scrub now", "🧽 Read the data of all finished torrents since ", ": 3 torrents, 771.5 KiB. All of it is right.")
+	b.has("/scrub off", "Every 30 days: ")
+	b.has("/deldata "+asleep.hash+" confirm", "Deleted with data: asleep.mkv")
 
 	// Data goes with its torrent, and nothing else does.
 	b.has("/deldata "+hash+" confirm", "Deleted with data: Some Show")
@@ -383,6 +439,42 @@ func (b *realBench) moves(arguments, question, outcome string) {
 	b.app.wg.Wait()
 	if got := lastEdit(b.t, b.telegram).text; got != outcome {
 		b.t.Errorf("/move %s: got %q\nwant %q", arguments, got, outcome)
+	}
+}
+
+// scrubs has the bot read a torrent's data, and fails unless what it says then
+// begins with want.
+func (b *realBench) scrubs(want string, torrent *swarmTorrent) {
+	b.t.Helper()
+	b.has("/scrub "+torrent.hash, "🧽 Reading "+torrent.name)
+	b.last = lastEdit(b.t, b.telegram)
+	if !strings.HasPrefix(b.last.text, want) {
+		b.t.Errorf("/scrub: got %q\nwant %q", b.last.text, want)
+	}
+}
+
+// spoil changes a byte of a file, and nothing that shows it did.
+func spoil(t *testing.T, path string, at int64) {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	one := make([]byte, 1)
+	if _, err := file.ReadAt(one, at); err != nil {
+		t.Fatal(err)
+	}
+	one[0] ^= 1
+	if _, err := file.WriteAt(one, at); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(path, info.ModTime(), info.ModTime()); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -572,11 +664,14 @@ func (b *realBench) restart(torrents ...*swarmTorrent) {
 	if got := b.answered(); got != "🟢 rTorrent is answering again, after 2m. It restarted." {
 		b.t.Errorf("after the restart, the bot told %q", got)
 	}
-	b.wait("the torrents to be opened", func() bool {
-		return !slices.ContainsFunc(torrents, func(torrent *swarmTorrent) bool { return b.torrent(torrent).Path == "" })
+	b.wait("the torrents that run to be opened", func() bool {
+		return !slices.ContainsFunc(torrents, func(torrent *swarmTorrent) bool { now := b.torrent(torrent); return now.Active && now.Path == "" })
 	})
 	for i, torrent := range torrents {
 		now := b.torrent(torrent)
+		if !before[i].Active {
+			before[i].Path = "" // it is not opened
+		}
 		if was := before[i]; now.Started != was.Started || now.Finished != was.Finished || now.UpTotal != was.UpTotal || now.Label != was.Label || now.Path != was.Path {
 			b.t.Errorf("after the restart, %+v\nwas %+v", *now, *was)
 		}
@@ -666,7 +761,7 @@ func newSwarm(t *testing.T) *swarm {
 			if err != nil {
 				return
 			}
-			go s.seed(conn)
+			go s.seed(conn, nil)
 		}
 	}()
 	t.Cleanup(func() {
@@ -756,9 +851,23 @@ func (s *swarm) torrent(t *testing.T, name string, private bool, files ...testFi
 
 func (s *swarm) torrentOf(t *testing.T, name string, private bool, files []testFile, data [][]byte) *swarmTorrent {
 	t.Helper()
-	all := bytes.Join(data, nil)
+	metainfo, sum := describe(s.tracker.URL+"/announce", name, private, testPieceLength, files, data)
+	torrent := &swarmTorrent{
+		name: name, files: files, data: data, info: sum, hash: strings.ToUpper(hex.EncodeToString(sum[:])),
+		metainfo: metainfo, gate: make(chan struct{}),
+	}
+	torrent.pieces = (int(torrent.size()) + testPieceLength - 1) / testPieceLength
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.torrents[string(sum[:])] = torrent
+	return torrent
+}
+
+// describe returns the .torrent file of a torrent, and the hash of its info
+// dictionary. A file in a folder .pad is padding.
+func describe(tracker, name string, private bool, pieceLength int, files []testFile, data [][]byte) (metainfo []byte, hash [sha1.Size]byte) {
 	var pieces []byte
-	for piece := range slices.Chunk(all, testPieceLength) {
+	for piece := range slices.Chunk(bytes.Join(data, nil), pieceLength) {
 		sum := sha1.Sum(piece)
 		pieces = append(pieces, sum[:]...)
 	}
@@ -770,7 +879,11 @@ func (s *swarm) torrentOf(t *testing.T, name string, private bool, files []testF
 	} else {
 		info.WriteString("5:filesl")
 		for _, file := range files {
-			fmt.Fprintf(&info, "d6:lengthi%de4:pathl", file.size)
+			info.WriteString("d")
+			if strings.HasPrefix(file.path, ".pad/") {
+				info.WriteString("4:attr1:p")
+			}
+			fmt.Fprintf(&info, "6:lengthi%de4:pathl", file.size)
 			for part := range strings.SplitSeq(file.path, "/") {
 				info.WriteString(text(part))
 			}
@@ -778,21 +891,12 @@ func (s *swarm) torrentOf(t *testing.T, name string, private bool, files []testF
 		}
 		info.WriteString("e")
 	}
-	fmt.Fprintf(&info, "4:name%s12:piece lengthi%de6:pieces%s", text(name), testPieceLength, text(string(pieces)))
+	fmt.Fprintf(&info, "4:name%s12:piece lengthi%de6:pieces%s", text(name), pieceLength, text(string(pieces)))
 	if private {
 		info.WriteString("7:privatei1e")
 	}
 	info.WriteString("e")
-	sum := sha1.Sum([]byte(info.String()))
-	torrent := &swarmTorrent{
-		name: name, files: files, data: data, info: sum, hash: strings.ToUpper(hex.EncodeToString(sum[:])),
-		metainfo: []byte("d8:announce" + text(s.tracker.URL+"/announce") + "4:info" + info.String() + "e"),
-		pieces:   len(pieces) / 20, gate: make(chan struct{}),
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.torrents[string(sum[:])] = torrent
-	return torrent
+	return []byte("d8:announce" + text(tracker) + "4:info" + info.String() + "e"), sha1.Sum([]byte(info.String()))
 }
 
 func (s *swarmTorrent) size() uint64 {
@@ -871,9 +975,26 @@ func nextPeerMessage(conn io.Reader) (kind byte, payload []byte, err error) {
 	}
 }
 
-// seed gives rTorrent, which connected, the data of the torrent it asks for.
-func (s *swarm) seed(conn net.Conn) {
+// offer connects to rTorrent, to give it the data of a torrent. rTorrent itself
+// does not connect to a peer again that it met in the last ten minutes.
+func (s *swarm) offer(t *testing.T, torrent *swarmTorrent, address string) {
+	t.Helper()
+	conn, err := net.DialTimeout("tcp4", address, 10*time.Second)
+	if err != nil {
+		t.Fatalf("connecting to rTorrent: %v", err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	go s.seed(conn, torrent)
+}
+
+// seed gives rTorrent the data of a torrent: that which it asks for, when it
+// connected, and that which is offered.
+func (s *swarm) seed(conn net.Conn, offered *swarmTorrent) {
 	defer conn.Close()
+	greet := func(torrent *swarmTorrent) { conn.Write(handshake(torrent.info, "-TS0001-seederseeder")) }
+	if offered != nil {
+		greet(offered)
+	}
 	hello := make([]byte, 68)
 	if n, err := io.ReadFull(conn, hello); err != nil {
 		s.note("a connection that ends after %d bytes: %v", n, err)
@@ -887,7 +1008,9 @@ func (s *swarm) seed(conn net.Conn) {
 		return
 	}
 	s.note("a peer connection for %s", torrent.name)
-	conn.Write(handshake(torrent.info, "-TS0001-seederseeder"))
+	if offered == nil {
+		greet(torrent)
+	}
 	conn.Write(peerMessage(peerBitfield, torrent.bitfield()))
 	all := bytes.Join(torrent.data, nil)
 	for {

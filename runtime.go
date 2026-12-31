@@ -259,10 +259,11 @@ func (a *application) sendText(ctx context.Context, chatID int64, text string) (
 		var err error
 		chatID, err = a.post(ctx, chatID, func(chatID int64, thread int) (err error) {
 			message, err = a.bot.SendMessage(ctx, &telegram.SendMessageParams{
-				ChatID:             chatID,
-				MessageThreadID:    thread,
-				Text:               chunk,
-				LinkPreviewOptions: &models.LinkPreviewOptions{IsDisabled: telegram.True()},
+				ChatID:              chatID,
+				MessageThreadID:     thread,
+				Text:                chunk,
+				LinkPreviewOptions:  &models.LinkPreviewOptions{IsDisabled: telegram.True()},
+				DisableNotification: silently(ctx),
 			})
 			return err
 		})
@@ -282,10 +283,11 @@ func (a *application) sendText(ctx context.Context, chatID int64, text string) (
 func (a *application) sendFile(ctx context.Context, chatID int64, text string) (int64, error) {
 	chatID, err := a.post(ctx, chatID, func(chatID int64, thread int) error {
 		_, err := a.bot.SendDocument(ctx, &telegram.SendDocumentParams{
-			ChatID:          chatID,
-			MessageThreadID: thread,
-			Document:        &models.InputFileUpload{Filename: "rtelegram.txt", Data: strings.NewReader(text)},
-			Caption:         "This reply is too long for chat messages, so it is attached as a file.",
+			ChatID:              chatID,
+			MessageThreadID:     thread,
+			Document:            &models.InputFileUpload{Filename: "rtelegram.txt", Data: strings.NewReader(text)},
+			Caption:             "This reply is too long for chat messages, so it is attached as a file.",
+			DisableNotification: silently(ctx),
 		})
 		return err
 	})
@@ -386,6 +388,15 @@ func (a *application) moveChat(from, to int64) {
 				data.Rules[i].ChatID = to
 			}
 		}
+		if data.Scrub != nil && data.Scrub.ChatID == from {
+			data.Scrub.ChatID = to
+		}
+		for hash, found := range data.Damaged {
+			if found.ChatID == from {
+				found.ChatID = to
+				data.Damaged[hash] = found
+			}
+		}
 	})
 	if err != nil {
 		a.logger.Printf("[ERROR] Saving that chat %d became chat %d: %s", from, to, err)
@@ -421,6 +432,15 @@ func (a *application) forgetTopic(chatID int64, thread int) {
 		for i := range data.Rules {
 			if data.Rules[i].ChatID == chatID && data.Rules[i].Thread == thread {
 				data.Rules[i].Thread = 0
+			}
+		}
+		if data.Scrub != nil && data.Scrub.ChatID == chatID && data.Scrub.Thread == thread {
+			data.Scrub.Thread = 0
+		}
+		for hash, found := range data.Damaged {
+			if found.ChatID == chatID && found.Thread == thread {
+				found.Thread = 0
+				data.Damaged[hash] = found
 			}
 		}
 	})

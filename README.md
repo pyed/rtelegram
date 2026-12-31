@@ -122,8 +122,9 @@ do not publish it outside that network.
 What rTorrent calls `/downloads` can be `/volume1/downloads` where rtelegram
 runs, whichever of the two is in a container. Tell rtelegram with
 `-path-map /downloads=/volume1/downloads` (`RT_PATH_MAP`), with commas between
-several; for each path the most specific one applies. `/get`, `deldata`, and
-`/leftovers` then find rTorrent's data, and leave alone what no rule covers.
+several; for each path the most specific one applies. `/get`, `/scrub`,
+`/leftovers`, and `deldata` then find rTorrent's data, and leave alone what no
+rule covers.
 Paths you give the bot, such as `d=/downloads/tv`, are always rTorrent's.
 
 ## When something does not work
@@ -173,13 +174,14 @@ since command-line flags are visible to other users of the machine.
   download directories under; without it, they must be inside rTorrent's
   default directory.
 - **Files on disk.** `-data-root` is the directory, on the machine rtelegram
-  runs on, beneath which `get` sends files, `deldata` deletes them, and
+  runs on, beneath which `get` sends files, `scrub` reads them to find damage,
+  `deldata` deletes them, and
   `leftovers` looks for those no torrent uses. When rTorrent runs on the same
   machine (its address is a socket or a loopback address such as
   `localhost:5000`), it defaults to rTorrent's download directory; for an
   rTorrent elsewhere, or in a container, set it to where that data is on this
   machine, if anywhere, and `-path-map` if rTorrent has it under another path
-  (see [Paths](#paths)). `-data-root off` turns all three off. The log says
+  (see [Paths](#paths)). `-data-root off` turns all of that off. The log says
   which applies at startup; when rTorrent is not answering yet, they stay off
   until it says where its download directory is.
 - **Notifications.** `-watch-interval` is how often the bot checks rTorrent
@@ -258,6 +260,7 @@ three, a hundred four, and a few thousand six or seven.
 | `files HASH [WORDS]` | `fi` | List a torrent's files, or those matching WORDS, to skip, prioritize, or send |
 | `get HASH [N]` | | Send a torrent's finished file, up to 50 MB (see `-data-root`) |
 | `start`, `stop`, `check` `HASH...\|all` | `st`, `sp`, `ck` | Start, stop, or verify torrents |
+| `scrub [HASH...\|every SPAN\|now\|off]` | | Find damaged data, now or in the background (see [Damaged data](#damaged-data)) |
 | `announce HASH...\|all` | | Contact the trackers of running torrents now, rather than when they are next due |
 | `del HASH...` | | Remove torrents from rTorrent and keep their data |
 | `deldata HASH [confirm]` | | Remove a torrent and its data, after asking (see below) |
@@ -310,7 +313,8 @@ files - Skip, prioritize, or send a torrent's files: files HASH [WORDS]
 get - Send a finished file: get HASH [N]
 start - Start torrents: start HASH... or start all
 stop - Stop torrents: stop HASH... or stop all
-check - Verify torrents' data: check HASH... or check all
+check - Have rTorrent verify torrents' data: check HASH... or check all
+scrub - Find damaged data: scrub HASH..., or scrub every 90d to read all of it every so often
 announce - Contact torrents' trackers now: announce HASH... or announce all
 del - Remove torrents and keep their data: del HASH...
 deldata - Remove a torrent and delete its data: deldata HASH
@@ -862,6 +866,37 @@ where it sees the data, with [`-data-root`](#configure). It says when only while
 the disk is filling up, going by the last 14 days, or by the days since you made
 room, and if that is within 90 days. With a rule that
 [keeps space free](#keeping-space-free), it does not.
+
+## Damaged data
+
+Disks lose data without saying so, and programs that tag or sort files change
+what you seed. Neither shows until a peer gets a wrong piece.
+`/scrub HASH...` reads the data of torrents and compares it with the hashes in
+their `.torrent` files, which rTorrent keeps. It says which files are damaged,
+missing, or cut short, and which the disk cannot read.
+
+`/scrub` turns that on for all finished torrents, once in 30, 90, or 180 days,
+or as often as you say, as `/scrub every 60d`. The bot then reads a share each
+night from 3:00. It rests three times as long as it reads, and on Linux it gets
+the disk only when nothing else wants it. It tells you of damage when it finds
+some, and sums up when it has read everything. `/scrub` shows how far it is,
+`/scrub now` reads the rest without waiting for the night, and `/scrub off`
+ends it.
+
+`/check` has rTorrent verify a torrent instead. rTorrent does not seed the
+torrent meanwhile, and it ends when a disk fails to read, which is just when you
+want to know. The bot goes on, says which files are lost, and tells you to look
+after the disk. It reads a piece that comes out wrong once more: when the piece
+is right then, memory, a cable, or the disk may be about to fail, and it says
+so.
+
+🔧 Repair has rTorrent check the torrent and download again what is wrong, which
+takes someone else who seeds it, and undoes changes of your own. In the end the
+bot reads the data again, and says whether it is right.
+
+This needs `-data-root`, where reading is enough. When a folder is empty that
+should hold data, the bot takes its disk for not mounted, and says that rather
+than call the data damaged.
 
 ## Deleting data
 

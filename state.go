@@ -37,6 +37,10 @@ type stateData struct {
 	Rules    []torrentRule             `json:"rules,omitempty"`
 	Removals map[string][]removalCount `json:"removals,omitempty"`
 	Moved    map[string][]string       `json:"moved,omitempty"`
+	// Scrub is how often all data is read, and how far that is, and Damaged what
+	// is wrong with torrents' data, by hash.
+	Scrub   *scrubbing        `json:"scrub,omitempty"`
+	Damaged map[string]damage `json:"damaged,omitempty"`
 	// Digest holds each chat's digest.
 	Digest map[int64]digestSettings `json:"digest,omitempty"`
 	// Traffic counts what rTorrent transfers, for digests, and Days what it

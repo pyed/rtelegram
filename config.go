@@ -176,7 +176,7 @@ func mkdirOwned(dir string, uid, gid int) error {
 	return nil
 }
 
-// chooseDataRoot returns the local directory beneath which /get and deldata
+// chooseDataRoot returns the local directory beneath which /get, /scrub, and deldata
 // may read and delete data, and what there is to say about it, in the log and
 // to /doctor. Without -data-root it is rTorrent's download directory, when
 // rTorrent runs on this machine and that directory exists here: rTorrent
@@ -186,25 +186,25 @@ func mkdirOwned(dir string, uid, gid int) error {
 func chooseDataRoot(ctx context.Context, cfg config, rtorrent *rtapi.Rtorrent) (root string, why finding, pending bool) {
 	switch cfg.dataRoot {
 	case dataRootOff:
-		return "", finding{neutral, "/get and deldata are off (-data-root off)"}, false
+		return "", finding{neutral, "/get, /scrub, and deldata are off (-data-root off)"}, false
 	case "":
 	default:
-		return cfg.dataRoot, finding{fine, "/get and deldata work beneath " + cfg.dataRoot}, false
+		return cfg.dataRoot, finding{fine, "/get, /scrub, and deldata work beneath " + cfg.dataRoot}, false
 	}
 	if len(cfg.paths) == 0 && !localAddress(cfg.rtorrentAddress) {
-		return "", finding{neutral, "/get and deldata are off: rTorrent runs on another machine or in a container. If this machine can reach its data, set -data-root to where, and -path-map if the paths differ"}, false
+		return "", finding{neutral, "/get, /scrub, and deldata are off: rTorrent runs on another machine or in a container. If this machine can reach its data, set -data-root to where, and -path-map if the paths differ"}, false
 	}
 	stats, err := rtorrent.StatsContext(ctx)
 	if err != nil {
-		return "", finding{doubtful, "/get and deldata are off until rTorrent answers and says where it keeps data (" + err.Error() + "), or set -data-root"}, true
+		return "", finding{doubtful, "/get, /scrub, and deldata are off until rTorrent answers and says where it keeps data (" + err.Error() + "), or set -data-root"}, true
 	}
 	if dir := localDirectory(cfg.paths.local(stats.Directory)); dir != "" {
-		return dir, finding{fine, "/get and deldata work beneath rTorrent's download directory, " + dir + " (set -data-root to change it, or -data-root off)"}, false
+		return dir, finding{fine, "/get, /scrub, and deldata work beneath rTorrent's download directory, " + dir + " (set -data-root to change it, or -data-root off)"}, false
 	}
 	if len(cfg.paths) > 0 {
-		return "", finding{doubtful, fmt.Sprintf("/get and deldata are off: -path-map does not lead from rTorrent's download directory %q to a directory here; set -data-root", stats.Directory)}, false
+		return "", finding{doubtful, fmt.Sprintf("/get, /scrub, and deldata are off: -path-map does not lead from rTorrent's download directory %q to a directory here; set -data-root", stats.Directory)}, false
 	}
-	return "", finding{doubtful, fmt.Sprintf("/get and deldata are off: rTorrent's download directory %q is not a directory here; set -data-root", stats.Directory)}, false
+	return "", finding{doubtful, fmt.Sprintf("/get, /scrub, and deldata are off: rTorrent's download directory %q is not a directory here; set -data-root", stats.Directory)}, false
 }
 
 // dataRootRetry is how often rtelegram asks rTorrent for its download
@@ -226,7 +226,7 @@ func (a *application) resolveDataRoot(ctx context.Context, cfg config, retry tim
 	}
 }
 
-// setDataRoot has /get and deldata work beneath root, or not at all when it is
+// setDataRoot has /get, /scrub, and deldata work beneath root, or not at all when it is
 // "", for the reason why gives.
 func (a *application) setDataRoot(root string, why finding) {
 	a.dataRootMu.Lock()
@@ -234,7 +234,7 @@ func (a *application) setDataRoot(root string, why finding) {
 	a.dataRoot, a.dataRootWhy = root, why
 }
 
-// dataRootPath is the directory beneath which /get and deldata work, or ""
+// dataRootPath is the directory beneath which /get, /scrub, and deldata work, or ""
 // while they are off. It is set at most once after startup, when rTorrent
 // first says where it keeps data, and never changes after.
 func (a *application) dataRootPath() string {

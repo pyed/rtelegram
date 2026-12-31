@@ -261,6 +261,11 @@ func outageHint(err error) string {
 
 // examineTorrents looks for torrents that need someone.
 func (a *application) examineTorrents(ctx context.Context, found *checkup) {
+	damaged := 0
+	a.state.read(func(data *stateData) { damaged = len(data.Damaged) })
+	if damaged > 0 {
+		found.note(wrong, "The data of %s is damaged: see /scrub", plural(damaged, "torrent"))
+	}
 	errored, err := a.torrentsIn(ctx, "error", errorFields)
 	if err != nil {
 		found.note(doubtful, "The torrents with errors could not be listed: %s", plainError(err))
@@ -315,12 +320,12 @@ func (a *application) examineData(ctx context.Context, found *checkup) {
 	}
 	directory, err := os.OpenRoot(root)
 	if err != nil {
-		found.note(wrong, "/get and deldata work beneath %s, which cannot be opened: %s", root, reason(err))
+		found.note(wrong, "/get, /scrub, and deldata work beneath %s, which cannot be opened: %s", root, reason(err))
 		return
 	}
 	defer directory.Close()
 	if len(torrents) == 0 {
-		found.note(neutral, "/get and deldata work beneath %s. Whether the data is there shows once a torrent has some", root)
+		found.note(neutral, "/get, /scrub, and deldata work beneath %s. Whether the data is there shows once a torrent has some", root)
 		return
 	}
 
@@ -355,7 +360,7 @@ func (a *application) examineData(ctx context.Context, found *checkup) {
 		return fmt.Sprintf("%d of the %s looked at", len(some), plural(len(torrents), "torrent"))
 	}
 	if len(outside) > 0 {
-		found.note(rating, "/get and deldata work beneath %s, and the data of %s is elsewhere, such as %s. "+
+		found.note(rating, "/get, /scrub, and deldata work beneath %s, and the data of %s is elsewhere, such as %s. "+
 			"Set -data-root to a folder that has all of it, and -path-map if this machine has it under another path", root, of(outside), outside[0])
 	}
 	if len(gone) > 0 {

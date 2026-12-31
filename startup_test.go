@@ -57,7 +57,7 @@ func TestDataRootDefaultsToALocalRTorrentsDirectory(t *testing.T) {
 	}
 }
 
-// rTorrent may start after rtelegram. Until it answers, /get and deldata
+// rTorrent may start after rtelegram. Until it answers, /get, /scrub, and deldata
 // are off; once it says where it keeps data, they work there.
 func TestDataRootWaitsForRTorrent(t *testing.T) {
 	downloads := t.TempDir()
@@ -90,7 +90,7 @@ func TestDataRootWaitsForRTorrent(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("the data root was not resolved once rTorrent answered")
 	}
-	if root := app.dataRootPath(); root != downloads || !strings.Contains(logs.String(), "rTorrent answered: /get and deldata work beneath") {
+	if root := app.dataRootPath(); root != downloads || !strings.Contains(logs.String(), "rTorrent answered: /get, /scrub, and deldata work beneath") {
 		t.Fatalf("data root = %q, log %q", root, logs.String())
 	}
 }

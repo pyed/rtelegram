@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unicode/utf8"
 
 	telegram "github.com/go-telegram/bot"
@@ -50,15 +51,16 @@ type screen struct {
 	labels  []string                    // the labels /labels has buttons for; "" is no label
 	// trackers are the hosts /trackers has buttons for.
 	trackers []string
-	picks    []string    // the labels, or folders, a picker offers
-	move     *moving     // a question about moving the data of the card's torrent, or the list's
-	bulk     *bulkAction // a list's bulk actions
-	rules    []string    // the names of the rules /rules has buttons for
-	rule     string      // the rule whose card is shown, by name
-	draft    *ruleDraft  // a rule that is to be turned on or not
-	watches  []string    // the names of the rules /watch has buttons for
-	watch    string      // the watch rule whose card is shown, by name
-	dropped  *watchRule  // a watch rule that was deleted, which can be undone
+	picks    []string     // the labels, or folders, a picker offers
+	move     *moving      // a question about moving the data of the card's torrent, or the list's
+	bulk     *bulkAction  // a list's bulk actions
+	rules    []string     // the names of the rules /rules has buttons for
+	rule     string       // the rule whose card is shown, by name
+	draft    *ruleDraft   // a rule that is to be turned on or not
+	watches  []string     // the names of the rules /watch has buttons for
+	watch    string       // the watch rule whose card is shown, by name
+	dropped  *watchRule   // a watch rule that was deleted, which can be undone
+	stop     *atomic.Bool // stops the reading of torrents' data that is shown
 }
 
 // A savedScreen is a list, or a torrent's card, as the state file keeps it.
@@ -435,10 +437,11 @@ func (a *application) postScreen(ctx context.Context, chatID int64, text string,
 	var message *models.Message
 	chatID, err := a.post(ctx, chatID, func(chatID int64, thread int) (err error) {
 		params := &telegram.SendMessageParams{
-			ChatID:             chatID,
-			MessageThreadID:    thread,
-			Text:               text,
-			LinkPreviewOptions: &models.LinkPreviewOptions{IsDisabled: telegram.True()},
+			ChatID:              chatID,
+			MessageThreadID:     thread,
+			Text:                text,
+			LinkPreviewOptions:  &models.LinkPreviewOptions{IsDisabled: telegram.True()},
+			DisableNotification: silently(ctx),
 		}
 		if keyboard != nil {
 			params.ReplyMarkup = keyboard
@@ -465,7 +468,7 @@ func (a *application) postScreen(ctx context.Context, chatID int64, text string,
 // status message up to date, "sv:NAME" sends more about what it shows, "dr"
 // has /doctor look again, "sa" starts what was stopped for lack of space, and
 // "gh:DAYS" sends a graph.
-var statelessVerbs = map[string]bool{"t": true, "un": true, "rs": true, "nt": true, "lm": true, "sr": true, "sv": true, "dr": true, "sa": true, "gh": true}
+var statelessVerbs = map[string]bool{"t": true, "un": true, "rs": true, "nt": true, "lm": true, "sr": true, "sv": true, "dr": true, "sa": true, "gh": true, "sb": true, "sf": true}
 
 // editScreen replaces a screen's text and buttons; nil keyboard removes them.
 func (a *application) editScreen(ctx context.Context, key screenKey, text string, keyboard *models.InlineKeyboardMarkup) error {
@@ -655,6 +658,10 @@ func (a *application) pressButton(ctx context.Context, query *models.CallbackQue
 		return a.pressDoctor(ctx, key)
 	case "sa":
 		return a.startOutOfSpace(ctx, key.chatID)
+	case "sb":
+		return a.pressScrub(ctx, key, scr, arg)
+	case "sf":
+		return a.pressRepair(ctx, key, arg)
 	case "gh":
 		return a.pressGraph(ctx, key, len(message.Photo) > 0, arg)
 	case "sv":

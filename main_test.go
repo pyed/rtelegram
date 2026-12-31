@@ -494,6 +494,7 @@ type sentMessage struct {
 	threadID  int
 	text      string
 	buttons   [][]models.InlineKeyboardButton
+	silent    bool
 }
 
 type callbackAnswer struct {
@@ -622,7 +623,8 @@ func (f *fakeTelegram) Do(request *http.Request) (*http.Response, error) {
 		f.methods = append(f.methods, method)
 		messageID := len(f.chatIDs)
 		if f.sent != nil {
-			f.sent <- sentMessage{chatID: chatID, messageID: messageID, threadID: threadID, text: request.FormValue("text"), buttons: keyboard(request)}
+			f.sent <- sentMessage{chatID: chatID, messageID: messageID, threadID: threadID, text: request.FormValue("text"), buttons: keyboard(request),
+				silent: request.FormValue("disable_notification") == "true"}
 		}
 		result = fmt.Sprintf(`{"message_id":%d,"date":0,"chat":{"id":%d,"type":"private"}}`, messageID, chatID)
 	case "editMessageText":

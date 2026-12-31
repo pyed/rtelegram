@@ -165,22 +165,27 @@ func TestDoctorFindsWhatIsWrong(t *testing.T) {
 			"⚠️ Trackers deleted 1 torrent: see /unregistered",
 			"⚠️ Trackers have errors for 1 torrent: see /errors",
 		}},
+		{"damaged data", func(app *application, f *fakeRtorrent, _ string) {
+			app.state.data.Damaged = map[string]damage{hashOf("film"): {}, hashOf("show"): {}}
+			f.torrents = append(f.torrents, failing("halted", "Low diskspace."))
+			f.runOf(f.torrents[3]).idle = true
+		}, []string{"❌ The data of 2 torrents is damaged: see /scrub", "❌ rTorrent has trouble with 1 torrent"}},
 		{"no data root that works", func(app *application, _ *fakeRtorrent, _ string) {
-			app.setDataRoot("", finding{doubtful, "/get and deldata are off: why"})
-		}, []string{"⚠️ /get and deldata are off: why"}},
+			app.setDataRoot("", finding{doubtful, "/get, /scrub, and deldata are off: why"})
+		}, []string{"⚠️ /get, /scrub, and deldata are off: why"}},
 		{"no data root on purpose", func(app *application, _ *fakeRtorrent, _ string) {
-			app.setDataRoot("", finding{neutral, "/get and deldata are off (-data-root off)"})
+			app.setDataRoot("", finding{neutral, "/get, /scrub, and deldata are off (-data-root off)"})
 		}, nil},
 		{"a data root that is not there", func(app *application, _ *fakeRtorrent, root string) {
 			app.setDataRoot(filepath.Join(root, "gone"), finding{})
-		}, []string{"❌ /get and deldata work beneath */gone, which cannot be opened: "}},
+		}, []string{"❌ /get, /scrub, and deldata work beneath */gone, which cannot be opened: "}},
 		{"some data elsewhere", func(_ *application, f *fakeRtorrent, root string) {
 			f.torrents[0].Directory = filepath.Join(filepath.Dir(root), "elsewhere")
-		}, []string{"⚠️ /get and deldata work beneath *, and the data of 1 of the 2 torrents looked at is elsewhere, such as */elsewhere/Film.mkv. Set -data-root"}},
+		}, []string{"⚠️ /get, /scrub, and deldata work beneath *, and the data of 1 of the 2 torrents looked at is elsewhere, such as */elsewhere/Film.mkv. Set -data-root"}},
 		{"all data elsewhere", func(app *application, _ *fakeRtorrent, _ string) {
 			app.paths = mapped(t, "/downloads", filepath.ToSlash(app.dataRoot))
 		},
-			[]string{"❌ /get and deldata work beneath *, and the data of 2 of the 2 torrents looked at is elsewhere, such as */Film.mkv. Set -data-root"}},
+			[]string{"❌ /get, /scrub, and deldata work beneath *, and the data of 2 of the 2 torrents looked at is elsewhere, such as */Film.mkv. Set -data-root"}},
 		{"some data gone", func(_ *application, _ *fakeRtorrent, root string) { os.Remove(filepath.Join(root, "Film.mkv")) },
 			[]string{"⚠️ The data of 1 of the 2 torrents looked at is not there, such as */Film.mkv. Is its disk mounted?"}},
 		{"all data gone", func(_ *application, _ *fakeRtorrent, root string) {
@@ -190,7 +195,7 @@ func TestDoctorFindsWhatIsWrong(t *testing.T) {
 		{"data gone and elsewhere", func(_ *application, f *fakeRtorrent, root string) {
 			f.torrents[0].Directory = filepath.Dir(root)
 			os.RemoveAll(filepath.Join(root, "Show"))
-		}, []string{"❌ /get and deldata work beneath *, and the data of 1 of", "❌ The data of 1 of the 2 torrents looked at is not there"}},
+		}, []string{"❌ /get, /scrub, and deldata work beneath *, and the data of 1 of", "❌ The data of 1 of the 2 torrents looked at is not there"}},
 		{"no way to save", func(app *application, _ *fakeRtorrent, root string) {
 			app.state.path = filepath.Join(root, "Film.mkv", "state.json")
 		}, []string{"❌ The bot cannot save its settings, so a restart loses what changes: "}},
@@ -246,7 +251,7 @@ func TestDoctorSaysWhatItCannotTell(t *testing.T) {
 	report := app.examine(t.Context()).report()
 	for _, line := range []string{
 		"\nℹ️ Whether peers can reach rTorrent on port 6890 shows once more are connected\n",
-		"\nℹ️ /get and deldata work beneath " + root + ". Whether the data is there shows once a torrent has some\n",
+		"\nℹ️ /get, /scrub, and deldata work beneath " + root + ". Whether the data is there shows once a torrent has some\n",
 	} {
 		if !strings.Contains(report, line) {
 			t.Errorf("%q is not in %s", line, report)
@@ -471,7 +476,7 @@ func TestTheDoctorFlag(t *testing.T) {
 		{"the first run", map[string]string{"RT_TOKEN": "123:FINE", "RT_MASTERS": "1"}, false, []string{"🩺 1 thing to look at:\n\n⚠️ The only master is 1, a placeholder."}},
 		{"an indexer that is not there", map[string]string{"RT_TOKEN": "123:FINE", "RT_INDEXER_URL": "http://indexer.test/api", "RT_INDEXER_KEY": indexerKey}, true, []string{
 			"\n❌ /find and /watch do not work: indexer: ", "\n⚠️ The indexer's API key crosses the network readably"}},
-		{"a data root", map[string]string{"RT_TOKEN": "123:FINE", "RT_DATA_ROOT": root}, false, []string{"\nℹ️ /get and deldata work beneath " + root + ". "}},
+		{"a data root", map[string]string{"RT_TOKEN": "123:FINE", "RT_DATA_ROOT": root}, false, []string{"\nℹ️ /get, /scrub, and deldata work beneath " + root + ". "}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			telegrams["123:FINE"] = &fakeTelegram{}

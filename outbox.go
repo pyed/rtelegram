@@ -38,6 +38,7 @@ type notice struct {
 	Text  string `json:"text"`
 	// Buttons need nothing remembered (statelessVerbs).
 	Buttons [][]models.InlineKeyboardButton `json:"buttons,omitempty"`
+	Silent  bool                            `json:"silent,omitempty"` // it makes no sound
 	Since   time.Time                       `json:"since"`
 }
 
@@ -167,6 +168,7 @@ func (a *application) sendNotice(ctx context.Context, n notice) (chatID int64, s
 	if n.Thread != 0 {
 		ctx = context.WithValue(ctx, messageThreadIDKey{}, n.Thread)
 	}
+	ctx = context.WithValue(ctx, silentKey{}, n.Silent)
 	chatID, err := n.ChatID, error(nil)
 	if len(n.Buttons) == 0 {
 		chatID, _, err = a.sendText(ctx, n.ChatID, n.Text)

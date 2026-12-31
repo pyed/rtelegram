@@ -5,9 +5,9 @@ services:
   rtelegram:
     build: .
     restart: unless-stopped
-    # CHANGE: the user and group rTorrent runs as. /get, /leftovers, and deldata
-    # need them to read and delete its files, and the token file must be
-    # readable to them.
+    # CHANGE: the user and group rTorrent runs as. /get, /scrub, /leftovers,
+    # and deldata need them to read and delete its files, and the token file
+    # must be readable to them.
     user: "1000:1000"
     environment:
       RT_TOKEN_FILE: /run/secrets/telegram-token
@@ -18,7 +18,7 @@ services:
       RT_URL: rtorrent:5000
       # CHANGE: your time zone, for quiet hours, digests, and the log.
       RT_TIMEZONE: Etc/UTC
-      # For /get, /leftovers, and deldata: where this container has the
+      # For /get, /scrub, /leftovers, and deldata: where this container has the
       # downloads. If rTorrent sees the same folder under another path, say so
       # with RT_PATH_MAP, such as /data=/downloads.
       RT_DATA_ROOT: /downloads

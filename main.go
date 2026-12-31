@@ -60,7 +60,7 @@ func (p principals) setup() bool {
 	return ok && len(p.ids) == 1
 }
 
-// dataRootOff is the -data-root value that turns /get and deldata off.
+// dataRootOff is the -data-root value that turns /get, /scrub, and deldata off.
 const dataRootOff = "off"
 
 type config struct {
@@ -97,6 +97,14 @@ type config struct {
 }
 
 type messageThreadIDKey struct{}
+
+// silentKey marks the context of messages that are to make no sound.
+type silentKey struct{}
+
+func silently(ctx context.Context) bool {
+	silent, _ := ctx.Value(silentKey{}).(bool)
+	return silent
+}
 
 type httpDoer interface {
 	Do(*http.Request) (*http.Response, error)
@@ -187,6 +195,20 @@ type application struct {
 	diskSpace  func(dir string) (free, total uint64, err error)
 	spaceTrial uint64
 	spacePoll  time.Duration
+	// scrubMu lets one check read torrents' data at a time. It guards the share
+	// that needs no more reading, when damage was last told of, the folders that
+	// were told to be empty ("" is the data root), and the hash of a torrent
+	// about which rTorrent did not answer. scrubNow is what is being read, and
+	// scrubErrors are the failures lately.
+	scrubMu     sync.Mutex
+	shareRead   dayShare
+	damageTold  time.Time
+	scrubTold   map[string]bool
+	scrubStuck  string
+	scrubNow    readingNow
+	scrubErrors errorLog
+	// readAt reads a file of a torrent; nil reads it from the disk.
+	readAt func(file *os.File, p []byte, off int64) (int, error)
 	// statusMu keeps status messages from changing while they are updated.
 	statusMu sync.Mutex
 	// quietMu keeps quiet hours and limit changes from crossing; quietError
@@ -337,6 +359,8 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 	app.launch(ctx, app.watchStatus)
 	app.launch(ctx, app.watchRules)
 	app.launch(ctx, app.watchFeeds)
+	app.launch(ctx, app.watchScrub)
+	app.launch(ctx, app.watchRepairs)
 	if app.indexer != nil {
 		logger.Printf("[INFO] Indexer: %s", indexerName(cfg.indexerURL))
 	}
@@ -390,7 +414,7 @@ func parseConfig(args []string, getenv func(string) string, stderr io.Writer) (c
 	fs.StringVar(&cfg.indexerURL, "indexer-url", "", "Address of Prowlarr, or of a Torznab endpoint such as Jackett's, for find and watch")
 	fs.StringVar(&cfg.indexerKey, "indexer-key", "", "API key of the indexer")
 	fs.DurationVar(&cfg.feedInterval, "feed-interval", defaultFeedInterval, "How often watch rules look for new releases")
-	fs.StringVar(&cfg.dataRoot, "data-root", "", "Local directory beneath which /get and deldata may read and delete data "+
+	fs.StringVar(&cfg.dataRoot, "data-root", "", "Local directory beneath which /get, /scrub, and deldata may read and delete data "+
 		"(default: rTorrent's download directory, when rTorrent runs on this machine; off turns them off)")
 	fs.StringVar(&cfg.downloadRoot, "download-root", "", "Absolute rTorrent directory that upload captions may choose download directories under (default: rTorrent's default directory)")
 	pathRules := fs.String("path-map", "", "Where this machine has rTorrent's folders, when it sees them under other paths, as when rTorrent runs in a container: "+
@@ -695,6 +719,8 @@ func (a *application) handle(ctx context.Context, update *models.Update) {
 		a.start(ctx, chatID, args)
 	case "check", "ck":
 		a.check(ctx, chatID, args)
+	case "scrub":
+		a.scrub(ctx, chatID, args)
 	case "announce":
 		a.announce(ctx, chatID, args)
 	case "stats", "sa":
