@@ -264,8 +264,9 @@ func (a *application) renderStatus(ctx context.Context, now time.Time) (string, 
 	if free, err := a.freeSpace(ctx, downloading); err == nil {
 		fmt.Fprintf(&text, "\nFree space: %s", formatBytes(free))
 	}
-	if quiet, ok := a.quietHours(); ok && quiet.Saved != nil {
-		fmt.Fprintf(&text, "\n🌙 Quiet hours until %s", quiet.End)
+	text.WriteString(a.limitLayers().briefLines(now))
+	if end := a.quietNow(); end != "" {
+		fmt.Fprintf(&text, "\n🌙 Quiet hours until %s", end)
 	}
 	fmt.Fprintf(&text, "\nUpdated %s", now.Format("15:04"))
 	return text.String(), statusKeyboard(true, len(errored))

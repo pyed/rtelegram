@@ -50,7 +50,7 @@ var botCommands = []botCommand{
 	{"setlabel", "", "Label a torrent: setlabel HASH LABEL, or setlabel HASH - to remove it"},
 	{"move", "mv", "Move torrents' data to another folder: move HASH... FOLDER, or move HASH to choose one"},
 	{"speed", "ss", "Show current speeds, updating live"},
-	{"limit", "", "Show or set speed limits: limit down 5M up 1M, or limit off"},
+	{"limit", "", "Show or set speed limits: limit down 5M up 1M, limit off, or for a while: limit down 2M for 2h"},
 	{"quiet", "", "Lower speed limits at night: quiet 01:00-07:00 down 1M up 500K, or quiet off"},
 	{"stats", "sa", "Show transfer totals and rTorrent settings"},
 	{"status", "", "Pin a status message that stays up to date: status [off]"},

@@ -218,10 +218,10 @@ type application struct {
 	rest func(ctx context.Context, duration time.Duration) bool
 	// statusMu keeps status messages from changing while they are updated.
 	statusMu sync.Mutex
-	// quietMu keeps quiet hours and limit changes from crossing; quietError
-	// is the last error the quiet hours check logged, which it does not repeat.
-	quietMu    sync.Mutex
-	quietError string
+	// limitMu keeps changes of the speed limits from crossing; limitError is the
+	// last error that checking them logged, which it does not repeat.
+	limitMu    sync.Mutex
+	limitError string
 	ignored    map[int64]struct{}
 	wg         sync.WaitGroup
 }
@@ -366,7 +366,7 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 	app.resumeOutbox()
 	app.launch(ctx, app.watchOutbox)
 	app.launch(ctx, app.watchEvents)
-	app.launch(ctx, app.watchQuiet)
+	app.launch(ctx, app.watchLimits)
 	app.launch(ctx, app.watchDigest)
 	app.launch(ctx, app.watchStatus)
 	app.launch(ctx, app.watchRules)

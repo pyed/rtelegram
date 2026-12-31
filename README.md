@@ -331,7 +331,7 @@ deldata - Remove a torrent and delete its data: deldata HASH
 setlabel - Label a torrent: setlabel HASH LABEL, or setlabel HASH - to remove it
 move - Move torrents' data to another folder: move HASH... FOLDER, or move HASH to choose one
 speed - Show current speeds, updating live
-limit - Show or set speed limits: limit down 5M up 1M, or limit off
+limit - Show or set speed limits: limit down 5M up 1M, limit off, or for a while: limit down 2M for 2h
 quiet - Lower speed limits at night: quiet 01:00-07:00 down 1M up 500K, or quiet off
 stats - Show transfer totals and rTorrent settings
 status - Pin a status message that stays up to date: status [off]
@@ -768,13 +768,29 @@ and what it has seen.
 common values. `/limit down 5M up 1M` sets them (either half can be left
 out), and `/limit off` removes them. Rates are per second, in binary units.
 
-`/quiet 23:00-07:00 down 2M` lowers the limits between those times every day,
-for example while others at home are streaming. Give `down`, `up`, or both;
-the other limit stays as it is. When quiet hours end, the limits go back to
-what they were, or to whatever `/limit` set during quiet hours. Windows can
-cross midnight, times are in the bot's time zone, and quiet hours survive a
-restart of the bot. A restart of rTorrent brings back the limits in its
-`rtorrent.rc`, so during quiet hours the bot applies the quiet limits again.
+To change a limit only for a while, say how long, or until when:
+
+```
+/limit down 2M for 2h
+/limit off until 18:00
+```
+
+After that, what was there before comes back by itself. The buttons do the same
+once you tap **for 1h**, **for 3h**, or **for 8h**, and ↩ Go back now ends it
+early, as does `/limit back`. A limit set without a time is for good, and ends
+one that was set for a while.
+
+`/quiet 23:00-07:00 down 2M` lowers the download limit between those times every
+day, for example while others at home are streaming, and
+`/quiet 23:00-07:00 down 2M up 512K` both limits. A direction without a limit is
+left alone. When quiet hours end, the limits go back to what they were. A
+`/limit` during quiet hours stands in place of theirs until they end, and stays
+after them unless it was for a while. Windows can cross midnight, and times are
+in the bot's time zone.
+
+Both survive a restart of the bot. When rTorrent restarts it goes back to the
+limits in `rtorrent.rc`, so the bot applies those of quiet hours, or set for a
+while, again.
 `/quiet` shows the schedule and `/quiet off` removes it, once the normal
 limits are back.
 
@@ -800,8 +816,9 @@ them), how many torrents are downloading, uploading, or have errors, and peer
 connections. Peers can connect in only through rTorrent's port, so one that
 did shows the port is reachable (✅). With peers connected out but none in,
 the port may be closed (⚠️), as when a router does not forward it. Free space
-is where rTorrent saves data. During quiet hours the message says until when,
-and when rTorrent stops answering, it says so.
+is where rTorrent saves data. During quiet hours, or while a limit was set for a
+while, the message says until when, and when rTorrent stops answering, it says
+so.
 
 Its buttons send the downloads, the active torrents, those with errors, and the
 speed limits, and bring it up to date at once.

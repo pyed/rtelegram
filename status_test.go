@@ -92,21 +92,16 @@ func TestStatusIsPinnedAndKeptUpToDate(t *testing.T) {
 
 func TestStatusShowsQuietHoursAndOutages(t *testing.T) {
 	app, telegramFake, rtorrentFake := statusApp(t)
-	if err := app.state.update(func(data *stateData) {
-		data.Quiet = &quietHours{Start: "23:00", End: "07:00"}
-	}); err != nil {
-		t.Fatal(err)
-	}
+	lastSentText(t, telegramFake, app, "quiet 23:00-07:00 up 1M")
 	command(app, "status")
-	if sent := nextSent(t, telegramFake); strings.Contains(sent.text, "Quiet") {
+	if sent := nextSent(t, telegramFake); strings.Contains(sent.text, "Quiet") || strings.Contains(sent.text, "⏳") {
 		t.Fatalf("status outside quiet hours = %q", sent.text)
 	}
-	saved := [2]uint64{0, 0}
-	if err := app.state.update(func(data *stateData) { data.Quiet.Saved = &saved }); err != nil {
-		t.Fatal(err)
-	}
+	lastSentText(t, telegramFake, app, "quiet 14:00-16:30 up 1M")
+	lastSentText(t, telegramFake, app, "limit down 2M for 3h")
 	command(app, "status")
-	if sent := nextSent(t, telegramFake); !strings.HasSuffix(sent.text, "\n🌙 Quiet hours until 07:00\nUpdated 14:05") {
+	if sent := nextSent(t, telegramFake); !strings.HasSuffix(sent.text, "\n⏳ ↓ 2.0 MiB/s until 17:05, then 10.0 MiB/s\n🌙 Quiet hours until 16:30\nUpdated 14:05") ||
+		!strings.Contains(sent.text, " · limit 2.0 MiB/s · ") || !strings.Contains(sent.text, " · limit 1.0 MiB/s · ") {
 		t.Fatalf("status in quiet hours = %q", sent.text)
 	}
 	rtorrentFake.set(func(f *fakeRtorrent) { f.faults = map[string]bool{"system.pid": true} })

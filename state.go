@@ -27,8 +27,11 @@ type stateData struct {
 	// are not announced.
 	CompletedWatermark uint64   `json:"completedWatermark,omitempty"`
 	CompletedAt        []string `json:"completedAt,omitempty"`
-	// Quiet holds the quiet hours schedule, if any.
-	Quiet *quietHours `json:"quiet,omitempty"`
+	// Quiet holds the quiet hours schedule, if any, Brief the speed limits set
+	// for a while, and Held those that the two took the place of.
+	Quiet *quietHours    `json:"quiet,omitempty"`
+	Brief [2]*briefLimit `json:"brief,omitzero"`
+	Held  heldLimits     `json:"held,omitzero"`
 	// Watch holds the rules that add new search results automatically.
 	Watch []watchRule `json:"watch,omitempty"`
 	// Rules act on the torrents their filters choose. Removals are what each,
@@ -104,6 +107,7 @@ func loadState(path string) (*state, error) {
 		return nil, fmt.Errorf("state file %s is from a newer rtelegram (version %d)", path, s.data.Version)
 	}
 	s.data.Version = stateVersion
+	s.data.adoptQuietHours()
 	return s, nil
 }
 

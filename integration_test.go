@@ -232,7 +232,24 @@ func TestIntegrationAgainstRTorrent(t *testing.T) {
 	b.has("/stop "+asleep.hash, "Stopped: asleep.mkv")
 	b.wait("it to stop", func() bool { return b.torrent(asleep).State == rtapi.Complete })
 
+	// Limits for a while hold when rTorrent restarts, which forgets them.
+	limits := func(when string, down, up uint64) {
+		t.Helper()
+		b.app.checkLimits(t.Context(), time.Now())
+		if stats, err := b.rt.Stats(); err != nil || stats.ThrottleDown != down || stats.ThrottleUp != up {
+			t.Errorf("%s, the limits are %+v, %v", when, stats, err)
+		}
+	}
+	b.has("/limit up 3M", "↓ unlimited ↑ 3.0 MiB/s")
+	b.has("/limit down 5M up 2M for 1h", "↓ 5.0 MiB/s ↑ 2.0 MiB/s", "⏳ ↓ 5.0 MiB/s until ", "then unlimited", "then 3.0 MiB/s")
+	limits("for a while", 5<<20, 2<<20)
+
 	b.restart(film, show, gone, asleep)
+
+	limits("after a restart", 5<<20, 2<<20)
+	b.has("/limit back", "↓ unlimited ↑ 3.0 MiB/s")
+	limits("in the end", 0, 3<<20)
+	b.has("/limit off", "↓ unlimited ↑ unlimited")
 
 	b.has("/files "+asleep.hash, "1 file, 48.8 KiB.", "1. ✅ asleep.mkv\n48.8 KiB · 100%")
 	b.say("/get " + asleep.hash)
