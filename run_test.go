@@ -248,6 +248,48 @@ func TestStoppingTheBot(t *testing.T) {
 	}
 }
 
+// When rTorrent disappears after a stop, rtapi tries to resume the torrent
+// even though the removal was cancelled. This must fit before Docker kills us.
+func TestStoppingDuringAnUnansweredRemoval(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		rt, _ := newFakeRtorrent(t, handlerTorrents()...)
+		tg := &fakeTelegram{sent: make(chan sentMessage, 10), incoming: make(chan string, 1)}
+		network := fakeNet{rt, map[string]*fakeTelegram{"123:SECRET": tg}}
+		var stopped, resumed atomic.Bool
+		rt.set(func(f *fakeRtorrent) {
+			f.onCall = func(method string) {
+				if method == "d.stop" {
+					stopped.Store(true)
+				}
+			}
+		})
+		bot := startBot(t, roundTripper(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Host == "rtorrent.test" && stopped.Load() {
+				body, _ := io.ReadAll(req.Body)
+				req.Body.Close()
+				if bytes.Contains(body, []byte("d.start")) {
+					resumed.Store(true)
+				}
+				<-req.Context().Done()
+				return nil, req.Context().Err()
+			}
+			return network.RoundTrip(req)
+		}), map[string]string{"RT_TOKEN": "123:SECRET", "RT_DATA_ROOT": "off"})
+		time.Sleep(time.Minute)
+		tg.incoming <- privately(1, master, "/del bbb")
+		synctest.Wait()
+		if !stopped.Load() {
+			t.Fatal("the torrent did not stop")
+		}
+		bot.stop()
+		start := time.Now()
+		err, logs := bot.end(t)
+		if err != nil || !resumed.Load() || time.Since(start) > askedGrace+sayGrace {
+			t.Fatalf("ended after %s, resume attempted %t, %v: %s", time.Since(start), resumed.Load(), err, logs)
+		}
+	})
+}
+
 // What goes on by itself, such as a message that stays up to date, ends at once
 // when the bot is told to stop, however long rTorrent takes; what people asked for
 // is given up in the end. Either way they hear of it. What the bot must not

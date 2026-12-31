@@ -1085,6 +1085,8 @@ func TestRestartWithoutTrafficOrANewPID(t *testing.T) {
 	check("")
 	rt.set(func(f *fakeRtorrent) { f.torrents[0].Age++ })
 	check("") // only one was loaded again
+	rt.set(func(f *fakeRtorrent) { f.torrents[1].Age++ })
+	check("") // now the other one
 	rt.set(func(f *fakeRtorrent) { f.faults = map[string]bool{"d.load_date": true} })
 	check("") // a failed lookup must not lose the sample
 	rt.set(func(f *fakeRtorrent) {

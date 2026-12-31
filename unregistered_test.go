@@ -13,6 +13,21 @@ import (
 
 const unregisteredMessage = `Tracker: [Failure reason "Unregistered torrent"]`
 
+func TestTrackerRefusalsByAddressFamily(t *testing.T) {
+	for message, want := range map[string]string{
+		`Tracker: [v4 : Failure reason "Invalid passkey"]`:                                               "Invalid passkey",
+		`Tracker: [v6 : tracker message: Unregistered torrent]`:                                          "Unregistered torrent",
+		`Tracker: [v6 : Failure reason "Torrent not found"  |  v4 : Failure reason "Torrent not found"]`: "Torrent not found",
+		`Tracker: [v4 : Failure reason "Torrent not found"  |  v6 : Failure reason "Invalid passkey"]`:   "",
+		`Tracker: [v6 : Tracker warning: Unregistered torrent  |  v4 : Timeout was reached]`:             "",
+		`Tracker: [v4 : Couldn't connect to server]`:                                                     "",
+	} {
+		if got, ok := trackerRefusal(message); got != want || ok != (want != "") {
+			t.Errorf("trackerRefusal(%q) = %q, %t, want %q", message, got, ok, want)
+		}
+	}
+}
+
 // Only a tracker's refusal that says it no longer has a torrent counts, and
 // only for private torrents; trouble reaching a tracker, and refusals about
 // the account or client, never do.

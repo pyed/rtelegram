@@ -67,6 +67,9 @@ func TestMonkeys(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				m := newMonkey(t, seed, indexer, tracker)
 				defer m.kill()
+				if !m.calm && m.chance(45) {
+					m.interrupt()
+				}
 				for range *monkeySteps {
 					m.step()
 				}
@@ -309,6 +312,10 @@ func (m *monkey) restart() {
 	}
 	if m.chance(30) {
 		time.Sleep(time.Duration(m.random.Int64N(int64(10 * oneDay))))
+		// Telegram drops updates after a day. A tap that expired before
+		// the bot got it cannot be answered.
+		expired := m.mail.expire()
+		m.owed = slices.DeleteFunc(m.owed, func(tap string) bool { return expired[tap] })
 	}
 	m.note("and started")
 	m.stateful()
@@ -435,7 +442,8 @@ func (m *monkey) excuses(line string) bool {
 		strings.Contains(line, "there is something at ") || // of a torrent that is gone
 		strings.Contains(line, "cannot make the folder") || // whose name this system does not take
 		// Somebody else checked it, or removed it, since it was to move.
-		strings.Contains(line, "moving the data of ") && (strings.Contains(line, "rTorrent is checking the data of ") || strings.Contains(line, "does not have the torrent")) ||
+		strings.Contains(line, "moving the data of ") && (strings.Contains(line, "rTorrent is checking the data of ") ||
+			strings.Contains(line, "does not have the torrent") || strings.Contains(line, "Could not find info-hash.")) ||
 		// When its disk goes while it moves, rTorrent makes new files in its place.
 		m.wasAway && (strings.Contains(line, "there is no data at ") || strings.Contains(line, "moving the data of ") && strings.Contains(line, "Bad return code"))
 }
@@ -811,6 +819,113 @@ func (m *monkey) babble() {
 	m.deliver("something else comes: "+kind, kind, update, after(time.Second))
 }
 
+// interrupt starts with one failure at a point that is hard to hit by
+// chance. No other client or rule has had time to change the torrents yet.
+func (m *monkey) interrupt() {
+	send := func(text string) {
+		m.note("sends " + text)
+		m.mail.post("message", message(master, map[string]any{"id": 111, "type": "private"}, 0, text))
+	}
+	time.Sleep(time.Second)
+	switch m.random.IntN(4) {
+	case 0:
+		m.mu.Lock()
+		m.skies["web"] = sky{errs: 100}
+		m.mu.Unlock()
+		send("/watch add feed " + m.tracker.address())
+	case 1:
+		// Make sure at least one torrent has only this tracker, so the
+		// bot tries it before changing the others.
+		m.rtorrent.set(func(f *fakeRtorrent) {
+			for _, torrent := range f.torrents {
+				if torrent.Tracker.Host == "tracker.example" {
+					torrent.TrackerCount = 1
+					break
+				}
+			}
+		})
+		send("/retrack tracker.example new.example")
+		time.Sleep(2 * time.Second)
+		m.look()
+		if m.latest == nil || !slices.Contains(m.latest.buttons, "rt:go") {
+			m.fail("no question about changing trackers")
+		}
+		m.note("rTorrent refuses to add the first new tracker")
+		m.rtorrent.set(func(f *fakeRtorrent) { f.refuseOnce = "d.tracker.insert" })
+		m.postTap(m.latest, master, "rt:go")
+		time.Sleep(5 * time.Second)
+		m.look()
+		if calls := m.rtorrent.called("d.tracker.insert"); len(calls) != 1 {
+			m.fail("it tried to add trackers %d times despite a refusal on the trial torrent", len(calls))
+		}
+	case 2:
+		m.note("rTorrent refuses to erase a torrent after stopping it")
+		var hash string
+		m.rtorrent.set(func(f *fakeRtorrent) {
+			f.refuseOnce = "d.erase"
+			hash = f.torrents[m.random.IntN(len(f.torrents))].Hash
+		})
+		send("/del " + hash)
+		time.Sleep(10 * time.Second)
+		if halted := m.halted(); len(halted) != 0 {
+			m.fail("a refused removal left %q stopped", halted)
+		}
+	case 3:
+		if m.peaceful || m.life.app.dataRootPath() == "" || len(m.life.app.paths) == 0 {
+			return
+		}
+		// The bot stops after the erase, and the next request for the
+		// remaining torrents takes longer than the command's grace time.
+		erased, release := make(chan struct{}), make(chan struct{})
+		var hash, file string
+		m.rtorrent.set(func(f *fakeRtorrent) {
+			var single []int
+			for i, torrent := range f.torrents {
+				if !torrent.MultiFile {
+					single = append(single, i)
+				}
+			}
+			torrent := f.torrents[single[m.random.IntN(len(single))]]
+			hash, file = torrent.Hash, f.onDisk(torrent.Path)
+			see := f.onCall
+			f.onCall = func(method string) {
+				see(method)
+				if method == "d.erase" {
+					f.onCall, f.stall = see, release
+					close(erased)
+				}
+			}
+		})
+		send("/deldata " + hash + " confirm")
+		select {
+		case <-erased:
+		case <-time.After(time.Minute):
+			m.fail("rTorrent was never asked to remove %s", hash)
+		}
+		m.note("the bot stops while the list is delayed")
+		time.AfterFunc(askedGrace+time.Second/2, func() { close(release) })
+		m.end()
+		if _, err := os.Stat(file); !os.IsNotExist(err) {
+			m.fail("a removal left %s behind (%v)", file, err)
+		}
+		m.start()
+	}
+	time.Sleep(5 * time.Second)
+	m.look()
+	m.recover()
+}
+
+// postTap taps without waiting for the answer.
+func (m *monkey) postTap(on *monkeyMessage, from int64, button string) {
+	m.note("  taps " + button)
+	m.taps++
+	id := "tap " + strconv.Itoa(m.taps)
+	m.owed = append(m.owed, id)
+	m.tapped = append(m.tapped, id)
+	m.mail.post("callback_query", map[string]any{"id": id, "from": person(from), "chat_instance": "x", "data": button,
+		"message": map[string]any{"message_id": on.id, "date": 1, "chat": map[string]any{"id": on.chat, "type": "private"}}})
+}
+
 // storm has much happen at once, in the middle of which the bot may end.
 func (m *monkey) storm() {
 	m.note("a storm:")
@@ -821,12 +936,7 @@ func (m *monkey) storm() {
 				continue
 			}
 			if button := m.pick(on.buttons...); !m.refuses(button) {
-				m.note("  taps " + button)
-				m.taps++
-				m.owed = append(m.owed, "tap "+strconv.Itoa(m.taps))
-				m.tapped = append(m.tapped, m.owed[len(m.owed)-1])
-				m.mail.post("callback_query", map[string]any{"id": m.owed[len(m.owed)-1], "from": person(master + int64(i%2)), "chat_instance": "x", "data": button,
-					"message": map[string]any{"message_id": on.id, "date": 1, "chat": map[string]any{"id": on.chat, "type": "private"}}})
+				m.postTap(on, master+int64(i%2), button)
 			}
 			continue
 		}
@@ -834,10 +944,17 @@ func (m *monkey) storm() {
 		m.note("  sends " + cutText(text, 100))
 		m.mail.post("message", message(master+int64(i%2), map[string]any{"id": 111 + i%3, "type": "private"}, 0, text))
 	}
+	if m.chance(25) {
+		// Stop as Telegram delivers the updates, before the next poll can
+		// confirm them, or while they still wait for their chat.
+		time.Sleep(time.Duration(m.random.Int64N(int64(400 * time.Millisecond))))
+		m.restart()
+		return
+	}
 	time.Sleep(time.Duration(m.random.Int64N(int64(5 * time.Second))))
 	m.note("  meanwhile, " + m.happen())
 	m.look()
-	if m.chance(50) {
+	if m.chance(33) {
 		time.Sleep(time.Duration(m.random.Int64N(int64(5 * time.Second))))
 		m.restart()
 	}
@@ -1042,6 +1159,25 @@ type mailbox struct {
 type mail struct {
 	id   int
 	text string
+	at   time.Time
+	tap  string
+}
+
+// expire drops old updates while the bot is away and returns their tap IDs.
+func (b *mailbox) expire() map[string]bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	expired := make(map[string]bool)
+	b.waiting = slices.DeleteFunc(b.waiting, func(m mail) bool {
+		if time.Since(m.at) < oneDay {
+			return false
+		}
+		if m.tap != "" {
+			expired[m.tap] = true
+		}
+		return true
+	})
+	return expired
 }
 
 func (b *mailbox) post(kind string, update map[string]any) {
@@ -1052,7 +1188,8 @@ func (b *mailbox) post(kind string, update map[string]any) {
 	if err != nil {
 		panic(err)
 	}
-	b.waiting = append(b.waiting, mail{b.last, string(text)})
+	tap, _ := update["id"].(string)
+	b.waiting = append(b.waiting, mail{b.last, string(text), time.Now(), tap})
 	close(b.news)
 	b.news = make(chan struct{})
 }

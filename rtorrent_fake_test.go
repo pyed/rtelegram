@@ -81,6 +81,8 @@ type fakeRtorrent struct {
 	stall         chan struct{} // when set, requests wait until it is closed
 	// onCall, when set, sees each call's method as the call arrives.
 	onCall func(method string)
+	// refuseOnce fails just the next call of the named method.
+	refuseOnce string
 	// refuseLimits makes setting the global limits fail.
 	refuseLimits bool
 	// requestLimit is the largest request taken, in bytes, 0 for any, as
@@ -455,6 +457,10 @@ func (f *fakeRtorrent) call(method string, args []string, body string) (string, 
 	f.calls = append(f.calls, fakeCall{method: method, args: args})
 	if f.onCall != nil {
 		f.onCall(method)
+	}
+	if f.refuseOnce == method {
+		f.refuseOnce = ""
+		return xmlrpcFault(-503, "refused"), true
 	}
 	if f.faults[method] {
 		return xmlrpcFault(-503, "refused"), true

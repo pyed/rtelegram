@@ -48,6 +48,18 @@ func trackerRefusal(message string) (string, bool) {
 	if !ok {
 		return "", false
 	}
+	// libtorrent 0.16.33 names the address family. With two answers, only
+	// an identical refusal on both is safe to act on.
+	for _, family := range []string{"v4 : ", "v6 : "} {
+		if message, found := strings.CutPrefix(inner, family); found {
+			first, other, both := strings.Cut(message, "  |  ")
+			if both && other != "v4 : "+first && other != "v6 : "+first {
+				return "", false
+			}
+			inner = first
+			break
+		}
+	}
 	if reason, ok := strings.CutPrefix(inner, `Failure reason "`); ok {
 		return strings.CutSuffix(reason, `"`)
 	}

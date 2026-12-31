@@ -958,7 +958,11 @@ func (w *wire) RoundTrip(request *http.Request) (*http.Response, error) {
 		}
 		answer = response(http.StatusBadGateway, "<html><h1>502 Bad Gateway</h1></html>")
 		if place == "web" && patience%2 == 0 {
-			answer = response(http.StatusForbidden, "You may not have "+request.URL.String())
+			// Feeds and indexers can refuse in an otherwise successful
+			// response, echoing the very key the bot must keep to itself.
+			query := request.URL.Query()
+			key := cmp.Or(query.Get("passkey"), query.Get("apikey"))
+			answer = response(http.StatusOK, `<error code="100" description="Invalid key `+key+`"/>`)
 		}
 		if place == "telegram" {
 			answer = response(http.StatusBadGateway, `{"ok":false,"error_code":502,"description":"Bad Gateway"}`)

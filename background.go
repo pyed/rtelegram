@@ -12,6 +12,7 @@ import (
 	"time"
 
 	telegram "github.com/go-telegram/bot"
+	"github.com/pyed/rtapi"
 )
 
 // launch runs fn in the background; shutdown waits for it.
@@ -43,6 +44,7 @@ type lifetimesKey struct{}
 func withLifetimes(ctx context.Context) (context.Context, context.CancelFunc) {
 	asked, endAsked := outlasting(ctx, askedGrace)
 	saying, endSaying := outlasting(ctx, askedGrace+sayGrace)
+	ctx = rtapi.WithResumeContext(ctx, saying)
 	return context.WithValue(ctx, lifetimesKey{}, lifetimes{ctx, asked, saying}), func() {
 		endAsked()
 		endSaying()

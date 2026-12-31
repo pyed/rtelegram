@@ -480,7 +480,7 @@ func (a *application) tryTracker(ctx context.Context, change *trackerChange, tor
 		return "", nil
 	}
 	// Also when the bot is stopping.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	ctx, cancel := context.WithTimeout(toSay(context.WithoutCancel(ctx)), 10*time.Second)
 	defer cancel()
 	if err := a.rtorrent.ReplaceTrackersContext(ctx, func(address string) string { return cmp.Or(old[address], address) }, torrent); err != nil {
 		return "", err
