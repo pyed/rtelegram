@@ -4,6 +4,30 @@ Manage rTorrent through a Telegram bot.
 
 <img src="https://raw.githubusercontent.com/pyed/rtelegram/master/demo.gif" width="400" alt="rTelegram demonstration" />
 
+Send it a magnet link or a torrent file, and it adds that, and tells you when it
+is done. It shows and changes your torrents with buttons, and it can also:
+
+- **Add new releases by itself**, from searches with Prowlarr or Jackett and from
+  RSS feeds: [Find and watch](#find-and-watch).
+- **Act on torrents by rules**: stop, label, move, or remove what has seeded
+  enough, or only while the disk is full: [Rules](#rules).
+- **Give you the files**, in the chat or as links to files of any size that a
+  player at home opens: [Files](#files).
+- **Find what a disk has damaged**, and have it downloaded again:
+  [Damaged data](#damaged-data).
+- **Look after the library**: move data to [other folders](#moving-data), give
+  torrents [a tracker's new address](#when-a-tracker-moves), remove
+  [those a tracker deleted](#unregistered-torrents), and find
+  [data no torrent uses](#leftovers).
+- **Keep you informed**: [notifications](#notifications), a
+  [status message](#status-message), [digests](#digests), and graphs of your
+  [traffic](#traffic) and free space.
+- **Leave room for others** with [speed limits](#speed-limits) at night, or for a
+  few hours.
+
+It is made for libraries of thousands of torrents, on a server or a NAS, and is
+tested with rTorrent 0.9.8 and 0.16.
+
 ## Install
 
 Download a binary from the
