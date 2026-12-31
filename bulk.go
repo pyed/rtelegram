@@ -360,6 +360,9 @@ type removal struct {
 	leaving   int
 }
 
+// errDataOff is why no data is deleted without a data root.
+var errDataOff = errors.New("deleting data is off; set -data-root to the directory on this machine where rTorrent keeps data")
+
 // removeTorrentsWithData removes torrents, named by hash, from rTorrent and
 // deletes their data, with deldata's safeguards: data is deleted only inside
 // -data-root, never through a symbolic link, and never while another torrent
@@ -368,9 +371,9 @@ type removal struct {
 // not said where some torrent's data is. Torrents are erased first, and data
 // is deleted only once rTorrent has let go of every torrent that used it.
 func (a *application) removeTorrentsWithData(ctx context.Context, hashes []string) removal {
-	r := removal{kept: make(map[*rtapi.Torrent]string)}
+	r := removal{kept: make(map[*rtapi.Torrent]string), dataKept: make(map[*rtapi.Torrent]string), leftovers: make(map[*rtapi.Torrent]string)}
 	if a.dataRootPath() == "" {
-		r.refused = "deleting data is off; set -data-root to the directory on this machine where rTorrent keeps data"
+		r.refused = errDataOff.Error()
 		return r
 	}
 	all, err := a.rtorrent.ListContext(ctx, rtapi.ListOptions{})
@@ -458,6 +461,19 @@ func (a *application) removeTorrentsWithData(ctx context.Context, hashes []strin
 		a.logger.Printf("[ERROR] removing %d torrents with their data: %s", len(leaving), eraseErr)
 	}
 	return r
+}
+
+// add adds what a later removal did, of other torrents.
+func (r *removal) add(later removal) {
+	if r.targets == nil {
+		*r = later
+		return
+	}
+	r.targets, r.erased = append(r.targets, later.targets...), append(r.erased, later.erased...)
+	maps.Copy(r.kept, later.kept)
+	maps.Copy(r.dataKept, later.dataKept)
+	maps.Copy(r.leftovers, later.leftovers)
+	r.unchecked, r.leaving = later.unchecked, later.leaving
 }
 
 // deleted returns the torrents removed with their data.

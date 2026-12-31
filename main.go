@@ -181,6 +181,12 @@ type application struct {
 	ruleMemories map[torrentRule]*ruleMemory
 	rulesPID     int
 	rulesTotals  [2]uint64
+	// diskSpace says how much is free on the disk that holds a folder, and how
+	// large it is; nil asks the system. spaceTrial and spacePoll take the place
+	// of the constants when they are not 0.
+	diskSpace  func(dir string) (free, total uint64, err error)
+	spaceTrial uint64
+	spacePoll  time.Duration
 	// statusMu keeps status messages from changing while they are updated.
 	statusMu sync.Mutex
 	// quietMu keeps quiet hours and limit changes from crossing; quietError

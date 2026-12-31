@@ -32,11 +32,21 @@ func dataMissing(torrent *rtapi.Torrent) bool {
 	return torrent.State == rtapi.Error && !torrent.Active && strings.HasPrefix(torrent.Message, missingData)
 }
 
+// noSpace is how rTorrent begins the message of a torrent that it stopped since
+// its disk was all but full, as close_low_diskspace has it do.
+const noSpace = "Low diskspace"
+
+// outOfSpace reports whether rTorrent stopped a torrent for lack of space. It
+// does not start it again by itself.
+func outOfSpace(torrent *rtapi.Torrent) bool {
+	return torrent.State == rtapi.Error && !torrent.Active && strings.HasPrefix(torrent.Message, noSpace)
+}
+
 // errorHints are what errors of rTorrent's own mean, and what to do about them,
 // by how they begin.
 var errorHints = []struct{ message, hint string }{
 	{missingData, "The data is missing: is its disk mounted? Start again once it is, and rTorrent finds the data; started without it, rTorrent downloads it again."},
-	{"Low diskspace", "Start again once the disk has room."},
+	{noSpace, "Start again once the disk has room."},
 }
 
 // withHint is an error, with what it means when there is more to say.

@@ -32,6 +32,15 @@ func parseSize(text string) (uint64, error) {
 	return uint64(bytes), nil
 }
 
+// compactSize writes a size so that parseSize reads the same: 200G, or 1536M.
+func compactSize(size uint64) string {
+	unit := 0
+	for size > 0 && size%1024 == 0 && unit < len("KMGT") {
+		size, unit = size/1024, unit+1
+	}
+	return strconv.FormatUint(size, 10) + strings.TrimSpace(" KMGT"[unit:unit+1])
+}
+
 // formatMinutes writes a duration to the minute: 5m, 1h30m, or 2h.
 func formatMinutes(d time.Duration) string {
 	minutes := int(d.Round(time.Minute) / time.Minute)

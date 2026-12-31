@@ -55,6 +55,20 @@ func (a *application) start(ctx context.Context, chatID int64, references []stri
 	a.send(ctx, chatID, strings.Join(parts, "\n\n"))
 }
 
+// startOutOfSpace starts the torrents that rTorrent stopped for lack of space.
+func (a *application) startOutOfSpace(ctx context.Context, chatID int64) (toast string, alert bool) {
+	errored, err := a.torrentsIn(ctx, "error", startFields)
+	if err != nil {
+		return plainError(err), true
+	}
+	torrents := filterTorrents(errored, outOfSpace)
+	if len(torrents) == 0 {
+		return "No torrent is stopped for lack of space any more.", true
+	}
+	a.send(ctx, chatID, a.started(ctx, torrents))
+	return "", false
+}
+
 // started starts torrents, and says what came of it.
 func (a *application) started(ctx context.Context, torrents rtapi.Torrents) string {
 	idle, err := a.startTorrents(ctx, torrents)

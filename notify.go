@@ -64,6 +64,8 @@ type event struct {
 	// unregistered counts the unregistered torrents among those the event
 	// names, for a button that lists every unregistered torrent.
 	unregistered int
+	// outOfSpace offers to start what rTorrent stopped for lack of space.
+	outOfSpace bool
 }
 
 // watcher remembers the previous check, so changes are reported once. It
@@ -517,7 +519,8 @@ func (a *application) errorEvents(ctx context.Context, w *watcher, errored rtapi
 }
 
 // diskEvents warns once when free space where downloads land drops below
-// lowDisk, and again only after it recovers by a tenth.
+// lowDisk, and again only after it recovers by a tenth. It tells of that when
+// rTorrent stopped torrents meanwhile, which it does not start again.
 func (a *application) diskEvents(ctx context.Context, w *watcher, downloads rtapi.Torrents) []event {
 	free, err := a.freeSpace(ctx, downloads)
 	switch {
@@ -525,8 +528,29 @@ func (a *application) diskEvents(ctx context.Context, w *watcher, downloads rtap
 	case free < a.lowDisk && !w.lowDisk:
 		w.lowDisk = true
 		return []event{{kind: eventDisk, text: fmt.Sprintf("💾 Low disk space: %s free where rTorrent saves data.", formatBytes(free))}}
-	case free >= a.lowDisk+a.lowDisk/10:
+	case free >= a.lowDisk+a.lowDisk/10 && w.lowDisk:
+		errored, err := a.torrentsIn(ctx, "error", rtapi.FieldName|rtapi.FieldPath)
+		if err != nil {
+			return nil // the next check asks again
+		}
+		stopped := filterTorrents(errored, outOfSpace)
+		// Once they are stopped, only the torrents on other disks say how much
+		// is free.
+		ready := filterTorrents(stopped, func(torrent *rtapi.Torrent) bool {
+			if a.dataRootPath() == "" {
+				return true
+			}
+			free, _, err := a.space(a.dataFolder(torrent))
+			return err != nil || free >= a.lowDisk
+		})
+		if len(ready) == 0 && len(stopped) > 0 {
+			return nil // it is full still
+		}
 		w.lowDisk = false
+		if len(ready) > 0 {
+			return []event{{kind: eventDisk, outOfSpace: true, text: fmt.Sprintf("💾 Space again: %s free where rTorrent saves data. While there was too little, it stopped %s:%s",
+				formatBytes(free), plural(len(ready), "torrent"), namesOf(ready))}}
+		}
 	}
 	return nil
 }
@@ -549,6 +573,12 @@ func (a *application) freeSpace(ctx context.Context, downloads rtapi.Torrents) (
 		hashes = hashesOf(torrents)
 	}
 	if len(hashes) == 0 {
+		// As when it stopped them all for lack of space.
+		if root := a.dataRootPath(); root != "" {
+			if free, _, err := a.space(root); err == nil {
+				return free, nil
+			}
+		}
 		return 0, errors.New("no active torrent to ask through")
 	}
 	spaces, err := a.rtorrent.FreeDiskSpacesContext(ctx, hashes[:min(len(hashes), maxDiskChecks)]...)
@@ -584,6 +614,9 @@ func (e event) buttons() [][]models.InlineKeyboardButton {
 	}
 	if e.unregistered > 0 {
 		rows = append(rows, []models.InlineKeyboardButton{button(fmt.Sprintf("🧹 %d unregistered: clean up", e.unregistered), "un")})
+	}
+	if e.outOfSpace {
+		rows = append(rows, []models.InlineKeyboardButton{button("▶ Start again", "sa")})
 	}
 	return rows
 }

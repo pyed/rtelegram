@@ -148,6 +148,15 @@ func hashesOf(torrents rtapi.Torrents) []string {
 	return hashes
 }
 
+// hashSet makes hashes quick to look up.
+func hashSet(hashes []string) map[string]bool {
+	set := make(map[string]bool, len(hashes))
+	for _, hash := range hashes {
+		set[hash] = true
+	}
+	return set
+}
+
 // stateOf is the state the bot shows a torrent in. rTorrent goes on calling a
 // torrent leeching once it has every file it was told to download, while its
 // other files are skipped; it only seeds then.

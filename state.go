@@ -31,8 +31,10 @@ type stateData struct {
 	Quiet *quietHours `json:"quiet,omitempty"`
 	// Watch holds the rules that add new search results automatically.
 	Watch []watchRule `json:"watch,omitempty"`
-	// Rules act on the torrents their filters choose.
-	Rules []torrentRule `json:"rules,omitempty"`
+	// Rules act on the torrents their filters choose, and Removals are what
+	// each, by name, removed in the last day.
+	Rules    []torrentRule             `json:"rules,omitempty"`
+	Removals map[string][]removalCount `json:"removals,omitempty"`
 	// Digest holds each chat's digest.
 	Digest map[int64]digestSettings `json:"digest,omitempty"`
 	// Traffic counts what rTorrent transfers, for digests, and Days what it

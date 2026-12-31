@@ -47,8 +47,9 @@ type torrentRule struct {
 	Action string `json:"action"`          // bulkStart, bulkStop, bulkLabel, bulkDel, or bulkDelData
 	Label  string `json:"label,omitempty"` // the label bulkLabel sets; "" removes labels
 	Filter string `json:"filter"`
-	Max    int    `json:"max,omitempty"` // how many torrents it may remove in a day; 0 is maxRuleRemovals
-	ChatID int64  `json:"chat"`          // where it says what it did
+	Max    int    `json:"max,omitempty"`  // how many torrents it may remove in a day; 0 is maxRuleRemovals
+	Keep   uint64 `json:"keep,omitempty"` // it deletes data only while less than this is free
+	ChatID int64  `json:"chat"`           // where it says what it did
 	Thread int    `json:"thread,omitempty"`
 	Paused bool   `json:"paused,omitempty"`
 	Muted  bool   `json:"muted,omitempty"` // it says only what went wrong
@@ -57,12 +58,16 @@ type torrentRule struct {
 // A ruleMemory is what the checks keep of a rule from one to the next.
 type ruleMemory struct {
 	// matched are the torrents that a rule which removes them found at the
-	// last check, and removed when it removed each torrent of the last day.
+	// last check.
 	matched map[string]bool
-	removed []time.Time
 	// told are the problems it told of, by torrent's hash or by kind, so that
 	// each is told once.
 	told map[string]string
+	// readings are what a rule that keeps space free found, in the last day, of
+	// the torrents that stay since deleting their data is no use, and unproven
+	// is how much it deleted since that last made room.
+	readings map[string]reading
+	unproven uint64
 }
 
 // news reports whether a problem has not been told yet, and notes that it is
@@ -77,7 +82,8 @@ func (m *ruleMemory) news(key, problem string) bool {
 }
 
 const ruleUsage = "rules: use rules, rules add NAME ACTION FILTER, or rules del NAME. ACTION is stop, start, label=NAME, " +
-	"del, or deldata, which removes torrents with their data; FILTER is as search takes it, such as is:seeding ratio>2 seeded>30d"
+	"del, or deldata, which removes torrents with their data, and with keep=200G does so only while less is free; " +
+	"FILTER is as search takes it, such as is:seeding ratio>2 seeded>30d"
 
 // removes reports whether a rule removes torrents.
 func (r torrentRule) removes() bool {
@@ -105,7 +111,14 @@ func (r torrentRule) does() string {
 	case bulkDel:
 		return "removes " + torrents + ", and leaves their data on disk"
 	case bulkDelData:
-		return "removes " + torrents + ", and deletes their data"
+		text := "removes " + torrents + ", and deletes their data"
+		if r.Keep == 0 {
+			return text
+		}
+		if filter, err := r.parseFilter(); err == nil && !filter.sorted {
+			text += ", the oldest first"
+		}
+		return text + ", while less than " + formatBytes(r.Keep) + " is free"
 	}
 	return "does something this version does not know: " + r.Action
 }
@@ -118,8 +131,13 @@ func (r torrentRule) command() string {
 		action = fmt.Sprintf(`label="%s"`, r.Label)
 	case action == bulkLabel:
 		action = "label=" + cmp.Or(r.Label, noLabel)
-	case r.Max > 0:
-		action += fmt.Sprintf(" max=%d", r.Max)
+	case r.removes():
+		if r.Keep > 0 {
+			action += " keep=" + compactSize(r.Keep)
+		}
+		if r.Max > 0 {
+			action += fmt.Sprintf(" max=%d", r.Max)
+		}
 	}
 	return fmt.Sprintf("/rules add %s %s %s", r.Name, action, r.Filter)
 }
@@ -155,12 +173,26 @@ func parseRule(name, text string) (torrentRule, error) {
 	default:
 		return rule, fmt.Errorf("%q is not something a rule does: use stop, start, label=NAME, del, or deldata", word)
 	}
-	if word, after := cutWord(rest); rule.removes() && strings.HasPrefix(strings.ToLower(word), "max=") {
-		most, err := strconv.Atoi(word[len("max="):])
-		if err != nil || most < 1 {
-			return rule, fmt.Errorf("%s: give the most torrents the rule may remove in a day", word)
+	for rule.removes() {
+		word, after := cutWord(rest)
+		option, value, valued := strings.Cut(word, "=")
+		if option = strings.ToLower(option); !valued || option != "max" && option != "keep" {
+			break
 		}
-		rule.Max, rest = most, after
+		var err error
+		if option == "max" {
+			if rule.Max, err = strconv.Atoi(value); err != nil || rule.Max < 1 {
+				return rule, fmt.Errorf("%s: give the most torrents the rule may remove in a day", word)
+			}
+		} else {
+			if rule.Action != bulkDelData {
+				return rule, errors.New("keep= is for deldata, as del frees no space")
+			}
+			if rule.Keep, err = parseSize(value); err != nil || rule.Keep == 0 {
+				return rule, fmt.Errorf("%s: give how much space to keep free, as keep=200G", word)
+			}
+		}
+		rest = after
 	}
 	rule.Filter = strings.TrimSpace(rest)
 	_, err := rule.parseFilter()
@@ -168,13 +200,18 @@ func parseRule(name, text string) (torrentRule, error) {
 }
 
 // parseFilter reads a rule's filter, which must have terms: a rule acts on
-// all that match, every time, so an order or a number of them has no meaning.
+// all that match, every time, so a number of them has no meaning, and an order
+// only for one that keeps space free.
 func (r torrentRule) parseFilter() (*filter, error) {
 	filter, err := parseFilter(r.Filter)
 	switch {
 	case err != nil:
 		return nil, err
-	case filter.sorted || filter.limit > 0:
+	case r.Keep > 0 && len(filter.terms) == 0:
+		return nil, errors.New("say which torrents may go, such as is:seeding seeded>30d")
+	case r.Keep > 0 && filter.limit > 0:
+		return nil, errors.New("limit: has no place in a rule's filter: max=N before it is how many torrents may go in a day")
+	case r.Keep == 0 && (filter.sorted || filter.limit > 0):
 		return nil, errors.New("a rule acts on every torrent that matches, so sort: and limit: have no place in its filter")
 	}
 	return filter, nil
@@ -182,9 +219,10 @@ func (r torrentRule) parseFilter() (*filter, error) {
 
 // targets returns the torrents a rule would act on now: those its filter
 // chooses, without ones that rTorrent is checking, or that are already as the
-// rule would have them.
+// rule would have them. Of a rule that keeps space free, they are those that
+// may go, in the order they do.
 func (r torrentRule) targets(filter *filter, torrents rtapi.Torrents, now time.Time) rtapi.Torrents {
-	return filterTorrents(torrents, func(torrent *rtapi.Torrent) bool {
+	targets := filterTorrents(torrents, func(torrent *rtapi.Torrent) bool {
 		state := stateOf(torrent)
 		if state == rtapi.Hashing || !filter.matches(torrent, now) {
 			return false
@@ -198,9 +236,20 @@ func (r torrentRule) targets(filter *filter, torrents rtapi.Torrents, now time.T
 			return torrent.Active
 		case bulkLabel:
 			return labelOf(torrent) != r.Label
+		case bulkDelData:
+			// To make room for downloads is not to delete them.
+			return r.Keep == 0 || !torrent.Active || hasAll(torrent)
 		}
 		return true
 	})
+	if r.Keep > 0 {
+		order := rtapi.ByAdded
+		if filter.sorted {
+			order = filter.sorting
+		}
+		targets.Sort(order)
+	}
+	return targets
 }
 
 // ruleTorrents lists the torrents with what the rules' filters and actions
@@ -213,6 +262,9 @@ func (a *application) ruleTorrents(ctx context.Context, rules []torrentRule) (rt
 			options.Fields |= rtapi.FieldLabel
 		case bulkDelData:
 			options.Fields |= rtapi.FieldSize
+			if rule.Keep > 0 {
+				options.Fields |= rtapi.FieldAdded | rtapi.FieldPath
+			}
 		}
 		if filter, err := rule.parseFilter(); err == nil {
 			options.Fields |= filter.fields
@@ -298,9 +350,17 @@ func (a *application) applyRules(ctx context.Context, now time.Time, rules []tor
 		}
 		targets := rule.targets(filter, torrents, now)
 		before := memory.match(targets)
+		if rule.Keep > 0 {
+			text, problem, acted := a.keepSpace(ctx, now, rule, memory, targets, torrents, before)
+			if text != "" {
+				say(problem, text)
+			}
+			listed = !acted
+			continue
+		}
 		if rule.removes() {
 			var tooMany string
-			if targets, tooMany = memory.due(rule, targets, before, now); tooMany != "" && memory.news("max", "told") {
+			if targets, tooMany = memory.due(rule, targets, before, a.removedLately(rule, now)); tooMany != "" && memory.news("max", "told") {
 				say(true, tooMany, []models.InlineKeyboardButton{button("🔍 Show them", "rs:"+rule.Name)})
 			}
 		}
@@ -333,25 +393,65 @@ func (m *ruleMemory) match(matching rtapi.Torrents) (before map[string]bool) {
 
 // due returns those of matching, the torrents a rule that removes them
 // matches now, that it is to remove: the ones it matched at the last check
-// too. When they are more than it may remove, it is none, and tooMany says so.
-func (m *ruleMemory) due(rule torrentRule, matching rtapi.Torrents, before map[string]bool, now time.Time) (due rtapi.Torrents, tooMany string) {
-	m.removed = slices.DeleteFunc(m.removed, func(at time.Time) bool { return now.Sub(at).Abs() >= oneDay })
-	if len(matching)+len(m.removed) <= rule.limit() {
+// too. When they, and those it removed in the last day, are more than it may
+// remove, it is none, and tooMany says so.
+func (m *ruleMemory) due(rule torrentRule, matching rtapi.Torrents, before map[string]bool, removed int) (due rtapi.Torrents, tooMany string) {
+	if len(matching)+removed <= rule.limit() {
 		delete(m.told, "max")
 		return filterTorrents(matching, func(torrent *rtapi.Torrent) bool { return before[torrent.Hash] }), ""
 	}
 	matches := "It matches " + plural(len(matching), "torrent")
-	if len(m.removed) > 0 {
-		matches = fmt.Sprintf("It removed %s in the last day, and matches %d more", plural(len(m.removed), "torrent"), len(matching))
+	if removed > 0 {
+		matches = fmt.Sprintf("It removed %s in the last day, and matches %d more", plural(removed, "torrent"), len(matching))
 	}
 	return nil, fmt.Sprintf("%s, but may remove only %d a day, so it leaves them. Remove them yourself, or let it remove more: delete it, and add it with max=N after %s.",
 		matches, rule.limit(), rule.Action)
 }
 
+// A removalCount is how many torrents a rule removed, and when.
+type removalCount struct {
+	At       time.Time `json:"at"`
+	Torrents int       `json:"torrents"`
+}
+
+// recent tells whether something was in the last day.
+func recent(at, now time.Time) bool { return now.Sub(at).Abs() < oneDay }
+
+// removedLately returns how many torrents a rule removed in the last day.
+func (a *application) removedLately(rule torrentRule, now time.Time) (count int) {
+	a.state.read(func(data *stateData) {
+		for _, removal := range data.Removals[rule.Name] {
+			if recent(removal.At, now) {
+				count += removal.Torrents
+			}
+		}
+	})
+	return count
+}
+
+// countRemoved notes that a rule removed torrents, or may have. It is saved,
+// so that a rule may not remove more in a day when rtelegram restarts.
+func (a *application) countRemoved(rule torrentRule, count int, now time.Time) {
+	if count == 0 {
+		return
+	}
+	if err := a.state.update(func(data *stateData) {
+		if ruleIndex(data.Rules, rule.Name) < 0 {
+			return // it was deleted meanwhile
+		}
+		counts := slices.DeleteFunc(slices.Clone(data.Removals[rule.Name]), func(removal removalCount) bool { return !recent(removal.At, now) })
+		if data.Removals == nil {
+			data.Removals = make(map[string][]removalCount)
+		}
+		data.Removals[rule.Name] = append(counts, removalCount{now, count})
+	}); err != nil {
+		a.logger.Printf("[ERROR] saving what the rule %s removed: %s", rule.Name, err)
+	}
+}
+
 // applyRule does what a rule does to targets, and says what came of it, or ""
 // when it is nothing new. problem says that something went wrong.
 func (a *application) applyRule(ctx context.Context, now time.Time, rule torrentRule, memory *ruleMemory, targets rtapi.Torrents) (text string, problem bool) {
-	removed := func(count int) { memory.removed = append(memory.removed, slices.Repeat([]time.Time{now}, count)...) }
 	if rule.Action != bulkDelData {
 		var done string
 		var idle map[*rtapi.Torrent]string
@@ -372,7 +472,7 @@ func (a *application) applyRule(ctx context.Context, now time.Time, rule torrent
 			done, err = a.act(ctx, rule.Action, rule.Label, targets)
 		}
 		if rule.removes() {
-			removed(len(targets)) // or fewer, when err says so
+			a.countRemoved(rule, len(targets), now) // or fewer, when err says so
 		}
 		if err == nil {
 			delete(memory.told, "error")
@@ -384,9 +484,8 @@ func (a *application) applyRule(ctx context.Context, now time.Time, rule torrent
 		return text, true
 	}
 	removal := a.removeTorrentsWithData(ctx, hashesOf(targets))
-	removed(len(removal.erased))
+	a.countRemoved(rule, len(removal.erased)+removal.leaving, now)
 	if removal.unchecked != nil {
-		removed(removal.leaving)
 		return removal.report(), true
 	}
 	if removal.refused != "" {
@@ -428,6 +527,7 @@ func (a *application) dropRule(name string) (rule torrentRule, found bool, err e
 		if at := ruleIndex(data.Rules, name); at >= 0 {
 			rule, found = data.Rules[at], true
 			data.Rules = slices.Delete(data.Rules, at, at+1)
+			delete(data.Removals, rule.Name)
 		}
 	})
 	return rule, found, err
@@ -491,7 +591,7 @@ func (a *application) checkRule(rule torrentRule) error {
 	case count >= maxRules:
 		return fmt.Errorf("there are %d rules, which is all there can be", count)
 	case rule.Action == bulkDelData && a.dataRootPath() == "":
-		return errors.New("deleting data is off; set -data-root to the directory on this machine where rTorrent keeps data")
+		return errDataOff
 	}
 	return nil
 }
@@ -509,7 +609,7 @@ func (a *application) draftRule(ctx context.Context, chatID int64, name, text st
 	}
 	rule.ChatID = chatID
 	rule.Thread, _ = ctx.Value(messageThreadIDKey{}).(int)
-	targets, err := a.ruleTargets(ctx, rule)
+	doing, targets, err := a.whatNow(ctx, rule)
 	if err != nil {
 		a.send(ctx, chatID, "rules: "+plainError(err))
 		return
@@ -519,7 +619,7 @@ func (a *application) draftRule(ctx context.Context, chatID int64, name, text st
 	if rule.removes() {
 		fmt.Fprintf(&preview, ", at most %d a day", rule.limit())
 	}
-	preview.WriteString(".\n\n" + matchesNow(rule, targets))
+	preview.WriteString(".\n\n" + doing)
 	soon := "it checks every 15 minutes"
 	if rule.removes() {
 		soon = "others go once two checks in a row, 15 minutes apart, find them"
@@ -537,17 +637,26 @@ func (a *application) draftRule(ctx context.Context, chatID int64, name, text st
 	}}, &screen{draft: &ruleDraft{rule: rule, hashes: hashesOf(targets)}})
 }
 
-// ruleTargets returns the torrents a rule would act on now.
-func (a *application) ruleTargets(ctx context.Context, rule torrentRule) (rtapi.Torrents, error) {
+// whatNow says what a rule would do now, and returns the torrents it would do
+// it to.
+func (a *application) whatNow(ctx context.Context, rule torrentRule) (string, rtapi.Torrents, error) {
 	filter, err := rule.parseFilter()
 	if err != nil {
-		return nil, err
+		return "", nil, err
 	}
 	torrents, err := a.ruleTorrents(ctx, []torrentRule{rule})
 	if err != nil {
-		return nil, err
+		return "", nil, err
 	}
-	return rule.targets(filter, torrents, a.clock()), nil
+	targets := rule.targets(filter, torrents, a.clock())
+	if rule.Keep == 0 {
+		return matchesNow(rule, targets), targets, nil
+	}
+	plan, err := a.planSpace(ctx, a.clock(), rule, targets, torrents, rule.limit(), a.readingsOf(rule))
+	if err != nil {
+		return "", nil, err
+	}
+	return plan.now(rule, targets), plan.torrents(), nil
 }
 
 // matchesNow says which torrents a rule would act on now.
@@ -609,11 +718,10 @@ func (a *application) renderRule(ctx context.Context, rule torrentRule) (string,
 	if rule.Muted {
 		text.WriteString(" It says only what goes wrong.")
 	}
-	targets, err := a.ruleTargets(ctx, rule)
-	if err != nil {
+	if doing, _, err := a.whatNow(ctx, rule); err != nil {
 		text.WriteString("\n\nWhat it would do now is not known: " + plainError(err))
 	} else {
-		text.WriteString("\n\n" + matchesNow(rule, targets))
+		text.WriteString("\n\n" + doing)
 	}
 	pause, mute := button("⏸ Pause", "ru:pause"), button("🔕 Mute", "ru:mute")
 	if rule.Paused {
@@ -751,8 +859,13 @@ func (a *application) turnOnRule(ctx context.Context, key screenKey, draft *rule
 	a.launch(ctx, func(ctx context.Context) {
 		a.bulkMu.Lock()
 		defer a.bulkMu.Unlock()
-		outcome := on + "\n\n" + a.runBulk(ctx, key.chatID, &bulkAction{
-			spec: listSpec{kind: "search", query: rule.Filter}, hashes: draft.hashes, action: rule.Action, label: rule.Label})
+		outcome := on + "\n\n"
+		if rule.Keep > 0 {
+			outcome += a.keepNow(ctx, rule, draft.hashes)
+		} else {
+			outcome += a.runBulk(ctx, key.chatID, &bulkAction{
+				spec: listSpec{kind: "search", query: rule.Filter}, hashes: draft.hashes, action: rule.Action, label: rule.Label})
+		}
 		if err := a.editScreen(ctx, key, outcome, nil); err != nil {
 			a.send(ctx, key.chatID, outcome)
 		}

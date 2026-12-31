@@ -86,6 +86,8 @@ func TestParseRule(t *testing.T) {
 		"del is:unregistered":                      {Action: bulkDel, Filter: "is:unregistered"},
 		"deldata max=100 is:seeding seeded>30d":    {Action: bulkDelData, Max: 100, Filter: "is:seeding seeded>30d"},
 		`deldata MAX=1 folder:"/tv shows" size>1G`: {Action: bulkDelData, Max: 1, Filter: `folder:"/tv shows" size>1G`},
+		"deldata keep=200G is:seeding":             {Action: bulkDelData, Keep: 200 << 30, Filter: "is:seeding"},
+		"deldata max=5 Keep=1.5T x sort:-size":     {Action: bulkDelData, Max: 5, Keep: 1536 << 30, Filter: "x sort:-size"},
 	} {
 		want.Name = "x"
 		got, err := parseRule("x", text)
@@ -103,18 +105,25 @@ func TestParseRule(t *testing.T) {
 		}
 	}
 	for text, want := range map[string]string{
-		"pause ratio>2":            `"pause" is not something a rule does: use stop, start, label=NAME, del, or deldata`,
-		"stop=1 ratio>2":           "stop takes no value",
-		"stop":                     "give something to look for",
-		"label ratio>2":            "say which label, as label=tv",
-		"label= ratio>2":           "say which label",
-		`label=" " ratio>2`:        "the label is empty",
-		"deldata max=0 ratio>2":    "max=0: give the most torrents the rule may remove in a day",
-		"del max=many ratio>2":     "max=many: give the most torrents",
-		"stop max=5 ratio>2":       `"max=5" is not a term`,
-		"deldata lable:x":          `"lable:x" is not a term`,
-		"deldata sort:age limit:5": "a rule acts on every torrent that matches, so sort: and limit: have no place in its filter",
-		"stop x limit:5":           "a rule acts on every torrent that matches",
+		"pause ratio>2":             `"pause" is not something a rule does: use stop, start, label=NAME, del, or deldata`,
+		"stop=1 ratio>2":            "stop takes no value",
+		"stop":                      "give something to look for",
+		"label ratio>2":             "say which label, as label=tv",
+		"label= ratio>2":            "say which label",
+		`label=" " ratio>2`:         "the label is empty",
+		"deldata max=0 ratio>2":     "max=0: give the most torrents the rule may remove in a day",
+		"del max=many ratio>2":      "max=many: give the most torrents",
+		"stop max=5 ratio>2":        `"max=5" is not a term`,
+		"deldata lable:x":           `"lable:x" is not a term`,
+		"deldata sort:age limit:5":  "a rule acts on every torrent that matches, so sort: and limit: have no place in its filter",
+		"stop x limit:5":            "a rule acts on every torrent that matches",
+		"deldata x sort:age":        "a rule acts on every torrent that matches",
+		"del keep=5G ratio>2":       "keep= is for deldata, as del frees no space",
+		"deldata keep=0 ratio>2":    "keep=0: give how much space to keep free, as keep=200G",
+		"deldata keep=lots x":       "keep=lots: give how much space",
+		"deldata keep=5G sort:age":  "say which torrents may go, such as is:seeding",
+		"deldata keep=5G":           "give something to look for",
+		"deldata keep=5G x limit:5": "limit: has no place in a rule's filter: max=N before it",
 	} {
 		if _, err := parseRule("x", text); err == nil || !strings.HasPrefix(err.Error(), want) {
 			t.Errorf("%q: %v, want %q", text, err, want)
@@ -490,6 +499,60 @@ func TestRulesCountDeletedData(t *testing.T) {
 	}
 	if sent := bench.check(); len(sent) != 0 || bench.called("d.erase") != "" {
 		t.Fatalf("after that, again = %q", sent)
+	}
+}
+
+// What a rule removed counts for a day, whether or not rtelegram restarts
+// meanwhile, and until the rule is deleted.
+func TestRulesKeepTheirLimitAcrossRestarts(t *testing.T) {
+	bench := newRuleBench(t, seedingTorrents(3), torrentRule{Name: "gone", Action: bulkDel, Max: 3, Filter: "seed"})
+	bench.app.state.path = filepath.Join(t.TempDir(), "state.json")
+	restart := func() {
+		t.Helper()
+		loaded, err := loadState(bench.app.state.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bench.app.state, bench.app.ruleMemories, bench.app.rulesPID = loaded, nil, 0
+	}
+	bench.check()
+	if sent := bench.check(); len(sent) != 1 || len(bench.called("d.erase")) != 3 {
+		t.Fatalf("within the limit = %q", sent)
+	}
+	add := func() { bench.rtorrent.set(func(f *fakeRtorrent) { f.torrents = seedingTorrents(1) }) }
+	add()
+	restart()
+	if sent := bench.check(); len(sent) != 1 || !strings.Contains(sent[0], "It removed 3 torrents in the last day, and matches 1 more, but may remove only 3 a day") {
+		t.Fatalf("after a restart = %q", sent)
+	}
+	if bench.check(); bench.called("d.erase") != "" {
+		t.Fatal("a restart let it remove more")
+	}
+	// A clock that was set back does not hold it up for longer than a day.
+	bench.now = bench.now.Add(-2 * oneDay)
+	bench.check()
+	if bench.check(); len(bench.called("d.erase")) != 1 {
+		t.Fatal("what it removed at another time counts for ever")
+	}
+	if counts := bench.app.state.data.Removals["gone"]; len(counts) != 1 || counts[0].Torrents != 1 {
+		t.Fatalf("counts = %v, with those of another time", counts)
+	}
+	// A rule that is made again starts over.
+	rule := bench.rules()[0]
+	if _, found, err := bench.app.dropRule("gone"); !found || err != nil {
+		t.Fatal(found, err)
+	}
+	rule.Max = 1
+	bench.app.state.change(func(data *stateData) { data.Rules = append(data.Rules, rule) })
+	add()
+	bench.check()
+	if bench.check(); len(bench.called("d.erase")) != 1 {
+		t.Fatal("what a deleted rule removed counts for the next of its name")
+	}
+	bench.app.dropRule("gone")
+	bench.app.countRemoved(rule, 1, bench.now)
+	if len(bench.app.state.data.Removals) != 0 {
+		t.Fatalf("counts of no rule = %v", bench.app.state.data.Removals)
 	}
 }
 

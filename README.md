@@ -449,6 +449,7 @@ A rule acts by itself on the torrents that match a filter, written as
 /rules add linux label=iso tracker:linux.example
 /rules add gone del is:unregistered
 /rules add rotate deldata max=5 label:tv ratio>3 seeded>90d
+/rules add room deldata keep=200G is:seeding seeded>30d -label:keep
 ```
 
 After its name comes what it does: `stop`, `start`, `label=NAME` (`label=-`
@@ -465,11 +466,37 @@ Rules that remove torrents take care, since nobody is watching:
   found it, with no restart of rTorrent between them.
 - It removes at most 25 torrents a day, or as many as `max=` says. When more
   match than are left for the day, it removes none, and tells you, with a
-  button that lists them.
+  button that lists them. (One that [keeps space free](#keeping-space-free)
+  removes up to that many.)
 - `deldata` works as it does by hand (see
   [Acting on whole lists](#acting-on-whole-lists)): torrents that share their
   data with one that stays are kept, and nothing goes while the place of some
   torrent's data is unknown.
+
+### Keeping space free
+
+`deldata keep=200G` removes torrents only while less than 200 GiB is free on
+the disk with their data, and no more of them than it takes: those added the
+longest ago first, or in the order that `sort:` gives, such as `sort:-size` for
+the largest first, or `sort:upload` for those that were uploaded least. The
+filter says which torrents may go at all. Leave room for what downloads take in
+half an hour, as the rule looks every 15 minutes.
+
+It removes only what frees space:
+
+- Torrents that share their data go together, or not at all.
+- A torrent stays whose files have other names on the disk, such as hard links
+  that Sonarr or Radarr made in a media library, since deleting one name frees
+  nothing. Cross-seeds that are hard links of each other go together.
+- After the first 2 GiB, the rule looks whether there is more space. If not,
+  as where btrfs or ZFS snapshots keep what is deleted, it pauses itself, and
+  says so.
+- Torrents that are downloading stay.
+
+It leaves torrents on a disk smaller than what it keeps free. When it is short
+of space and nothing may go, it says so once, and why.
+
+### What rules leave alone
 
 No rule touches a torrent that rTorrent is checking, and one that starts
 torrents leaves those that rTorrent stopped for an error, such as a full disk
@@ -637,7 +664,9 @@ about. Each is a button to turn on or off:
   [Unregistered torrents](#unregistered-torrents)).
 - **Stalled downloads**, when a download makes no progress for `-stall-after`.
 - **Low disk space**, when free space where rTorrent saves data drops below
-  `-low-disk`. The bot warns again only after space recovers.
+  `-low-disk`. The bot warns again only after space recovers. rTorrent stops
+  downloads when a disk is all but full, and does not start them again; once
+  there is space, the bot says which, with a button that starts them.
 - **rTorrent down or restarted**: when rTorrent has not answered for a minute,
   when it answers again and after how long, and when it restarted, which the
   bot tells from its process ID, or, in a container where a restarted
