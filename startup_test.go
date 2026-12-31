@@ -21,8 +21,8 @@ func TestDataRootDefaultsToALocalRTorrentsDirectory(t *testing.T) {
 	local := config{rtorrentAddress: "localhost:5000"}
 
 	rtorrentFake.set(func(f *fakeRtorrent) { f.directory = downloads + string(filepath.Separator) })
-	if root, note, pending := chooseDataRoot(ctx, local, client); root != downloads || !strings.Contains(note, "rTorrent's download directory") || pending {
-		t.Fatalf("local rTorrent: %q, %q", root, note)
+	if root, why, pending := chooseDataRoot(ctx, local, client); root != downloads || !strings.Contains(why.text, "rTorrent's download directory") || pending {
+		t.Fatalf("local rTorrent: %q, %q", root, why.text)
 	}
 	file := filepath.Join(downloads, "file")
 	if err := os.WriteFile(file, nil, 0o600); err != nil {
@@ -32,16 +32,16 @@ func TestDataRootDefaultsToALocalRTorrentsDirectory(t *testing.T) {
 	// exists here, but means rtelegram's directory.
 	for _, directory := range []string{"./", ".", "~/downloads", filepath.Join(downloads, "missing"), file, ""} {
 		rtorrentFake.set(func(f *fakeRtorrent) { f.directory = directory })
-		if root, note, pending := chooseDataRoot(ctx, local, client); root != "" || !strings.Contains(note, "set -data-root") || pending {
-			t.Errorf("rTorrent directory %q: %q, %q", directory, root, note)
+		if root, why, pending := chooseDataRoot(ctx, local, client); root != "" || !strings.Contains(why.text, "set -data-root") || pending {
+			t.Errorf("rTorrent directory %q: %q, %q", directory, root, why.text)
 		}
 	}
 
 	// Paths from another machine mean nothing here, so rTorrent is not asked.
 	before := len(rtorrentFake.called("directory.default"))
 	remote := config{rtorrentAddress: "https://user:pass@seedbox.example/RPC2"}
-	if root, note, _ := chooseDataRoot(ctx, remote, client); root != "" || !strings.Contains(note, "another machine") {
-		t.Fatalf("remote rTorrent: %q, %q", root, note)
+	if root, why, _ := chooseDataRoot(ctx, remote, client); root != "" || !strings.Contains(why.text, "another machine") {
+		t.Fatalf("remote rTorrent: %q, %q", root, why.text)
 	}
 	if len(rtorrentFake.called("directory.default")) != before {
 		t.Fatal("asked a remote rTorrent for its directory")
@@ -52,8 +52,8 @@ func TestDataRootDefaultsToALocalRTorrentsDirectory(t *testing.T) {
 		t.Fatalf("explicit -data-root = %q", root)
 	}
 	off := config{rtorrentAddress: "localhost:5000", dataRoot: dataRootOff}
-	if root, note, _ := chooseDataRoot(ctx, off, client); root != "" || !strings.Contains(note, "off") {
-		t.Fatalf("-data-root off = %q, %q", root, note)
+	if root, why, _ := chooseDataRoot(ctx, off, client); root != "" || !strings.Contains(why.text, "off") {
+		t.Fatalf("-data-root off = %q, %q", root, why.text)
 	}
 }
 
@@ -67,8 +67,8 @@ func TestDataRootWaitsForRTorrent(t *testing.T) {
 		f.faults = map[string]bool{"directory.default": true}
 	})
 	cfg := config{rtorrentAddress: "localhost:5000"}
-	if root, note, pending := chooseDataRoot(context.Background(), cfg, client); root != "" || !pending || !strings.Contains(note, "until rTorrent answers") {
-		t.Fatalf("rTorrent not answering: %q, %q, %v", root, note, pending)
+	if root, why, pending := chooseDataRoot(context.Background(), cfg, client); root != "" || !pending || !strings.Contains(why.text, "until rTorrent answers") {
+		t.Fatalf("rTorrent not answering: %q, %q, %v", root, why.text, pending)
 	}
 
 	var logs bytes.Buffer

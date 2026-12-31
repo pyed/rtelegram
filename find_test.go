@@ -38,6 +38,8 @@ func newFakeIndexer(t *testing.T) *fakeIndexer {
 			return
 		}
 		switch {
+		case r.URL.Path == "/api" && r.URL.Query().Get("t") == "caps":
+			io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?><caps><server title="Prowlarr"/><searching><search available="yes" supportedParams="q"/></searching></caps>`)
 		case r.URL.Path == "/api":
 			ix.mu.Lock()
 			query := r.URL.Query().Get("q")

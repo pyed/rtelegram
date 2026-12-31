@@ -53,6 +53,8 @@ func TestIntegrationAgainstRTorrent(t *testing.T) {
 	b.has("/count", "Total: 0")
 	b.has("/status", "Torrents: 0 · 0 downloading · 0 uploading", "Peers: none · port 500")
 	b.has("/leftovers", "Nothing is left over")
+	b.has("/doctor", "🩺 Everything looks fine.", ", with 0 torrents loaded, answers in ", "It keeps its torrents across restarts, in ",
+		"Whether peers can reach rTorrent on port 500", "No torrent has an error", "/get and deldata work beneath "+b.root+". Whether the data is there")
 
 	// A single file in a folder of its own, private, from a tracker that lets
 	// the bot's rTorrent in.
@@ -91,6 +93,8 @@ func TestIntegrationAgainstRTorrent(t *testing.T) {
 	b.wait("the film to be uploaded", func() bool { return b.torrent(film).UpTotal >= film.size() })
 	b.has("/status", "1 in, ", "port "+stats.Port+" open ✅")
 	b.has("/search ratio>=1", "> Film é 2160p.mkv")
+	b.has("/doctor", "🩺 Everything looks fine.", "Peers can reach rTorrent on port "+stats.Port+": 1 of ", " is free where rTorrent saves data",
+		"The data of the 1 torrent looked at is there, beneath "+b.root)
 	b.counted("after the upload", film.size(), film.size())
 
 	// A folder whose files are there already, next to one that is not the
@@ -128,6 +132,7 @@ func TestIntegrationAgainstRTorrent(t *testing.T) {
 	b.quiet("while the refusal stays")
 	b.has("/errors", "> deleted by its tracker\n", "not registered")
 	b.has("/unregistered", "> deleted by its tracker\n")
+	b.has("/doctor", "🩺 1 thing to look at:", "⚠️ Trackers deleted 1 torrent: see /unregistered")
 
 	// Labels, stopping, starting, checking, limits.
 	b.has("/setlabel "+hash+` 100% "TV" & more`, "Some Show")
@@ -204,17 +209,18 @@ func newRealBench(t *testing.T, address string) *realBench {
 	logs := new(bytes.Buffer)
 	telegramFake := &fakeTelegram{sent: make(chan sentMessage, 100)}
 	b := &realBench{t: t, ctx: context.Background(), telegram: telegramFake, rt: client, watcher: &watcher{}, logs: logs}
-	root, note, pending := chooseDataRoot(b.ctx, config{rtorrentAddress: address}, client)
+	root, why, pending := chooseDataRoot(b.ctx, config{rtorrentAddress: address}, client)
 	if root == "" || pending {
-		t.Fatalf("no data root: %s", note)
+		t.Fatalf("no data root: %s", why.text)
 	}
 	b.root = root
 	b.app = &application{
 		bot: newTestBot(t, telegramFake, "123:SECRET"), httpClient: telegramFake, rtorrent: client,
 		logger: log.New(logs, "", 0), token: "123:SECRET", masters: principals{ids: map[int64]struct{}{master: {}}},
-		noLive: true, state: &state{}, dataRoot: root, lowDisk: 1, stallAfter: time.Hour,
+		noLive: true, state: &state{path: filepath.Join(t.TempDir(), "state.json")}, lowDisk: 1, stallAfter: time.Hour,
 		addTimeout: 20 * time.Second, addPollInterval: 100 * time.Millisecond,
 	}
+	b.app.setDataRoot(root, why)
 	subscribe(t, b.app, 111, eventCompleted, eventErrors, eventStalled, eventDisk, eventRtorrent)
 	b.app.checkEvents(b.ctx, b.watcher, time.Now())
 	t.Cleanup(func() {

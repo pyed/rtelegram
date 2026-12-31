@@ -60,6 +60,7 @@ var botCommands = []botCommand{
 	{"digest", "", "Get a summary every day, week, or month: digest 08:00 [weekly|monthly], digest now, or digest off"},
 	{"whoami", "", "Show your Telegram user ID and this chat's ID"},
 	{"version", "", "Show the rtelegram and rTorrent versions"},
+	{"doctor", "", "Check that everything works, and say what is wrong"},
 	{"help", "", "List the commands"},
 }
 

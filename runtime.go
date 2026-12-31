@@ -35,6 +35,7 @@ const (
 // on slow uplinks.
 type telegramClient struct {
 	client          *http.Client
+	clock           *serverClock // Telegram's
 	request, upload time.Duration
 }
 
@@ -49,6 +50,7 @@ func (c telegramClient) Do(request *http.Request) (*http.Response, error) {
 		cancel()
 		return nil, err
 	}
+	c.clock.read(response, time.Now())
 	// The deadline holds until the body has been read and closed.
 	response.Body = cancelOnClose{response.Body, cancel}
 	return response, nil

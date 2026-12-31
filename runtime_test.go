@@ -199,7 +199,7 @@ func (f roundTripper) RoundTrip(request *http.Request) (*http.Response, error) {
 func TestTelegramClientGivesUploadsLongerDeadlines(t *testing.T) {
 	left := make(map[string]time.Duration)
 	var last context.Context
-	client := telegramClient{client: &http.Client{Transport: roundTripper(func(request *http.Request) (*http.Response, error) {
+	client := telegramClient{clock: new(serverClock), client: &http.Client{Transport: roundTripper(func(request *http.Request) (*http.Response, error) {
 		deadline, ok := request.Context().Deadline()
 		if !ok {
 			t.Errorf("%s has no deadline", request.URL.Path)

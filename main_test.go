@@ -477,6 +477,9 @@ type fakeTelegram struct {
 	// status 0 for a connection that fails. Once they run out, the bot is
 	// "rtelegram_bot".
 	getMe []telegramReply
+	// clockAhead is how far ahead of this machine's clock Telegram's is, on a
+	// fakeNet.
+	clockAhead time.Duration
 }
 
 type telegramReply struct {

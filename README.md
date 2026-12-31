@@ -126,6 +126,30 @@ several; for each path the most specific one applies. `/get`, `deldata`, and
 `/leftovers` then find rTorrent's data, and leave alone what no rule covers.
 Paths you give the bot, such as `d=/downloads/tv`, are always rTorrent's.
 
+## When something does not work
+
+Send `/doctor`. The bot looks at what it depends on, and says what is wrong and
+what to do about it:
+
+- whether rTorrent answers, how fast, and why not; whether it keeps its torrents
+  across restarts; and whether its clock is right
+- whether peers can connect to rTorrent, or its port seems closed
+- free disk space, torrents whose data is missing, and other errors
+- whether the data of a sample of the torrents is where the bot looks for it,
+  and may be read and deleted by the bot
+- whether the indexer answers and takes the key
+- whether the bot can save its settings, and what time it takes it to be
+
+It changes nothing. When the bot does not get as far as answering, add
+`-doctor` to the command that runs it. That prints the same, and whether
+Telegram takes the token, and ends, with an exit status of 1 when something is
+wrong:
+
+```sh
+rtelegram -config ~/.config/rtelegram/rtelegram.conf -doctor
+docker compose exec rtelegram /rtelegram -doctor
+```
+
 ## Configure
 
 `RT_MASTERS` is a comma-separated list of the numeric user IDs of the Telegram
@@ -173,8 +197,10 @@ since command-line flags are visible to other users of the machine.
   `Europe/Berlin`, where the system's is not yours, as in most containers.
   `-logfile` writes logs to a private file, which moves aside to `FILE.1` at
   10 MiB, as the Windows service's `rtelegram.log` does. `-no-live` stops
-  follow-up edits of `head`, `tail`, `active`, and `speed` replies, and
-  `-version` prints the version without needing any other configuration.
+  follow-up edits of `head`, `tail`, `active`, and `speed` replies.
+  `-doctor` checks that everything works
+  (see [above](#when-something-does-not-work)), and `-version` prints the
+  version without needing any other configuration.
 
 Settings can also come from a file given with `-config FILE`, one per line and
 named like the flags, as `-install` writes them:
@@ -247,6 +273,7 @@ three, a hundred four, and a few thousand six or seven.
 | `find QUERY [l=LABEL] [d=DIR]` | | Search an indexer and add a result with a tap |
 | `watch [add NAME QUERY\|del NAME]` | | Add new releases for a search automatically (see [Find and watch](#find-and-watch)) |
 | `whoami` | | Show your user ID and this chat's ID |
+| `doctor` | | Check that everything works, and say what is wrong (see [When something does not work](#when-something-does-not-work)) |
 | `help`, `version` | | |
 
 ### Command menu
@@ -299,6 +326,7 @@ notify - Choose this chat's notifications: notify [on|off]
 digest - Get a summary every day, week, or month: digest 08:00 [weekly|monthly], digest now, or digest off
 whoami - Show your Telegram user ID and this chat's ID
 version - Show the rtelegram and rTorrent versions
+doctor - Check that everything works, and say what is wrong
 help - List the commands
 ```
 

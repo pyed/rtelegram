@@ -458,8 +458,9 @@ func (a *application) postScreen(ctx context.Context, chatID int64, text string,
 // or once newer screens have pushed them out. "t:HASH" opens a torrent's card,
 // "un" lists the unregistered torrents, "rs:NAME" lists those a rule matches,
 // "nt" changes the chat's notifications, "lm" the speed limits, "sr" brings a
-// status message up to date, and "sv:NAME" sends more about what it shows.
-var statelessVerbs = map[string]bool{"t": true, "un": true, "rs": true, "nt": true, "lm": true, "sr": true, "sv": true}
+// status message up to date, "sv:NAME" sends more about what it shows, and
+// "dr" has /doctor look again.
+var statelessVerbs = map[string]bool{"t": true, "un": true, "rs": true, "nt": true, "lm": true, "sr": true, "sv": true, "dr": true}
 
 // editScreen replaces a screen's text and buttons; nil keyboard removes them.
 func (a *application) editScreen(ctx context.Context, key screenKey, text string, keyboard *models.InlineKeyboardMarkup) error {
@@ -641,6 +642,8 @@ func (a *application) pressButton(ctx context.Context, query *models.CallbackQue
 		return a.showMatches(ctx, key.chatID, arg)
 	case "sr":
 		return a.pressStatus(ctx, key)
+	case "dr":
+		return a.pressDoctor(ctx, key)
 	case "sv":
 		if view := statusViews[arg]; view != nil {
 			view(a, ctx, key.chatID)

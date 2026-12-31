@@ -184,12 +184,12 @@ func TestDataRootFollowsThePathMap(t *testing.T) {
 	rtorrentFake.set(func(f *fakeRtorrent) { f.directory = "/downloads/" })
 	ctx := context.Background()
 	container := config{rtorrentAddress: "rtorrent:5000", paths: mapped(t, "/downloads", downloads)}
-	if root, note, pending := chooseDataRoot(ctx, container, client); root != downloads || pending || !strings.Contains(note, downloads) {
-		t.Fatalf("mapped download directory: %q, %q, %v", root, note, pending)
+	if root, why, pending := chooseDataRoot(ctx, container, client); root != downloads || pending || !strings.Contains(why.text, downloads) {
+		t.Fatalf("mapped download directory: %q, %q, %v", root, why.text, pending)
 	}
 	container.paths = mapped(t, "/data", downloads)
-	if root, note, pending := chooseDataRoot(ctx, container, client); root != "" || pending || !strings.Contains(note, `-path-map does not lead from rTorrent's download directory "/downloads/"`) {
-		t.Fatalf("unmapped download directory: %q, %q, %v", root, note, pending)
+	if root, why, pending := chooseDataRoot(ctx, container, client); root != "" || pending || !strings.Contains(why.text, `-path-map does not lead from rTorrent's download directory "/downloads/"`) {
+		t.Fatalf("unmapped download directory: %q, %q, %v", root, why.text, pending)
 	}
 	container.paths = mapped(t, "/downloads", filepath.Join(downloads, "missing"))
 	if root, _, _ := chooseDataRoot(ctx, container, client); root != "" {

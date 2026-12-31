@@ -19,7 +19,7 @@ import (
 
 // nonSettings are the flags that act rather than configure, so a config file
 // cannot hold them and -install does not save them.
-var nonSettings = map[string]bool{"config": true, "install": true, "uninstall": true, "version": true}
+var nonSettings = map[string]bool{"config": true, "doctor": true, "install": true, "uninstall": true, "version": true}
 
 // applyConfigFile sets the flags named in the config file at path, except
 // those already given on the command line. Each line is a flag name and its
@@ -177,33 +177,34 @@ func mkdirOwned(dir string, uid, gid int) error {
 }
 
 // chooseDataRoot returns the local directory beneath which /get and deldata
-// may read and delete data, and a line for the log saying why. Without
-// -data-root it is rTorrent's download directory, when rTorrent runs on this
-// machine and that directory exists here: rTorrent reports paths on its own
-// machine, which mean nothing, or something else, on another. pending
-// reports that rTorrent did not answer, so it is worth asking again.
-func chooseDataRoot(ctx context.Context, cfg config, rtorrent *rtapi.Rtorrent) (root, note string, pending bool) {
+// may read and delete data, and what there is to say about it, in the log and
+// to /doctor. Without -data-root it is rTorrent's download directory, when
+// rTorrent runs on this machine and that directory exists here: rTorrent
+// reports paths on its own machine, which mean nothing, or something else, on
+// another. pending reports that rTorrent did not answer, so it is worth asking
+// again.
+func chooseDataRoot(ctx context.Context, cfg config, rtorrent *rtapi.Rtorrent) (root string, why finding, pending bool) {
 	switch cfg.dataRoot {
 	case dataRootOff:
-		return "", "/get and deldata are off (-data-root off)", false
+		return "", finding{neutral, "/get and deldata are off (-data-root off)"}, false
 	case "":
 	default:
-		return cfg.dataRoot, "/get and deldata work beneath " + cfg.dataRoot, false
+		return cfg.dataRoot, finding{fine, "/get and deldata work beneath " + cfg.dataRoot}, false
 	}
 	if len(cfg.paths) == 0 && !localAddress(cfg.rtorrentAddress) {
-		return "", "/get and deldata are off: rTorrent runs on another machine or in a container. If this machine can reach its data, set -data-root to where, and -path-map if the paths differ", false
+		return "", finding{neutral, "/get and deldata are off: rTorrent runs on another machine or in a container. If this machine can reach its data, set -data-root to where, and -path-map if the paths differ"}, false
 	}
 	stats, err := rtorrent.StatsContext(ctx)
 	if err != nil {
-		return "", "/get and deldata are off until rTorrent answers and says where it keeps data (" + err.Error() + "), or set -data-root", true
+		return "", finding{doubtful, "/get and deldata are off until rTorrent answers and says where it keeps data (" + err.Error() + "), or set -data-root"}, true
 	}
 	if dir := localDirectory(cfg.paths.local(stats.Directory)); dir != "" {
-		return dir, "/get and deldata work beneath rTorrent's download directory, " + dir + " (set -data-root to change it, or -data-root off)", false
+		return dir, finding{fine, "/get and deldata work beneath rTorrent's download directory, " + dir + " (set -data-root to change it, or -data-root off)"}, false
 	}
 	if len(cfg.paths) > 0 {
-		return "", fmt.Sprintf("/get and deldata are off: -path-map does not lead from rTorrent's download directory %q to a directory here; set -data-root", stats.Directory), false
+		return "", finding{doubtful, fmt.Sprintf("/get and deldata are off: -path-map does not lead from rTorrent's download directory %q to a directory here; set -data-root", stats.Directory)}, false
 	}
-	return "", fmt.Sprintf("/get and deldata are off: rTorrent's download directory %q is not a directory here; set -data-root", stats.Directory), false
+	return "", finding{doubtful, fmt.Sprintf("/get and deldata are off: rTorrent's download directory %q is not a directory here; set -data-root", stats.Directory)}, false
 }
 
 // dataRootRetry is how often rtelegram asks rTorrent for its download
@@ -215,16 +216,22 @@ const dataRootRetry = 30 * time.Second
 // start after rtelegram, as after a reboot.
 func (a *application) resolveDataRoot(ctx context.Context, cfg config, retry time.Duration) {
 	for waitFor(ctx, retry) {
-		root, note, pending := chooseDataRoot(ctx, cfg, a.rtorrent)
+		root, why, pending := chooseDataRoot(ctx, cfg, a.rtorrent)
 		if pending {
 			continue
 		}
-		a.dataRootMu.Lock()
-		a.dataRoot = root
-		a.dataRootMu.Unlock()
-		a.logger.Printf("[INFO] rTorrent answered: %s", note)
+		a.setDataRoot(root, why)
+		a.logger.Printf("[INFO] rTorrent answered: %s", why.text)
 		return
 	}
+}
+
+// setDataRoot has /get and deldata work beneath root, or not at all when it is
+// "", for the reason why gives.
+func (a *application) setDataRoot(root string, why finding) {
+	a.dataRootMu.Lock()
+	defer a.dataRootMu.Unlock()
+	a.dataRoot, a.dataRootWhy = root, why
 }
 
 // dataRootPath is the directory beneath which /get and deldata work, or ""

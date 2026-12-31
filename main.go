@@ -85,6 +85,7 @@ type config struct {
 	noLive          bool
 	showVersion     bool
 	configPath      string // -config
+	doctor          bool
 	install         bool
 	uninstall       bool
 	// settings are the options given by flag, config file, or environment,
@@ -116,8 +117,9 @@ type application struct {
 	indexer       *indexer         // nil without -indexer-url
 	feedInterval  time.Duration
 	// dataRoot is read through dataRootPath, since it may be set while the
-	// bot runs; dataRootMu guards it.
+	// bot runs, and dataRootWhy says why it is that; dataRootMu guards them.
 	dataRoot     string
+	dataRootWhy  finding
 	dataRootMu   sync.RWMutex
 	downloadRoot string
 	paths        pathMap // where rTorrent's folders are on this machine
@@ -149,6 +151,12 @@ type application struct {
 
 	// outbox holds what the bot says on its own until it is sent.
 	outbox outbox
+
+	// For /doctor: when the bot started, what is unsafe about its settings,
+	// and how its clock compares with Telegram's.
+	startedAt     time.Time
+	warnings      []string
+	telegramClock *serverClock
 
 	state     *state
 	screens   screenStore
@@ -220,7 +228,9 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 	}
 
 	logger := log.New(stdout, "", log.LstdFlags)
-	if cfg.logFile != "" {
+	if cfg.doctor {
+		logger.SetOutput(io.Discard) // the log is the running bot's
+	} else if cfg.logFile != "" {
 		logFile, err := openLogFile(cfg.logFile, maxLogSize)
 		if err != nil {
 			return fmt.Errorf("open log file: %w", err)
@@ -233,7 +243,8 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 		time.Local = cfg.location
 	}
 
-	httpClient := telegramClient{client: &http.Client{}, request: telegramTimeout, upload: uploadTimeout}
+	telegramClock := new(serverClock)
+	httpClient := telegramClient{client: &http.Client{}, clock: telegramClock, request: telegramTimeout, upload: uploadTimeout}
 	var app *application
 	b, err := telegram.New(cfg.token,
 		telegram.WithSkipGetMe(),
@@ -276,8 +287,17 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 		duration:        defaultLiveUpdates,
 		addTimeout:      defaultAddTimeout,
 		addPollInterval: time.Second,
+		warnings:        securityWarnings(cfg),
+		telegramClock:   telegramClock,
 		state:           appState,
 	}
+	if cfg.indexerURL != "" {
+		app.indexer = newIndexer(cfg.indexerURL, cfg.indexerKey)
+	}
+	if cfg.doctor {
+		return app.runDoctor(ctx, cfg, stdout)
+	}
+	app.startedAt = time.Now()
 	// The network may not be up yet either. Only a refused token ends the bot.
 	username, telegramErr := app.identify(ctx)
 	if telegramErr != nil && tokenRefused(telegramErr) {
@@ -285,17 +305,17 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 	}
 	startupCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	_, rtorrentErr := rtorrent.GetVersionContext(startupCtx)
-	dataRoot, dataRootNote, dataRootPending := chooseDataRoot(startupCtx, cfg, rtorrent)
+	dataRoot, dataRootWhy, dataRootPending := chooseDataRoot(startupCtx, cfg, rtorrent)
 	cancel()
-	app.dataRoot = dataRoot
+	app.setDataRoot(dataRoot, dataRootWhy)
 
 	logger.Printf("[INFO] rtelegram %s; rTorrent=%s", version, redactAddress(cfg.rtorrentAddress))
 	if rtorrentErr != nil {
 		logger.Printf("[WARN] rTorrent is not answering (%s); rtelegram runs anyway, and /notify can tell chats when rTorrent is down and back",
 			redact(cfg.token, rtorrentErr.Error()))
 	}
-	logger.Printf("[INFO] %s", dataRootNote)
-	for _, warning := range securityWarnings(cfg) {
+	logger.Printf("[INFO] %s", dataRootWhy.text)
+	for _, warning := range app.warnings {
 		logger.Printf("[WARN] %s", warning)
 	}
 	ctx, stop := context.WithCancel(ctx)
@@ -310,8 +330,7 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 	app.launch(ctx, app.watchDigest)
 	app.launch(ctx, app.watchStatus)
 	app.launch(ctx, app.watchRules)
-	if cfg.indexerURL != "" {
-		app.indexer = newIndexer(cfg.indexerURL, cfg.indexerKey)
+	if app.indexer != nil {
 		logger.Printf("[INFO] Indexer: %s", indexerName(cfg.indexerURL))
 		app.launch(ctx, app.watchFeeds)
 	}
@@ -375,6 +394,7 @@ func parseConfig(args []string, getenv func(string) string, stderr io.Writer) (c
 	fs.BoolVar(&cfg.noLive, "no-live", false, "Do not edit messages with live updates")
 	fs.BoolVar(&cfg.showVersion, "version", false, "Print the rtelegram version and exit")
 	fs.StringVar(&cfg.configPath, "config", "", "Read settings from this file: a flag name and value per line, such as token = 123:abc")
+	fs.BoolVar(&cfg.doctor, "doctor", false, "Check that rtelegram can work with these settings, say what is wrong and what to do, and exit")
 	fs.BoolVar(&cfg.install, "install", false, "Save these settings to the config file and start rtelegram with the system")
 	fs.BoolVar(&cfg.uninstall, "uninstall", false, "Stop starting rtelegram with the system")
 	if err := fs.Parse(args); err != nil {
@@ -696,6 +716,8 @@ func (a *application) handle(ctx context.Context, update *models.Update) {
 		a.send(ctx, chatID, helpText)
 	case "version":
 		a.getVersion(ctx, chatID)
+	case "doctor":
+		a.doctor(ctx, chatID)
 	default:
 		a.send(ctx, chatID, "no such command, try /help")
 	}

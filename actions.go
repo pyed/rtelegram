@@ -36,16 +36,20 @@ func plainError(err error) string {
 // took too long.
 func unanswered(err error) bool {
 	var network *net.OpError
-	return errors.Is(err, context.DeadlineExceeded) || errors.As(err, &network) && network.Op == "dial"
+	var web *rtapi.HTTPError
+	return errors.Is(err, context.DeadlineExceeded) || errors.As(err, &web) || errors.As(err, &network) && network.Op == "dial"
 }
 
 // outage says why rTorrent did not answer, for a message that says it did
 // not. Where rTorrent is stays out of it: not everyone in a chat needs to know.
 func outage(err error) string {
 	var network *net.OpError
+	var web *rtapi.HTTPError
 	switch {
 	case errors.Is(err, context.DeadlineExceeded):
 		return "it took too long"
+	case errors.As(err, &web):
+		return "its web server says " + web.Status
 	case errors.As(err, &network) && network.Op == "dial":
 		return network.Err.Error()
 	}

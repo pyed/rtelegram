@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/pyed/rtapi"
 )
@@ -32,6 +33,8 @@ type fakeRtorrent struct {
 	downTotal map[string]uint64       // d.down.total by hash; d.up.total is UpTotal
 	peers     map[string][]bool       // each torrent's peers, true for incoming
 	pid       int                     // system.pid, which a restart changes
+	session   string                  // session.path
+	clock     func() time.Time        // its clock; nil is this machine's
 	freeSpace uint64                  // d.free_diskspace for every active torrent
 	spaceOf   map[string]uint64       // d.free_diskspace for some, by hash
 	files     map[string][]rtapi.File // by torrent hash
@@ -137,7 +140,7 @@ type fakeCall struct {
 
 func newFakeRtorrent(t *testing.T, torrents ...*rtapi.Torrent) (*fakeRtorrent, *rtapi.Rtorrent) {
 	t.Helper()
-	fake := &fakeRtorrent{t: t, torrents: torrents, directory: "/downloads", totals: [2]uint64{3 << 30, 5 << 30}, pid: 1234, listed: make(map[string]int)}
+	fake := &fakeRtorrent{t: t, torrents: torrents, directory: "/downloads", totals: [2]uint64{3 << 30, 5 << 30}, pid: 1234, session: "/session/", listed: make(map[string]int)}
 	client, err := rtapi.NewClient("http://rtorrent.test/RPC2")
 	if err != nil {
 		t.Fatal(err)
@@ -443,6 +446,14 @@ func (f *fakeRtorrent) call(method string, args []string, body string) (string, 
 		return xmlrpcString(f.directory), false
 	case "system.pid":
 		return xmlrpcInt(int64(f.pid)), false
+	case "session.path":
+		return xmlrpcString(f.session), false
+	case "system.time_seconds":
+		now := time.Now
+		if f.clock != nil {
+			now = f.clock
+		}
+		return xmlrpcInt(now().Unix()), false
 	case "throttle.global_down.max_rate":
 		return xmlrpcInt(int64(f.limits[0])), false
 	case "throttle.global_up.max_rate":

@@ -30,7 +30,11 @@ func (n fakeNet) RoundTrip(request *http.Request) (*http.Response, error) {
 	if request.URL.Host != "api.telegram.org" || !ok {
 		return nil, errors.New("no such host")
 	}
-	return telegramFake.Do(request)
+	response, err := telegramFake.Do(request)
+	if err == nil {
+		response.Header.Set("Date", time.Now().Add(telegramFake.clockAhead).UTC().Format(http.TimeFormat))
+	}
+	return response, err
 }
 
 // A botRun is rtelegram as main runs it.
@@ -131,6 +135,10 @@ func TestTheWholeBot(t *testing.T) {
 	telegramFake.incoming <- privately(2, 7, "/list")
 	if got := nextSent(t, telegramFake); got.chatID != 7 || !strings.HasPrefix(got.text, "<aaa> Debian\n") || len(got.buttons) == 0 {
 		t.Fatalf("answered /list with %+v", got)
+	}
+	telegramFake.incoming <- privately(3, 7, "/doctor")
+	if got := nextSent(t, telegramFake); !strings.Contains(got.text, ", running for ") || strings.Contains(got.text, "clock") {
+		t.Fatalf("answered /doctor with %+v", got)
 	}
 	bot.stop()
 	if err, logs := bot.end(t); err != nil || !strings.Contains(logs, "[WARN] Telegram is not answering (") || !strings.Contains(logs, "[INFO] Authorized as @rtelegram_bot\n") ||

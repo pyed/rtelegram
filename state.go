@@ -169,6 +169,37 @@ func (s *state) save() error {
 	return nil
 }
 
+// check returns why the state could not be saved, by writing a file where it is
+// kept, or, before it is saved there for the first time, where its directory
+// goes.
+func (s *state) check() error {
+	if s.path == "" {
+		return nil
+	}
+	dir := filepath.Dir(s.path)
+	for {
+		_, err := os.Stat(dir)
+		if err == nil {
+			break
+		}
+		if parent := filepath.Dir(dir); errors.Is(err, fs.ErrNotExist) && parent != dir {
+			dir = parent
+			continue
+		}
+		return err
+	}
+	temp, err := os.CreateTemp(dir, ".state-*.json")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(temp.Name())
+	defer temp.Close()
+	if _, err := temp.Write(make([]byte, 4096)); err != nil {
+		return err
+	}
+	return temp.Sync() // which finds a full disk
+}
+
 // syncDir asks the system to write dir's entries to disk, so that a file just
 // renamed into it is there after a power cut, not the old one or none. It is
 // best effort: Windows, and some file systems, cannot sync a directory.
