@@ -8,7 +8,7 @@ Manage rTorrent through a Telegram bot.
 
 Download a binary from the
 [release page](https://github.com/pyed/rtelegram/releases), or build with Go
-1.26 or newer; an older 1.26 fetches Go 1.26.9, the first without known
+1.26 or newer; an older 1.26 fetches Go 1.26.12, the first without known
 vulnerabilities that affect rtelegram:
 
 ```sh
@@ -16,7 +16,9 @@ go install github.com/pyed/rtelegram/v3@latest
 ```
 
 Then [set it up](#set-up), and let it
-[start with the system](#start-with-the-system).
+[start with the system](#start-with-the-system). On a NAS, or wherever
+rTorrent runs in a container, you can [run it in Docker](#run-it-in-docker)
+instead.
 
 ## Set up
 
@@ -93,49 +95,86 @@ it is. A service installed as root without `sudo` from your account runs as
 root, and the Windows service runs as LocalSystem; `-install` says so, and
 how to run it as your account instead.
 
+## Run it in Docker
+
+The repository has a `Dockerfile` for a small image, which runs as an ordinary
+user and holds nothing but the program and the certificates it checks servers
+against. [`compose.example.yaml`](compose.example.yaml) runs it next to
+rTorrent:
+
+1. Get the source, with `git clone https://github.com/pyed/rtelegram` or as an
+   archive, and copy `compose.example.yaml` to `compose.yaml` in it.
+2. Put the bot's token in `telegram-token.txt` beside it. The container reads
+   it as a secret, so it shows neither among the settings nor in
+   `docker inspect`.
+3. Change what the file marks: rTorrent's address, the user and group rTorrent
+   runs as, your time zone, the folder with the downloads, and, once the bot
+   has told you, your user ID.
+4. Run `docker compose up -d --build`, and again after updating the source.
+
+`localhost` in a container is that container, so the two need a network in
+common, and rTorrent's address is the name of its container, as
+`rtorrent:5000`. Whoever reaches that port can run programs as rTorrent's user:
+do not publish it outside that network.
+
+### Paths
+
+What rTorrent calls `/downloads` can be `/volume1/downloads` where rtelegram
+runs, whichever of the two is in a container. Tell rtelegram with
+`-path-map /downloads=/volume1/downloads` (`RT_PATH_MAP`), with commas between
+several; for each path the most specific one applies. `/get`, `deldata`, and
+`/leftovers` then find rTorrent's data, and leave alone what no rule covers.
+Paths you give the bot, such as `d=/downloads/tv`, are always rTorrent's.
+
 ## Configure
 
 `RT_MASTERS` is a comma-separated list of the numeric user IDs of the Telegram
 users the bot answers. Usernames are refused, since they can be changed and
 then claimed by someone else; [Set up](#set-up) shows how to find an ID.
 
-Flags, with the environment variables that can replace them:
+Every setting is a flag, and can also come from the environment: `RT_` and the
+flag's name in capitals, with `_` for `-`, as `RT_TOKEN` for `-token` and
+`RT_LOW_DISK` for `-low-disk`. Prefer that, or a config file, for secrets,
+since command-line flags are visible to other users of the machine.
 
-- **Connection.** `-token` (`RT_TOKEN`), `-masters` (`RT_MASTERS`), and `-url`
-  (`RT_URL`). Prefer the environment variables for secrets, since command-line
-  flags are visible to other users of the machine. `-url` is rTorrent's
-  address: an SCGI socket path, an SCGI `host:port` (default `localhost:5000`),
-  or an `http://` or `https://` XML-RPC URL whose credentials are sent with
-  HTTP basic authentication and hidden in logs. `-max-response-mib` is the
-  largest rTorrent response the bot accepts (default 64, enough for tens of
-  thousands of torrents).
+- **Connection.** `-token` is the bot's token, or `-token-file` the file that
+  holds it, such as a Docker secret. `-masters` are the users the bot answers.
+  `-url` is rTorrent's address: an SCGI socket path, an SCGI `host:port`
+  (default `localhost:5000`), or an `http://` or `https://` XML-RPC URL whose
+  credentials are sent with HTTP basic authentication and hidden in logs.
+  `-max-response-mib` is the largest rTorrent response the bot accepts (default
+  64, enough for tens of thousands of torrents).
 - **Adding torrents.** `-add-stopped` adds torrents without starting them.
   `-download-root` is the rTorrent directory that upload captions may choose
   download directories under; without it, they must be inside rTorrent's
   default directory.
 - **Files on disk.** `-data-root` is the directory, on the machine rtelegram
-  runs on, beneath which `get` sends files and `deldata` deletes them. When
-  rTorrent runs on the same machine (its address is a socket or a loopback
-  address such as `localhost:5000`), it defaults to rTorrent's download
-  directory; for a remote rTorrent, set it to where that data is mounted
-  locally, if anywhere. `-data-root off` turns both off. The log says which
-  applies at startup; when rTorrent is not answering yet, they stay off
+  runs on, beneath which `get` sends files, `deldata` deletes them, and
+  `leftovers` looks for those no torrent uses. When rTorrent runs on the same
+  machine (its address is a socket or a loopback address such as
+  `localhost:5000`), it defaults to rTorrent's download directory; for an
+  rTorrent elsewhere, or in a container, set it to where that data is on this
+  machine, if anywhere, and `-path-map` if rTorrent has it under another path
+  (see [Paths](#paths)). `-data-root off` turns all three off. The log says
+  which applies at startup; when rTorrent is not answering yet, they stay off
   until it says where its download directory is.
 - **Notifications.** `-watch-interval` is how often the bot checks rTorrent
   (default 30s), `-stall-after` how long a download may go without progress
   before it counts as stalled (default 30m; 0 turns it off), and `-low-disk`
   the free space below which it warns (default 5G; 0 turns it off).
-- **Find and watch.** `-indexer-url` (`RT_INDEXER_URL`) and `-indexer-key`
-  (`RT_INDEXER_KEY`) point them at a Torznab endpoint, and `-feed-interval` is
-  how often watch rules search (default 15m).
-- **The bot itself.** `-state` is the file where the bot keeps settings such as
-  sort orders, subscriptions, quiet hours, watch rules, and digests; it
-  defaults to `rtelegram/state.json` in the user's config directory, so a
-  service without a home directory needs it set. `-logfile` writes logs to a
-  private file, which moves aside to `FILE.1` at 10 MiB, as the Windows
-  service's `rtelegram.log` does, `-no-live` stops follow-up edits of `head`, `tail`, `active`,
-  and `speed` replies, and `-version` prints the version without needing any
-  other configuration.
+- **Find and watch.** `-indexer-url` and `-indexer-key` point them at a Torznab
+  endpoint, and `-feed-interval` is how often watch rules search (default 15m).
+- **The bot itself.** `-state` is the file where the bot keeps what it must
+  remember: sort orders, subscriptions, quiet hours, rules, watch rules,
+  digests, each day's traffic, the buttons of recent lists, and messages still
+  to be sent. It defaults to `rtelegram/state.json` in the user's config
+  directory, so a service without a home directory needs it set. `-timezone` is
+  the time zone of quiet hours, digests, traffic, and the log, such as
+  `Europe/Berlin`, where the system's is not yours, as in most containers.
+  `-logfile` writes logs to a private file, which moves aside to `FILE.1` at
+  10 MiB, as the Windows service's `rtelegram.log` does. `-no-live` stops
+  follow-up edits of `head`, `tail`, `active`, and `speed` replies, and
+  `-version` prints the version without needing any other configuration.
 
 Settings can also come from a file given with `-config FILE`, one per line and
 named like the flags, as `-install` writes them:
@@ -154,20 +193,25 @@ environment.
 
 Lists come with a button for each torrent, ten to a page with ◀ ▶ to move
 between pages. Tapping a torrent opens its card, with buttons to start or stop
-it, verify it, label it, remove it, list its files, refresh, and go back to
-the list. Removing asks for confirmation first. ☰ All under a list acts on
-every torrent it shows (see [Acting on whole lists](#acting-on-whole-lists)). Only the users in `RT_MASTERS` can use
-the buttons, even in groups, and the bot remembers the buttons of its last 500
-messages. The buttons of notifications need nothing remembered, so they work
-however old the notification, even after the bot restarts.
+it, verify it, label it, announce it, remove it, list its files, refresh, and
+go back to the list. Removing asks for confirmation first. ☰ All under a list
+acts on every torrent it shows (see
+[Acting on whole lists](#acting-on-whole-lists)). Only the users in
+`RT_MASTERS` can use the buttons, even in groups.
+
+The bot remembers the buttons of its last 500 messages. When it restarts, the
+last 100 lists and cards go on working, while whatever asked for confirmation
+has to be asked again. The buttons of notifications, `/notify`, `/limit`, and
+the status message need nothing remembered, so they work however old the
+message.
 
 Commands can also name torrents by the hash prefix that lists show in angle
 brackets, such as `<1c6>`, or by fewer characters, down to one, as long as no
 other torrent's hash starts with them; `del` and `deldata` take at least
-three, since a shorter prefix can come to name another torrent. Lists show every torrent's hash to the
-same length: the fewest characters that tell all loaded torrents apart, and at
-least three. A few dozen torrents usually need three, a hundred four, and a
-few thousand six or seven.
+three, since a shorter prefix can come to name another torrent. Lists show
+every torrent's hash to the same length: the fewest characters that tell all
+loaded torrents apart, and at least three. A few dozen torrents usually need
+three, a hundred four, and a few thousand six or seven.
 
 | Command | Alias | What it does |
 |---|---|---|
@@ -177,27 +221,31 @@ few thousand six or seven.
 | `active` | `ac` | Show torrents currently transferring, with live updates |
 | `errors` | `er` | List torrents with errors, and the error |
 | `unregistered` | | List torrents their tracker deleted, with buttons that remove them all (see [Unregistered torrents](#unregistered-torrents)) |
-| `labels [NAME\|-]` | | Count torrents per label, with a button for each; or list one label's torrents, or those without a label |
+| `labels [NAME\|-]` | | Show how many torrents each label has, and how much data, with a button for each; or list one label's torrents, or those without a label |
 | `sort [rev] name\|downrate\|uprate\|size\|ratio\|age\|upload` | `so` | Set this chat's sort order |
-| `trackers` | `tr` | Count torrents per tracker |
-| `search QUERY` | `se` | List torrents whose name contains QUERY |
+| `trackers` | `tr` | Show how many torrents each tracker has, their data and upload, and how many have errors, with a button for each |
+| `search FILTER` | `se` | List the torrents that match words of their name, or terms such as `label:tv ratio>2` (see [Searching](#searching)) |
 | `latest [n]` | `la` | List the n most recently added torrents |
-| `add URL...` | `ad` | Add torrents from URLs or magnet links, and confirm rTorrent loaded them |
+| `add LINK... [l=LABEL] [d=DIR]` | `ad` | Add torrents from URLs, magnet links, or info-hashes, and confirm rTorrent loaded them |
 | `info HASH...` | `in` | Show each torrent's card |
 | `files HASH [WORDS]` | `fi` | List a torrent's files, or those matching WORDS, to skip, prioritize, or send |
 | `get HASH [N]` | | Send a torrent's finished file, up to 50 MB (see `-data-root`) |
 | `start`, `stop`, `check` `HASH...\|all` | `st`, `sp`, `ck` | Start, stop, or verify torrents |
+| `announce HASH...\|all` | | Contact the trackers of running torrents now, rather than when they are next due |
 | `del HASH...` | | Remove torrents from rTorrent and keep their data |
 | `deldata HASH [confirm]` | | Remove a torrent and its data, after asking (see below) |
 | `setlabel HASH [LABEL\|-]` | | Set or remove a torrent's label, or choose one with buttons |
+| `rules [add NAME ACTION FILTER\|del NAME]` | | Stop, start, label, or remove torrents automatically (see [Rules](#rules)) |
+| `leftovers` | | Find data on disk that no torrent uses (see [Leftovers](#leftovers)) |
 | `stats`, `speed`, `count` | `sa`, `ss`, `co` | Show totals, current speeds, or torrents per state |
+| `traffic [DAYS]` | | Show what was uploaded and downloaded each day and month (see [Traffic](#traffic)) |
 | `status [off]` | | Pin a status message, like ruTorrent's status bar, that stays up to date (see [Status message](#status-message)) |
 | `notify [on\|off]` | | Choose which notifications this chat gets |
 | `limit [down N] [up N]\|off` | | Show or set the global speed limits |
 | `quiet HH:MM-HH:MM down N [up N]\|off` | | Lower the limits every night |
 | `digest HH:MM [weekly\|monthly]\|now\|off` | | Get a summary in this chat every day, week, or month |
-| `find QUERY` | | Search an indexer and add a result with a tap |
-| `watch [add NAME QUERY\|del NAME]` | | Add new releases for a search automatically |
+| `find QUERY [l=LABEL] [d=DIR]` | | Search an indexer and add a result with a tap |
+| `watch [add NAME QUERY\|del NAME]` | | Add new releases for a search automatically (see [Find and watch](#find-and-watch)) |
 | `whoami` | | Show your user ID and this chat's ID |
 | `help`, `version` | | |
 
@@ -222,16 +270,18 @@ labels - List labels, or a label's torrents: labels [NAME]
 latest - List the newest torrents: latest [N]
 head - Show the first torrents, updating live: head [N]
 tail - Show the last torrents, updating live: tail [N]
-search - Find torrents by name: search WORDS
+search - Find torrents: search WORDS, or a filter such as label:tv ratio>2 seeded>30d
 info - Show torrents' cards with buttons: info HASH...
-add - Add torrents from links or magnets: add LINK...
-find - Search the indexer and add a result: find WORDS
+add - Add torrents from links or magnets: add LINK... [l=LABEL] [d=DIR]
+find - Search the indexer and add a result: find WORDS [l=LABEL] [d=DIR]
 watch - Add new releases automatically: watch add NAME WORDS, watch del NAME
+rules - Act on torrents automatically: rules add NAME stop|start|label=X|del|deldata FILTER
 files - Skip, prioritize, or send a torrent's files: files HASH [WORDS]
 get - Send a finished file: get HASH [N]
 start - Start torrents: start HASH... or start all
 stop - Stop torrents: stop HASH... or stop all
 check - Verify torrents' data: check HASH... or check all
+announce - Contact torrents' trackers now: announce HASH... or announce all
 del - Remove torrents and keep their data: del HASH...
 deldata - Remove a torrent and delete its data: deldata HASH
 setlabel - Label a torrent: setlabel HASH LABEL, or setlabel HASH - to remove it
@@ -241,7 +291,9 @@ quiet - Lower speed limits at night: quiet 01:00-07:00 down 1M up 500K, or quiet
 stats - Show transfer totals and rTorrent settings
 status - Pin a status message that stays up to date: status [off]
 count - Count torrents in each state
-trackers - Count torrents per tracker
+traffic - Show what was uploaded and downloaded each day and month: traffic [DAYS]
+trackers - List trackers, and what each one's torrents add up to
+leftovers - Find data on disk that no torrent uses
 sort - Sort lists: sort [rev] name|downrate|uprate|size|ratio|age|upload
 notify - Choose this chat's notifications: notify [on|off]
 digest - Get a summary every day, week, or month: digest 08:00 [weekly|monthly], digest now, or digest off
@@ -250,6 +302,10 @@ version - Show the rtelegram and rTorrent versions
 help - List the commands
 ```
 
+In a private chat, links and magnets need no command: send them, or share them
+from another app, and they are added, with `l=LABEL` and `d=DIR` after them if
+you like.
+
 To add a `.torrent` file, send it to the bot. In a private chat the caption can
 set the download directory and label, as `d=/path` and `l=label`. A single other
 word sets the label, or the directory if it contains a slash; longer notes are
@@ -257,7 +313,9 @@ ignored. The directory must be inside the download root (see `-download-root`),
 and a relative one is placed under it. In a group, the file needs `/add` as its
 caption. Files are limited to 16 MiB. The bot downloads the file inside the
 Telegram trust boundary and passes raw bytes to rTorrent, so the bot token is
-never embedded in an SCGI request.
+never embedded in an SCGI request. By default rTorrent refuses `.torrent` files
+over some 380 KB, as big packs have; when it refuses one, the bot has it take
+more until it restarts, and tries again.
 
 The bot replies `Added:` only once the torrent appears in rTorrent, and says so
 when it is already loaded. rTorrent fetches links in the background; if nothing
@@ -267,19 +325,46 @@ Group commands must start with `/`, and replies to commands in forum topics stay
 in the same topic. `/start` without torrents named, as Telegram sends it when
 someone opens a chat with the bot, shows the list of commands.
 
-rTorrent multicalls are not transactional. If a batched start, stop, check, or
-metadata deletion fails, the bot warns that some selected torrents may already
-have changed and tells the operator to refresh before retrying.
+rTorrent changes torrents one by one, so acting on many can fail for some. The
+bot says which torrents rTorrent refused, or how many it did not confirm, as
+when the connection drops halfway; look at the list before trying those again.
 
 Replies longer than three messages arrive as a text file. When Telegram limits
 how fast the bot may send, the bot waits as long as Telegram asks and retries.
 When Telegram answers with a server error, or the connection drops, it tries
-a few more times over several seconds; notifications that still could not be
-sent are tried again at each check, for up to a day.
+a few more times over several seconds. Notifications, and what rules say, wait
+longer: see [Notifications](#notifications).
 
 Each chat's commands are answered in order, and chats side by side, so a
 command waiting for a busy rTorrent holds up only its own chat. One that takes
 more than a second shows the bot typing.
+
+## Searching
+
+`/search` lists the torrents that match every term: words, which their names
+must contain, and terms about the rest.
+
+| Term | What it finds |
+|---|---|
+| `label:tv` | Torrents with that label; `label:-` those without one |
+| `tracker:example.org`, `folder:/downloads/tv`, `message:timeout` | Torrents whose tracker, folder, or error contains that |
+| `is:seeding` | Torrents that are `downloading`, `seeding`, `complete` (finished, and stopped), `stopped`, `checking`, `error`, `active` (transferring now), `finished`, `unfinished`, `private`, or `unregistered` |
+| `ratio>2`, `size<700M`, `left>0`, `uploaded>=50G`, `upspeed>1M`, `downspeed<10K` | Torrents by their numbers |
+| `age>30d`, `seeded<12h` | Torrents added, or finished, that long ago, in `m`, `h`, `d`, `w`, or `y` |
+| `sort:-size`, `limit:10` | The ten largest; sort by what `/sort` takes, with `-` for the largest first |
+
+`-` before a term means not, `|` separates alternatives, and quotes keep words
+together:
+
+```
+/search label:movies|tv -tracker:example.org ratio>=2 seeded>30d sort:-upload
+/search "season 1" -1080p|2160p
+```
+
+A term the bot does not know is an error rather than a word, unless it is in
+quotes, as `"re:zero"`. What is not known of a torrent chooses it neither way:
+one that never finished matches neither `seeded>30d` nor `-seeded>30d`. While a
+torrent is checked or incomplete, its ratio counts against its whole size.
 
 ## Files
 
@@ -318,10 +403,47 @@ lists them; `/labels NAME` lists one label's torrents, ignoring case, and
 file's caption or a watch rule, are stored the way ruTorrent stores them.
 Digests count what finished and what was added per label.
 
+## Rules
+
+A rule acts by itself on the torrents that match a filter, written as
+[`/search`](#searching) takes it:
+
+```
+/rules add done stop is:seeding ratio>2 seeded>30d
+/rules add linux label=iso tracker:linux.example
+/rules add gone del is:unregistered
+/rules add rotate deldata max=5 label:tv ratio>3 seeded>90d
+```
+
+After its name comes what it does: `stop`, `start`, `label=NAME` (`label=-`
+removes labels), `del`, or `deldata`, which removes torrents with their data.
+The bot answers with the torrents the rule would act on now, and does nothing
+until you tap ✅ Turn on. Then the rule acts on those, and every 15 minutes on
+torrents that come to match, and says what it did in the chat that added it.
+`/rules` lists the rules. Tap one to see what it would do now, to pause it, to
+mute it, so that it only says what went wrong, or to delete it.
+
+Rules that remove torrents take care, since nobody is watching:
+
+- After it is turned on, a rule removes a torrent only once two checks in a row
+  found it, with no restart of rTorrent between them.
+- It removes at most 25 torrents a day, or as many as `max=` says. When more
+  match than are left for the day, it removes none, and tells you, with a
+  button that lists them.
+- `deldata` works as it does by hand (see
+  [Acting on whole lists](#acting-on-whole-lists)): torrents that share their
+  data with one that stays are kept, and nothing goes while the place of some
+  torrent's data is unknown.
+
+No rule touches a torrent that rTorrent is checking. Errors come and go with
+tracker outages, so to remove what a tracker deleted, use `is:unregistered`,
+not `is:error`.
+
 ## Acting on whole lists
 
 A list of two or more torrents ends with ☰ All, which starts, stops, verifies,
-labels, or removes every torrent the list shows, with or without their data.
+labels, announces, or removes every torrent the list shows, with or without
+their data.
 Each asks first, naming the torrents and how many there are. It then acts only
 on the torrents the list showed when ☰ was tapped that it still shows: a
 torrent that joined the list meanwhile is never touched, and the outcome says
@@ -365,14 +487,29 @@ passkey, a banned client, or maintenance. Only private torrents count: public
 torrents often list trackers that refuse every torrent they were not told
 about, and find peers elsewhere. So do only torrents with one tracker: a
 torrent's error is what its last tracker to answer said, and one tracker's
-refusal says nothing about the others. The errors list and error notifications have
-a 🧹 button that lists unregistered torrents, digests count them, and their
-cards say so.
+refusal says nothing about the others. The errors list and error notifications
+have a 🧹 button that lists unregistered torrents, digests count them, and
+their cards say so. A [rule](#rules) can remove them for you.
+
+## Leftovers
+
+`del` leaves data on disk, and so do other programs. `/leftovers` looks inside
+`-data-root`, in the folders where torrents keep their data, and lists the
+files and folders there that no torrent uses, the largest first. It deletes
+nothing: what it finds may be yours, or another program's.
+
+It leaves out hidden files, what a NAS keeps for itself (such as `@eaDir` and
+`#recycle`), rTorrent's session, symbolic links, empty folders, and hard links
+to a torrent's file beside it. It says what it could not tell: when rTorrent
+has not said where some torrents' data is, and which folders hold torrents'
+files right beside others, since there it cannot know whose a file is. On a
+large library this can take minutes; the bot goes on answering meanwhile.
 
 ## Find and watch
 
 With an indexer configured, `/find QUERY` searches it and shows the eight
-results with the most seeders as buttons; tap one to add it. The indexer is any
+results with the most seeders as buttons; tap one to add it, with the label and
+directory given as `l=LABEL` and `d=DIR`. The indexer is any
 Torznab endpoint, such as one Prowlarr indexer
 (`http://prowlarr:9696/1/api`) or all of Jackett's
 (`http://jackett:9117/api/v2.0/indexers/all/results/torznab/api`), with its API
@@ -380,11 +517,27 @@ key in `RT_INDEXER_KEY`. Magnet links go to rTorrent directly; the bot
 downloads `.torrent` files from the indexer itself, so the key never reaches
 rTorrent. Adds are confirmed as with `add`.
 
-`/watch add NAME QUERY [l=LABEL] [d=DIR]` adds new releases for a search as
-they appear, checking every `-feed-interval`. Releases already there when the
-rule is made are skipped, at most five are added per check, and each is
-announced in the chat that made the rule. `/watch` lists the rules and
-`/watch del NAME` removes one.
+`/watch add NAME QUERY` adds new releases for a search as they appear, checking
+every `-feed-interval`. Releases already there when the rule is made are
+skipped, at most five are added per check, and each is announced in the chat
+that made the rule. After the query can come:
+
+- `not=cam|telesync`: words, separated by `|`, that a release's title must not
+  have
+- `min=1G`, `max=8G`: its size, when the indexer gives it
+- `seeds=5`: how many seeders it must have, at least
+- `l=LABEL`, `d=DIR`: the label and directory it gets
+- `once`, last: stop watching once a release was added
+
+```
+/watch add show some show s03 1080p not=hdr|dv max=4G seeds=3 l=tv
+/watch add film some film 2026 2160p l=movies once
+```
+
+A release that cannot be added, as while its tracker is down, is tried again at
+the next checks, after newer ones, and given up after eight, which the bot
+tells you. While rTorrent does not answer, releases wait for it. `/watch` lists
+the rules and `/watch del NAME` removes one.
 
 ## Speed limits
 
@@ -462,6 +615,10 @@ and message wait an hour, then come together unless they have cleared, and
 the wait doubles, up to a day, while they keep coming. So a tracker that
 fails for every torrent makes one message, not one per torrent.
 
+What the bot says on its own, such as notifications and what rules and watch
+rules did, waits while Telegram cannot be reached: it is sent, in order, once
+Telegram answers again, up to a day later, even if the bot restarts meanwhile.
+
 The bot checks rTorrent itself every `-watch-interval`, so nothing needs to be
 added to `rtorrent.rc`. Torrents that finish while the bot is offline are
 announced when it starts again. Subscriptions are kept in the `-state` file. A
@@ -510,6 +667,29 @@ offline comes as soon as it is back, once, and in a group it goes to the topic
 `/digest` was sent from. A digest Telegram refuses, as when the bot lacks the
 right to post in a group, is not retried; the next one covers its time too.
 
+## Traffic
+
+`/traffic` shows what torrents uploaded and downloaded on each of the last seven
+days, `/traffic 30` on each of the last thirty, and what each month came to:
+
+```
+📈 Traffic, counted since 1 Oct 2026
+Sun 4 Oct ▓▓▓▓▓░░░░░ ↑ 3.0 GiB ↓ 0 B
+Sat 3 Oct: not counted
+Fri 2 Oct ▓▓▓▓▓▓▓▓▓▓ ↑ 4.0 GiB ↓ 2.0 GiB
+Thu 1 Oct ▓▓░░░░░░░░ ↑ 1.0 GiB ↓ 0 B
+
+In these 3 days: ↑ 8.0 GiB ↓ 2.0 GiB
+A day: ↑ 2.7 GiB ↓ 682.7 MiB
+
+October 2026: ↑ 8.0 GiB ↓ 2.0 GiB
+```
+
+It counts torrent data, as digests do, with or without a digest, and remembers
+400 days. A day on which the bot did not run is shown as not counted: what was
+transferred then is part of the day it ran again, as long as rTorrent kept the
+same torrents meanwhile.
+
 ## Deleting data
 
 `deldata HASH` asks for confirmation with buttons, and `deldata HASH confirm`
@@ -523,7 +703,17 @@ and only then deletes the torrent's own files, as removing a whole list does
 (see [Acting on whole lists](#acting-on-whole-lists)), and says what it kept
 and why.
 
-## Upgrading to v3
+## Upgrading
+
+### Upgrading to 3.3.0
+
+- `/search` reads what has a `:`, `<`, `>`, or `=` in it as a term, and `-`
+  before a word as not. Put it in quotes to look for it in names.
+- `RT_` variables now set every setting, not just the five they did. One set
+  for something else, such as `RT_STATE`, takes effect.
+- In a private chat, a message that starts with a link adds it.
+
+### Upgrading to v3
 
 - Install from `github.com/pyed/rtelegram/v3`.
 - `-completed-torrents-logfile` and `-notify-chat-id` are gone. Send

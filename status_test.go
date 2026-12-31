@@ -15,7 +15,8 @@ func statusTorrents() rtapi.Torrents {
 	return rtapi.Torrents{
 		{Name: "getting", Hash: hash("A"), State: rtapi.Leeching, DownRate: 2 << 20},
 		{Name: "giving", Hash: hash("B"), State: rtapi.Seeding, UpRate: 1 << 20},
-		{Name: "resting", Hash: hash("C"), State: rtapi.Seeding},
+		// It has all of the files it is to have.
+		{Name: "resting", Hash: hash("C"), State: rtapi.Leeching, Partial: true},
 		{Name: "broken", Hash: hash("D"), State: rtapi.Error, Message: "Tracker: [Timeout was reached]"},
 	}
 }
@@ -55,6 +56,11 @@ func TestStatusIsPinnedAndKeptUpToDate(t *testing.T) {
 		"Updated 14:05"
 	if sent.text != want || strings.Join(buttonTexts(sent.buttons), ",") != "🔄 Refresh=sr" {
 		t.Fatalf("status = %q %v, want %q", sent.text, buttonTexts(sent.buttons), want)
+	}
+	for _, fields := range rtorrentFake.called("d.multicall2") {
+		if text := strings.Join(fields, " "); strings.Contains(text, "d.directory=") {
+			t.Errorf("listed %s, want a brief list", text)
+		}
 	}
 	if strings.Join(telegramFake.pins, ",") != "pin 111 1 quietly" || statusOf(t, app) != (statusMessage{Message: sent.messageID}) {
 		t.Fatalf("pins = %q, status %+v", telegramFake.pins, statusOf(t, app))

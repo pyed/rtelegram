@@ -38,40 +38,64 @@ func (a *application) receiveTorrent(ctx context.Context, chatID int64, message 
 	}
 	directory, label := processOptions(caption)
 	if directory, err = a.downloadDirectory(ctx, directory); err != nil {
-		a.send(ctx, chatID, "receiver: "+err.Error())
+		a.send(ctx, chatID, "receiver: "+plainError(err))
 		return
 	}
 	options := rtapi.DotTorrentWithOptions{Name: document.FileName, Dir: directory, Label: encodeLabel(label)}
-	if failure := a.addData(ctx, chatID, "receiver", document.FileName, data, options); failure != "" {
-		a.send(ctx, chatID, failure)
+	if err := a.addData(ctx, chatID, "receiver", document.FileName, data, options); err != nil {
+		a.addFailed(ctx, chatID, "receiver", err)
 	}
 }
 
 // addData loads a .torrent file's bytes into rTorrent, then confirms in the
-// background that the torrent appeared. It returns a reply for failures before
-// loading, prefixed with label, or "" once loading has begun.
-func (a *application) addData(ctx context.Context, chatID int64, label, name string, data []byte, options rtapi.DotTorrentWithOptions) string {
+// background that the torrent appeared, with replies that begin with label. It
+// returns an error, and reports nothing, when rTorrent did not take the file.
+func (a *application) addData(ctx context.Context, chatID int64, label, name string, data []byte, options rtapi.DotTorrentWithOptions) error {
 	hash, err := torrentInfoHash(data)
 	if err != nil {
-		return fmt.Sprintf("%s: %s is not a valid torrent file: %s", label, name, err)
+		return fmt.Errorf("%s is not a valid torrent file: %w", name, err)
 	}
 	before, err := a.loadedHashes(ctx)
 	if err != nil {
-		return label + ": " + err.Error()
+		return err
 	}
 	if before[hash] {
-		return label + ": " + name + " is already loaded"
+		return alreadyLoaded{name}
 	}
 	options.Stopped = a.addStopped
-	if err := a.rtorrent.DownloadRawContext(ctx, data, &options); err != nil {
-		clean := redact(a.token, err.Error())
-		a.logger.Printf("%s: %s", label, clean)
-		return label + ": " + clean
+	if err := a.loadData(ctx, data, &options); err != nil {
+		return err
 	}
 	a.launch(ctx, func(confirmCtx context.Context) {
 		a.confirmAdded(confirmCtx, chatID, label, name, hash, before)
 	})
-	return ""
+	return nil
+}
+
+// requestLimit is the largest request rTorrent is asked to take, enough for
+// a .torrent file of maxTorrentFileSize, which grows by a third on its way.
+const requestLimit = 32 << 20
+
+// loadData hands rTorrent a .torrent file's bytes. By default rTorrent takes
+// requests of 512 KiB, which a .torrent file over some 380 KB, as of a
+// torrent with many small pieces, exceeds; it is asked to take more then.
+func (a *application) loadData(ctx context.Context, data []byte, options *rtapi.DotTorrentWithOptions) error {
+	err := a.rtorrent.DownloadRawContext(ctx, data, options)
+	if !errors.Is(err, rtapi.ErrRequestTooLarge) {
+		return err
+	}
+	a.logger.Printf("[INFO] A .torrent file of %s is more than rTorrent takes, so its limit is raised to %s until it restarts (network.xmlrpc.size_limit.set in rtorrent.rc raises it for good)",
+		formatBytes(uint64(len(data))), formatBytes(requestLimit))
+	if limitErr := a.rtorrent.SetRequestLimitContext(ctx, requestLimit); limitErr != nil {
+		a.logger.Printf("[ERROR] Raising rTorrent's request limit: %s", limitErr)
+	} else {
+		err = a.rtorrent.DownloadRawContext(ctx, data, options)
+	}
+	if errors.Is(err, rtapi.ErrRequestTooLarge) {
+		return fmt.Errorf("the file, %s, is larger than this rTorrent accepts; before version 0.10 it takes some 1.5 MB. "+
+			"Add the torrent's link instead, or put the file in rTorrent's watch directory", formatBytes(uint64(len(data))))
+	}
+	return err
 }
 
 // torrentInfoHash returns the upper-case hex SHA-1 of a .torrent file's info
@@ -149,35 +173,61 @@ func bencodeEnd(data []byte, i, depth int) (int, error) {
 	return 0, fmt.Errorf("unexpected byte %q", data[i])
 }
 
+// downloadTelegramFile fetches a file sent to the bot, trying again after
+// failures that a moment may cure.
 func (a *application) downloadTelegramFile(ctx context.Context, fileID string) ([]byte, error) {
-	file, err := a.bot.GetFile(ctx, &telegram.GetFileParams{FileID: fileID})
-	if err != nil {
-		return nil, fmt.Errorf("get Telegram file: %s", redact(a.token, err.Error()))
+	var file *models.File
+	if err := a.retryTelegram(ctx, func() (err error) {
+		file, err = a.bot.GetFile(ctx, &telegram.GetFileParams{FileID: fileID})
+		return err
+	}); err != nil {
+		return nil, fmt.Errorf("get Telegram file: %w", a.redactError(err))
 	}
 	if file.FileSize > maxTorrentFileSize {
 		return nil, fmt.Errorf("torrent file exceeds the %s limit", formatBytes(maxTorrentFileSize))
 	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, a.bot.FileDownloadLink(file), nil)
-	if err != nil {
-		return nil, errors.New("create Telegram file request")
-	}
-	response, err := a.httpClient.Do(request)
-	if err != nil {
-		return nil, fmt.Errorf("download Telegram file: %s", redact(a.token, err.Error()))
-	}
-	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("download Telegram file: Telegram returned %s", response.Status)
-	}
-	data, err := io.ReadAll(io.LimitReader(response.Body, maxTorrentFileSize+1))
-	if err != nil {
-		return nil, errors.New("read Telegram file response")
+	var data []byte
+	if err := a.retryTelegram(ctx, func() (err error) {
+		data, err = a.fetch(ctx, a.bot.FileDownloadLink(file), maxTorrentFileSize+1)
+		return err
+	}); err != nil {
+		return nil, fmt.Errorf("download Telegram file: %w", a.redactError(err))
 	}
 	if len(data) > maxTorrentFileSize {
 		return nil, fmt.Errorf("torrent file exceeds the %s limit", formatBytes(maxTorrentFileSize))
 	}
 	if len(data) == 0 {
 		return nil, errors.New("telegram returned an empty torrent file")
+	}
+	return data, nil
+}
+
+// passingError is a failure that a moment may cure.
+type passingError struct{ error }
+
+func (e passingError) Unwrap() error { return e.error }
+
+// fetch returns what is at address, up to limit bytes of it.
+func (a *application) fetch(ctx context.Context, address string, limit int64) ([]byte, error) {
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, address, nil)
+	if err != nil {
+		return nil, errors.New("malformed address")
+	}
+	response, err := a.httpClient.Do(request)
+	if err != nil {
+		return nil, err
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		err := fmt.Errorf("the server answered %s", response.Status)
+		if response.StatusCode >= http.StatusInternalServerError {
+			return nil, passingError{err}
+		}
+		return nil, err
+	}
+	data, err := io.ReadAll(io.LimitReader(response.Body, limit))
+	if err != nil {
+		return nil, passingError{err}
 	}
 	return data, nil
 }
@@ -224,16 +274,7 @@ func confineDirectory(root, requested string) (string, error) {
 // slash and the label otherwise. Two or more other words are a note, and are
 // ignored rather than becoming a label.
 func processOptions(caption string) (directory, label string) {
-	var words []string
-	for _, field := range strings.Fields(caption) {
-		if value, ok := strings.CutPrefix(field, "d="); ok {
-			directory = value
-		} else if value, ok := strings.CutPrefix(field, "l="); ok {
-			label = value
-		} else {
-			words = append(words, field)
-		}
-	}
+	words, directory, label := addOptions([]string{caption})
 	if len(words) == 1 {
 		switch {
 		case strings.ContainsAny(words[0], `/\`):

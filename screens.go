@@ -19,10 +19,15 @@ import (
 // shows, keyed by chat and message, so a button press can redraw it in place.
 
 const (
-	listPageSize   = 10
-	maxScreens     = 500
-	maxButtonRunes = 40
-	maxToastLength = 200 // as telegramLength measures
+	listPageSize = 10
+	// maxPageText is how long a page may be, which leaves room in a message
+	// for the page number under it.
+	maxPageText = maxTelegramMessage - 100
+	maxScreens  = 500
+	// maxSavedScreens is how many lists and cards still work after a restart.
+	maxSavedScreens = 100
+	maxButtonRunes  = 40
+	maxToastLength  = 200 // as telegramLength measures
 )
 
 type screenKey struct {
@@ -32,24 +37,115 @@ type screenKey struct {
 
 // A screen is a paged torrent list or a torrent card.
 type screen struct {
-	list    *listSpec      // a paged list
-	page    int            // the list page shown
-	hash    string         // the torrent a card shows
-	confirm string         // "del" or "deldata" while a card asks for confirmation, "label" while it picks a label
-	parent  *screen        // the list page a card was opened from
-	notify  bool           // the /notify settings
-	files   string         // the torrent whose files are shown
-	filter  string         // the words the files shown contain
-	file    int            // the file whose card is shown, plus one; 0 for the list
-	limits  bool           // the /limit presets
-	results []searchResult // /find results
-	labels  []string       // the labels /labels has buttons for; "" is no label
-	picks   []string       // the labels a label picker offers
-	bulk    *bulkAction    // a list's bulk actions
-	status  bool           // a chat's status message
-	// cleanup marks a notification with a button that lists the
-	// unregistered torrents.
-	cleanup bool
+	list    *listSpec                   // a paged list
+	page    int                         // the list page shown
+	hash    string                      // the torrent a card shows
+	confirm string                      // "del" or "deldata" while a card asks for confirmation, "label" while it picks a label
+	parent  *screen                     // the list page a card was opened from
+	files   string                      // the torrent whose files are shown
+	filter  string                      // the words the files shown contain
+	file    int                         // the file whose card is shown, plus one; 0 for the list
+	results []searchResult              // /find results
+	addTo   rtapi.DotTorrentWithOptions // where a result goes when it is added
+	labels  []string                    // the labels /labels has buttons for; "" is no label
+	// trackers are the hosts /trackers has buttons for.
+	trackers []string
+	picks    []string    // the labels a label picker offers
+	bulk     *bulkAction // a list's bulk actions
+	rules    []string    // the names of the rules /rules has buttons for
+	rule     string      // the rule whose card is shown, by name
+	draft    *ruleDraft  // a rule that is to be turned on or not
+}
+
+// A savedScreen is a list, or a torrent's card, as the state file keeps it.
+type savedScreen struct {
+	Chat    int64 `json:"chat"`
+	Message int   `json:"message"`
+	// Hash is the torrent whose card is shown, if any, and the rest the list
+	// and its page, or those the card was opened from.
+	Hash  string `json:"hash,omitempty"`
+	Kind  string `json:"kind,omitempty"`
+	Query string `json:"query,omitempty"`
+	Count int    `json:"count,omitempty"`
+	Page  int    `json:"page,omitempty"`
+}
+
+// saved returns what the state file keeps of a screen: a list and its page, or
+// a card and the list it was opened from. A question a screen asks, such as
+// whether to delete data, is not kept, so nothing it asked can be confirmed
+// after a restart; its Cancel button works. Other screens are not kept at all.
+func (scr *screen) saved(key screenKey) (savedScreen, bool) {
+	list, page := scr.list, scr.page
+	switch {
+	case scr.bulk != nil:
+		list, page = &scr.bulk.spec, scr.bulk.page
+	case scr.parent != nil:
+		list, page = scr.parent.list, scr.parent.page
+	}
+	saved := savedScreen{Chat: key.chatID, Message: key.messageID, Hash: scr.hash}
+	if list != nil {
+		saved.Kind, saved.Query, saved.Count, saved.Page = list.kind, list.query, list.count, page
+	}
+	return saved, list != nil || scr.hash != ""
+}
+
+// screen returns the screen saved was made of, or nil for one this version
+// does not know.
+func (saved savedScreen) screen() *screen {
+	var list *screen
+	if _, ok := listKinds[saved.Kind]; ok {
+		list = &screen{list: &listSpec{kind: saved.Kind, query: saved.Query, count: saved.Count}, page: saved.Page}
+	}
+	if saved.Hash == "" {
+		return list
+	}
+	return &screen{hash: saved.Hash, parent: list}
+}
+
+// remember notes what a message shows, so that its buttons work. Lists and
+// cards work after a restart, too: they are noted in the state, which is saved
+// with whatever else changes it next, rather than at each tap.
+func (a *application) remember(key screenKey, scr *screen) {
+	a.screens.put(key, scr)
+	a.saveScreen(key, scr)
+}
+
+// forget lets a message's buttons expire.
+func (a *application) forget(key screenKey) {
+	a.screens.forget(key)
+	a.saveScreen(key, nil)
+}
+
+// saveScreen notes in the state what a message shows, or, for nil, that it
+// shows nothing worth keeping.
+func (a *application) saveScreen(key screenKey, scr *screen) {
+	a.state.change(func(data *stateData) {
+		data.Screens = slices.DeleteFunc(data.Screens, func(saved savedScreen) bool {
+			return saved.Chat == key.chatID && saved.Message == key.messageID
+		})
+		if scr == nil {
+			return
+		}
+		if saved, ok := scr.saved(key); ok {
+			data.Screens = append(data.Screens, saved)
+			data.Screens = slices.Delete(data.Screens, 0, max(len(data.Screens)-maxSavedScreens, 0))
+		}
+	})
+}
+
+// screenAt returns what a message shows, or nil when that is forgotten.
+func (a *application) screenAt(key screenKey) *screen {
+	scr := a.screens.get(key)
+	if scr == nil {
+		a.state.read(func(data *stateData) {
+			for _, saved := range data.Screens {
+				if saved.Chat == key.chatID && saved.Message == key.messageID {
+					scr = saved.screen()
+				}
+			}
+		})
+	}
+	return scr
 }
 
 // screenStore remembers the most recent screens, forgetting the oldest
@@ -92,7 +188,7 @@ func (s *screenStore) forget(key screenKey) {
 // listSpec says which torrents a list shows.
 type listSpec struct {
 	kind  string // a key of listKinds
-	query string // list's tracker filter or search's name filter, lowercase
+	query string // list's tracker filter, in lower case, or search's filter
 	count int    // how many torrents latest shows
 }
 
@@ -101,31 +197,36 @@ type listKind struct {
 	empty  string // the reply when no torrents match
 	render func(rtapi.Torrents, map[string]string) string
 	keep   func(torrent *rtapi.Torrent, query string) bool // nil for latest
+	// full lists need what brief ones leave out, such as labels.
+	full bool
 }
 
 func stateIs(state string) func(*rtapi.Torrent, string) bool {
-	return func(torrent *rtapi.Torrent, _ string) bool { return torrent.State == state }
+	return func(torrent *rtapi.Torrent, _ string) bool { return stateOf(torrent) == state }
 }
 
 var listKinds = map[string]listKind{
-	"list": {"list", "list: No torrents", renderTorrentListWithPrefixes, func(torrent *rtapi.Torrent, query string) bool {
+	"list": {label: "list", empty: "list: No torrents", render: renderTorrentListWithPrefixes, keep: func(torrent *rtapi.Torrent, query string) bool {
 		return query == "" || strings.Contains(strings.ToLower(trackerHost(torrent.Tracker)), query)
 	}},
-	"down":     {"down", "No downloads", renderTorrentListWithPrefixes, stateIs(rtapi.Leeching)},
-	"seeding":  {"seeding", "No torrents seeding", renderTorrentListWithPrefixes, stateIs(rtapi.Seeding)},
-	"checking": {"checking", "No torrents checking", renderTorrentListWithPrefixes, stateIs(rtapi.Hashing)},
-	"paused":   {"paused", "No paused torrents", renderTorrentDetailsWithPrefixes, stateIs(rtapi.Stopped)},
-	"errors":   {"errors", "No errors", renderTorrentErrors, stateIs(rtapi.Error)},
-	"search": {"search", "No matches", renderTorrentListWithPrefixes, func(torrent *rtapi.Torrent, query string) bool {
-		return strings.Contains(strings.ToLower(torrent.Name), query)
-	}},
-	"latest": {"latest", "latest: No torrents", renderTorrentListWithPrefixes, nil},
+	"down":     {label: "down", empty: "No downloads", render: renderDownloads, keep: stateIs(rtapi.Leeching)},
+	"seeding":  {label: "seeding", empty: "No torrents seeding", render: renderTorrentListWithPrefixes, keep: stateIs(rtapi.Seeding)},
+	"checking": {label: "checking", empty: "No torrents checking", render: renderTorrentListWithPrefixes, keep: stateIs(rtapi.Hashing)},
+	"paused":   {label: "paused", empty: "No paused torrents", render: renderTorrentDetailsWithPrefixes, keep: stateIs(rtapi.Stopped)},
+	"errors":   {label: "errors", empty: "No errors", render: renderTorrentErrors, keep: stateIs(rtapi.Error)},
+	// A search's query is a filter, which listTorrents applies.
+	"search": {label: "search", empty: "No matches", render: renderTorrentListWithPrefixes},
+	"latest": {label: "latest", empty: "latest: No torrents", render: renderTorrentListWithPrefixes, full: true},
 	// A label list's query is the label, as it is; "" lists torrents
 	// without a label.
-	"label": {"labels", "No torrent has this label", renderTorrentListWithPrefixes, func(torrent *rtapi.Torrent, query string) bool {
+	"label": {label: "labels", empty: "No torrent has this label", render: renderTorrentListWithPrefixes, full: true, keep: func(torrent *rtapi.Torrent, query string) bool {
 		return strings.EqualFold(labelOf(torrent), query)
 	}},
-	"unregistered": {"unregistered", "No unregistered torrents", renderTorrentErrors, func(torrent *rtapi.Torrent, _ string) bool {
+	// A tracker list's query is the tracker's host, as trackerHost names it.
+	"tracker": {label: "trackers", empty: "No torrent has this tracker", render: renderTorrentListWithPrefixes, keep: func(torrent *rtapi.Torrent, query string) bool {
+		return trackerHost(torrent.Tracker) == query
+	}},
+	"unregistered": {label: "unregistered", empty: "No unregistered torrents", render: renderTorrentErrors, keep: func(torrent *rtapi.Torrent, _ string) bool {
 		return unregistered(torrent)
 	}},
 }
@@ -149,13 +250,16 @@ func renderTorrentErrors(torrents rtapi.Torrents, prefixes map[string]string) st
 // listTorrents returns the torrents spec selects, with the hash prefixes of
 // every loaded torrent so references stay unique.
 func (a *application) listTorrents(ctx context.Context, chatID int64, spec listSpec) (rtapi.Torrents, map[string]string, error) {
-	torrents, err := a.torrents(ctx, chatID)
+	kind := listKinds[spec.kind]
+	if spec.kind == "search" {
+		return a.searchTorrents(ctx, chatID, spec.query)
+	}
+	torrents, err := a.torrents(ctx, chatID, kind.full)
 	if err != nil {
 		return nil, nil, err
 	}
 	prefixes := hashPrefixes(torrents)
-	kind := listKinds[spec.kind]
-	if spec.kind == "list" && spec.query != "" {
+	if spec.kind == "list" && spec.query != "" || spec.kind == "tracker" {
 		if err := a.rtorrent.TrackersContext(ctx, torrents); err != nil {
 			return nil, nil, err
 		}
@@ -166,6 +270,24 @@ func (a *application) listTorrents(ctx context.Context, chatID int64, spec listS
 		return torrents[:min(spec.count, len(torrents))], prefixes, nil
 	}
 	return filterTorrents(torrents, func(torrent *rtapi.Torrent) bool { return kind.keep(torrent, spec.query) }), prefixes, nil
+}
+
+// searchTorrents returns the torrents a filter chooses, as listTorrents does.
+func (a *application) searchTorrents(ctx context.Context, chatID int64, query string) (rtapi.Torrents, map[string]string, error) {
+	filter, err := parseFilter(query)
+	if err != nil {
+		return nil, nil, err
+	}
+	torrents, err := a.torrents(ctx, chatID, filter.full)
+	if err != nil {
+		return nil, nil, err
+	}
+	if filter.trackers {
+		if err := a.rtorrent.TrackersContext(ctx, torrents); err != nil {
+			return nil, nil, err
+		}
+	}
+	return filter.apply(torrents, a.clock()), hashPrefixes(torrents), nil
 }
 
 func button(text, data string) models.InlineKeyboardButton {
@@ -187,6 +309,9 @@ func (a *application) renderList(spec listSpec, torrents rtapi.Torrents, prefixe
 	page = min(max(page, 0), pages-1)
 	shown := torrents[page*listPageSize : min(len(torrents), (page+1)*listPageSize)]
 	text := listKinds[spec.kind].render(shown, prefixes)
+	if telegramLength(text) > maxPageText {
+		text = listKinds[spec.kind].render(cutLong(shown), prefixes)
+	}
 	var rows [][]models.InlineKeyboardButton
 	for _, torrent := range shown {
 		rows = append(rows, []models.InlineKeyboardButton{button(buttonName(torrent.Name), "t:"+torrent.Hash)})
@@ -226,7 +351,7 @@ func (a *application) showList(ctx context.Context, chatID int64, spec listSpec)
 	kind := listKinds[spec.kind]
 	torrents, prefixes, err := a.listTorrents(ctx, chatID, spec)
 	if err != nil {
-		a.send(ctx, chatID, kind.label+": "+err.Error())
+		a.send(ctx, chatID, kind.label+": "+plainError(err))
 		return
 	}
 	if len(torrents) == 0 {
@@ -267,8 +392,12 @@ func (a *application) renderCard(torrent *rtapi.Torrent, scr *screen) (string, *
 	if scr.parent != nil && scr.parent.list != nil {
 		last = append(last, button("« Back", "back"))
 	}
+	second := []models.InlineKeyboardButton{button("🏷 Label", "a:label")}
+	if torrent.State != rtapi.Stopped && torrent.State != rtapi.Complete {
+		second = append(second, button("📣 Announce", "a:announce")) // stopped torrents do not
+	}
 	return formatTorrentInfo(torrent), &models.InlineKeyboardMarkup{InlineKeyboard: [][]models.InlineKeyboardButton{
-		{toggle, button("🔍 Check", "a:check"), button("🏷 Label", "a:label")}, removals, last,
+		{toggle, button("🔍 Check", "a:check")}, second, removals, last,
 	}}
 }
 
@@ -307,16 +436,18 @@ func (a *application) postScreen(ctx context.Context, chatID int64, text string,
 	}
 	key := screenKey{chatID, message.ID}
 	if scr != nil {
-		a.screens.put(key, scr)
+		a.remember(key, scr)
 	}
 	return key, nil
 }
 
 // statelessVerbs are the buttons that carry all they need, as notifications'
 // do, and so work on messages the bot does not remember: after it restarts,
-// or once newer screens have pushed them out. "t:HASH" opens a torrent's card
-// and "un" lists the unregistered torrents.
-var statelessVerbs = map[string]*screen{"t": {}, "un": {cleanup: true}}
+// or once newer screens have pushed them out. "t:HASH" opens a torrent's card,
+// "un" lists the unregistered torrents, "rs:NAME" lists those a rule matches,
+// "nt" changes the chat's notifications, "lm" the speed limits, and "sr"
+// brings a status message up to date.
+var statelessVerbs = map[string]bool{"t": true, "un": true, "rs": true, "nt": true, "lm": true, "sr": true}
 
 // editScreen replaces a screen's text and buttons; nil keyboard removes them.
 func (a *application) editScreen(ctx context.Context, key screenKey, text string, keyboard *models.InlineKeyboardMarkup) error {
@@ -348,11 +479,13 @@ func (a *application) editScreen(ctx context.Context, key screenKey, text string
 // and every press is answered so the client stops its spinner.
 func (a *application) handleCallback(ctx context.Context, query *models.CallbackQuery) {
 	text, alert := a.pressButton(ctx, query)
-	if telegramLength(text) > maxToastLength {
-		text = telegramPrefix(text, maxToastLength-1) + "…"
-	}
+	a.answer(ctx, query, text, alert)
+}
+
+// answer answers a button press with text, in an alert or a toast.
+func (a *application) answer(ctx context.Context, query *models.CallbackQuery, text string, alert bool) {
 	if _, err := a.bot.AnswerCallbackQuery(ctx, &telegram.AnswerCallbackQueryParams{
-		CallbackQueryID: query.ID, Text: text, ShowAlert: alert,
+		CallbackQueryID: query.ID, Text: cutText(text, maxToastLength), ShowAlert: alert,
 	}); err != nil {
 		a.logger.Printf("[ERROR] Answer button: %s", redact(a.token, err.Error()))
 	}
@@ -371,9 +504,9 @@ func (a *application) pressButton(ctx context.Context, query *models.CallbackQue
 	}
 	key := screenKey{message.Chat.ID, message.ID}
 	verb, arg, _ := strings.Cut(query.Data, ":")
-	scr := a.screens.get(key)
-	if stateless, ok := statelessVerbs[verb]; scr == nil && ok {
-		scr = stateless
+	scr := a.screenAt(key)
+	if scr == nil && statelessVerbs[verb] {
+		scr = &screen{}
 	}
 	if scr == nil {
 		return "These buttons have expired. Run the command again.", true
@@ -398,7 +531,7 @@ func (a *application) pressButton(ctx context.Context, query *models.CallbackQue
 		}
 		torrents, prefixes, err := a.listTorrents(ctx, key.chatID, *scr.list)
 		if err != nil {
-			return err.Error(), true
+			return plainError(err), true
 		}
 		a.send(ctx, key.chatID, listKinds[scr.list.kind].render(torrents, prefixes))
 		return "", false
@@ -406,6 +539,9 @@ func (a *application) pressButton(ctx context.Context, query *models.CallbackQue
 		parent := *scr
 		return a.redrawCard(ctx, key, &screen{hash: arg, parent: &parent}, "")
 	case "back":
+		if scr.list != nil { // which a restart left of the question asked about it
+			return a.redrawList(ctx, key, *scr.list, scr.page, "")
+		}
 		if scr.bulk != nil {
 			return a.redrawList(ctx, key, scr.bulk.spec, scr.bulk.page, "")
 		}
@@ -448,9 +584,6 @@ func (a *application) pressButton(ctx context.Context, query *models.CallbackQue
 		}
 		return a.pressGet(ctx, key, scr, arg)
 	case "lm":
-		if !scr.limits {
-			break
-		}
 		return a.pressLimit(ctx, key, arg)
 	case "fd":
 		if scr.results == nil {
@@ -476,24 +609,24 @@ func (a *application) pressButton(ctx context.Context, query *models.CallbackQue
 		if scr.labels == nil {
 			break
 		}
-		return a.pressLabels(ctx, key, scr, arg)
-	case "sr":
-		if !scr.status {
+		return a.pressGroup(ctx, key, "label", scr.labels, arg)
+	case "to":
+		if scr.trackers == nil {
 			break
 		}
+		return a.pressGroup(ctx, key, "tracker", scr.trackers, arg)
+	case "ru":
+		return a.pressRules(ctx, key, scr, arg)
+	case "rs":
+		return a.showMatches(ctx, key.chatID, arg)
+	case "sr":
 		return a.pressStatus(ctx, key)
 	case "un":
-		if !scr.cleanup && (scr.list == nil || scr.list.kind != "errors") {
-			break
-		}
 		a.unregisteredList(ctx, key.chatID)
 		return "", false
 	case "a":
 		return a.cardAction(ctx, key, scr, arg)
 	case "nt":
-		if !scr.notify {
-			break
-		}
 		return a.pressNotify(ctx, key, arg)
 	case "y":
 		return a.confirmRemoval(ctx, key, scr, arg)
@@ -513,7 +646,7 @@ func (a *application) cardAction(ctx context.Context, key screenKey, scr *screen
 	if action == "label" {
 		all, err := a.rtorrent.ListContext(ctx, rtapi.ListOptions{})
 		if err != nil {
-			return err.Error(), true
+			return plainError(err), true
 		}
 		next := *scr
 		next.confirm, next.picks = "label", labelChoices(all)
@@ -524,7 +657,7 @@ func (a *application) cardAction(ctx context.Context, key screenKey, scr *screen
 		return a.redrawCard(ctx, key, scr, "") // says it is gone
 	}
 	if err != nil {
-		return err.Error(), true
+		return plainError(err), true
 	}
 	var toast string
 	switch action {
@@ -534,13 +667,15 @@ func (a *application) cardAction(ctx context.Context, key screenKey, scr *screen
 		err, toast = a.rtorrent.StopContext(ctx, torrent), "Stopped"
 	case "check":
 		err, toast = a.rtorrent.CheckContext(ctx, torrent), "Checking"
+	case "announce":
+		err, toast = a.rtorrent.AnnounceContext(ctx, torrent), "Announced"
 	case "refresh":
 		toast = "Updated"
 	default:
 		return "This button no longer applies.", true
 	}
 	if err != nil {
-		return action + ": " + err.Error(), true
+		return action + ": " + plainError(err), true
 	}
 	return a.redrawCard(ctx, key, scr, toast)
 }
@@ -554,14 +689,14 @@ func (a *application) confirmRemoval(ctx context.Context, key screenKey, scr *sc
 	case "del":
 		torrent, err := a.rtorrent.GetTorrentContext(ctx, scr.hash)
 		if err != nil {
-			return err.Error(), true
+			return plainError(err), true
 		}
 		if err := a.rtorrent.DeleteMetadataContext(ctx, torrent); err != nil {
-			return "Remove: " + err.Error(), true
+			return "Remove: " + plainError(err), true
 		}
 		done = "Removed: " + torrent.Name
 	case "deldata":
-		message, ok := a.deleteWithData(ctx, key.chatID, scr.hash)
+		message, ok := a.deleteWithData(ctx, scr.hash)
 		if !ok {
 			next := *scr
 			next.confirm = ""
@@ -575,7 +710,7 @@ func (a *application) confirmRemoval(ctx context.Context, key screenKey, scr *sc
 	if scr.parent != nil && scr.parent.list != nil {
 		return a.redrawList(ctx, key, *scr.parent.list, scr.parent.page, done)
 	}
-	a.screens.forget(key)
+	a.forget(key)
 	a.editScreen(ctx, key, done, nil) // logs its own failure
 	return done, false
 }
@@ -584,7 +719,7 @@ func (a *application) confirmRemoval(ctx context.Context, key screenKey, scr *sc
 func (a *application) redrawList(ctx context.Context, key screenKey, spec listSpec, page int, toast string) (string, bool) {
 	torrents, prefixes, err := a.listTorrents(ctx, key.chatID, spec)
 	if err != nil {
-		return err.Error(), true
+		return plainError(err), true
 	}
 	if len(torrents) == 0 {
 		// After a removal empties the list, say what was removed: "No
@@ -593,17 +728,17 @@ func (a *application) redrawList(ctx context.Context, key screenKey, spec listSp
 		if toast != "" {
 			text = toast
 		}
-		a.screens.forget(key)
+		a.forget(key)
 		if err := a.editScreen(ctx, key, text, nil); err != nil {
-			return err.Error(), true
+			return plainError(err), true
 		}
 		return toast, false
 	}
 	text, keyboard, page := a.renderList(spec, torrents, prefixes, page)
 	if err := a.editScreen(ctx, key, text, keyboard); err != nil {
-		return err.Error(), true
+		return plainError(err), true
 	}
-	a.screens.put(key, &screen{list: &spec, page: page})
+	a.remember(key, &screen{list: &spec, page: page})
 	return toast, false
 }
 
@@ -612,7 +747,7 @@ func (a *application) redrawCard(ctx context.Context, key screenKey, scr *screen
 	torrent, err := a.rtorrent.GetTorrentContext(ctx, scr.hash)
 	if err != nil && !errors.Is(err, rtapi.ErrNotFound) {
 		// rTorrent did not answer, or failed; the card stays as it was.
-		return err.Error(), true
+		return plainError(err), true
 	}
 	if err != nil {
 		var keyboard *models.InlineKeyboardMarkup
@@ -622,14 +757,14 @@ func (a *application) redrawCard(ctx context.Context, key screenKey, scr *screen
 		if editErr := a.editScreen(ctx, key, "This torrent is no longer loaded.", keyboard); editErr != nil {
 			return editErr.Error(), true
 		}
-		a.screens.put(key, &screen{parent: scr.parent})
-		return err.Error(), true
+		a.remember(key, &screen{parent: scr.parent})
+		return "This torrent is no longer loaded.", true
 	}
 	text, keyboard := a.renderCard(torrent, scr)
 	if err := a.editScreen(ctx, key, text, keyboard); err != nil {
-		return err.Error(), true
+		return plainError(err), true
 	}
-	a.screens.put(key, scr)
+	a.remember(key, scr)
 	return toast, false
 }
 

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -74,7 +75,7 @@ const chatQueueSize = 64
 func (a *application) dispatch(ctx context.Context, update *models.Update) {
 	chatID, from := updateOrigin(update)
 	if !a.masters.authorized(from) {
-		a.handle(ctx, update)
+		a.guard("a stranger's message", func() { a.handle(ctx, update) })
 		return
 	}
 	a.queuesMu.Lock()
@@ -103,7 +104,9 @@ func (a *application) serveChat(ctx context.Context, queue <-chan *models.Update
 			return
 		case update := <-queue:
 			if update.Message == nil {
-				a.handle(ctx, update)
+				if !a.guard("a button", func() { a.handle(ctx, update) }) && update.CallbackQuery != nil {
+					a.answer(ctx, update.CallbackQuery, "Something went wrong inside rtelegram. Its log says more.", true)
+				}
 				continue
 			}
 			handled := make(chan struct{})
@@ -119,8 +122,11 @@ func (a *application) serveChat(ctx context.Context, queue <-chan *models.Update
 					})
 				}
 			})
-			a.handle(ctx, update)
+			finished := a.guard("a message", func() { a.handle(ctx, update) })
 			close(handled)
+			if !finished {
+				a.send(ctx, update.Message.Chat.ID, "Something went wrong inside rtelegram, so this was not done, or not completely. Its log says more.")
+			}
 		}
 	}
 }
@@ -139,37 +145,6 @@ func updateOrigin(update *models.Update) (int64, *models.User) {
 		return from.ID, from
 	}
 	return 0, nil
-}
-
-func (a *application) launch(ctx context.Context, fn func(context.Context)) {
-	a.wg.Add(1)
-	go func() {
-		defer a.wg.Done()
-		fn(ctx)
-	}()
-}
-
-// clock returns the current time; tests replace it with a.now.
-func (a *application) clock() time.Time {
-	if a.now != nil {
-		return a.now()
-	}
-	return time.Now()
-}
-
-func (a *application) wait(ctx context.Context) bool {
-	return waitFor(ctx, a.interval)
-}
-
-func waitFor(ctx context.Context, duration time.Duration) bool {
-	timer := time.NewTimer(duration)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return false
-	case <-timer.C:
-		return true
-	}
 }
 
 // telegramLength is the length of text as Telegram measures its limits, in
@@ -349,11 +324,17 @@ func (a *application) moveChat(from, to int64) {
 		moveKey(data.Notify, from, to)
 		moveKey(data.Digest, from, to)
 		moveKey(data.Sorts, from, to)
-		// A status message stays behind in the old chat.
+		// A status message stays behind in the old chat, as all messages do.
 		delete(data.Status, from)
+		data.Screens = slices.DeleteFunc(data.Screens, func(saved savedScreen) bool { return saved.Chat == from })
 		for i := range data.Watch {
 			if data.Watch[i].ChatID == from {
 				data.Watch[i].ChatID = to
+			}
+		}
+		for i := range data.Rules {
+			if data.Rules[i].ChatID == from {
+				data.Rules[i].ChatID = to
 			}
 		}
 	})
@@ -386,6 +367,11 @@ func (a *application) forgetTopic(chatID int64, thread int) {
 		for i := range data.Watch {
 			if data.Watch[i].ChatID == chatID && data.Watch[i].Thread == thread {
 				data.Watch[i].Thread = 0
+			}
+		}
+		for i := range data.Rules {
+			if data.Rules[i].ChatID == chatID && data.Rules[i].Thread == thread {
+				data.Rules[i].Thread = 0
 			}
 		}
 	})
@@ -438,6 +424,9 @@ func transientFailure(err error) bool {
 	if errors.Is(err, context.Canceled) || errors.As(err, &netErr) && netErr.Timeout() {
 		return false
 	}
+	if errors.As(err, new(passingError)) {
+		return true
+	}
 	var urlErr *url.Error
 	text := err.Error()
 	if strings.Contains(text, "error decode response body") {
@@ -483,28 +472,36 @@ func (a *application) editChanged(ctx context.Context, chatID int64, messageID i
 func (a *application) getVersion(ctx context.Context, chatID int64) {
 	rtorrentVersion, err := a.rtorrent.GetVersionContext(ctx)
 	if err != nil {
-		rtorrentVersion = "not answering (" + err.Error() + ")"
+		rtorrentVersion = "not answering (" + outage(err) + ")"
 	}
 	a.send(ctx, chatID, fmt.Sprintf("rTorrent/libtorrent: %s\nrtelegram: %s", rtorrentVersion, version))
 }
 
 // torrents lists every torrent in chatID's sort order, without trackers:
-// fetching them is a call per torrent, which large libraries feel.
-func (a *application) torrents(ctx context.Context, chatID int64) (rtapi.Torrents, error) {
-	torrents, err := a.rtorrent.ListContext(ctx, rtapi.ListOptions{})
+// fetching them is a call per torrent, which large libraries feel. Unless
+// full is set the list is brief, without labels, paths, and when torrents
+// were added, which are a third of it.
+func (a *application) torrents(ctx context.Context, chatID int64, full bool) (rtapi.Torrents, error) {
+	var sorting rtapi.Sorting
+	a.state.read(func(data *stateData) { sorting = addedSorting(data.Sorts[chatID]) })
+	full = full || sorting == rtapi.ByAdded || sorting == rtapi.ByAddedRev
+	torrents, err := a.rtorrent.ListContext(ctx, rtapi.ListOptions{Brief: !full})
 	if err != nil {
 		return nil, err
 	}
-	var sorting rtapi.Sorting
-	a.state.read(func(data *stateData) { sorting = data.Sorts[chatID] })
-	// Age is reset when rTorrent restarts, so "sort age", saved as ByAge,
-	// sorts by when torrents were added.
-	switch sorting {
-	case rtapi.ByAge:
-		sorting = rtapi.ByAdded
-	case rtapi.ByAgeRev:
-		sorting = rtapi.ByAddedRev
-	}
 	torrents.Sort(sorting)
 	return torrents, nil
+}
+
+// addedSorting is sorting, except that sorting by age, saved as ByAge, sorts
+// by when torrents were added: rTorrent resets a torrent's age when it
+// restarts.
+func addedSorting(sorting rtapi.Sorting) rtapi.Sorting {
+	switch sorting {
+	case rtapi.ByAge:
+		return rtapi.ByAdded
+	case rtapi.ByAgeRev:
+		return rtapi.ByAddedRev
+	}
+	return sorting
 }

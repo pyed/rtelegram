@@ -26,8 +26,7 @@ var nonSettings = map[string]bool{"config": true, "install": true, "uninstall": 
 // value, as "url = /run/rtorrent.sock"; blank lines and lines starting with #
 // are ignored.
 func applyConfigFile(fs *flag.FlagSet, path string) error {
-	given := make(map[string]bool)
-	fs.Visit(func(f *flag.Flag) { given[f.Name] = true })
+	given := givenFlags(fs, true)
 	file, err := os.Open(path)
 	if err != nil {
 		return fmt.Errorf("-config: %w", err)
@@ -58,6 +57,43 @@ func applyConfigFile(fs *flag.FlagSet, path string) error {
 		return fmt.Errorf("-config: %w", err)
 	}
 	return nil
+}
+
+// environmentName is the variable that sets a flag: RT_LOW_DISK for low-disk.
+func environmentName(name string) string {
+	return "RT_" + strings.ToUpper(strings.ReplaceAll(name, "-", "_"))
+}
+
+// applyEnvironment sets the settings that neither the command line nor the
+// config file gave from the environment, and reports whether it set any.
+func applyEnvironment(fs *flag.FlagSet, getenv func(string) string) (applied bool, err error) {
+	given := givenFlags(fs, false)
+	fs.VisitAll(func(f *flag.Flag) {
+		value := getenv(environmentName(f.Name))
+		if value == "" || err != nil || given[f.Name] || nonSettings[f.Name] {
+			return
+		}
+		if setErr := fs.Set(f.Name, value); setErr != nil {
+			err = fmt.Errorf("%s: %w", environmentName(f.Name), setErr)
+			return
+		}
+		applied = true
+	})
+	return applied, err
+}
+
+// givenFlags are the flags set so far, which win over what comes after; one
+// set to nothing is among them if empty is set. The token and the file it is
+// in are one setting.
+func givenFlags(fs *flag.FlagSet, empty bool) map[string]bool {
+	given := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) { given[f.Name] = empty || f.Value.String() != "" })
+	token := false
+	for _, name := range []string{"token", "token-file"} {
+		token = token || given[name] && fs.Lookup(name).Value.String() != ""
+	}
+	given["token"], given["token-file"] = token, token
+	return given
 }
 
 // configText renders settings as a config file.
@@ -154,15 +190,18 @@ func chooseDataRoot(ctx context.Context, cfg config, rtorrent *rtapi.Rtorrent) (
 	default:
 		return cfg.dataRoot, "/get and deldata work beneath " + cfg.dataRoot, false
 	}
-	if !localAddress(cfg.rtorrentAddress) {
-		return "", "/get and deldata are off: rTorrent runs on another machine, so set -data-root to where its data is reachable here", false
+	if len(cfg.paths) == 0 && !localAddress(cfg.rtorrentAddress) {
+		return "", "/get and deldata are off: rTorrent runs on another machine or in a container. If this machine can reach its data, set -data-root to where, and -path-map if the paths differ", false
 	}
 	stats, err := rtorrent.StatsContext(ctx)
 	if err != nil {
 		return "", "/get and deldata are off until rTorrent answers and says where it keeps data (" + err.Error() + "), or set -data-root", true
 	}
-	if dir := localDirectory(stats.Directory); dir != "" {
+	if dir := localDirectory(cfg.paths.local(stats.Directory)); dir != "" {
 		return dir, "/get and deldata work beneath rTorrent's download directory, " + dir + " (set -data-root to change it, or -data-root off)", false
+	}
+	if len(cfg.paths) > 0 {
+		return "", fmt.Sprintf("/get and deldata are off: -path-map does not lead from rTorrent's download directory %q to a directory here; set -data-root", stats.Directory), false
 	}
 	return "", fmt.Sprintf("/get and deldata are off: rTorrent's download directory %q is not a directory here; set -data-root", stats.Directory), false
 }

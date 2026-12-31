@@ -97,20 +97,20 @@ func (a *application) limit(ctx context.Context, chatID int64, arguments []strin
 	if len(arguments) > 0 {
 		down, up, err := parseLimits(arguments)
 		if err != nil {
-			a.send(ctx, chatID, "limit: "+err.Error())
+			a.send(ctx, chatID, "limit: "+plainError(err))
 			return
 		}
 		if err := a.setLimits(ctx, down, up); err != nil {
-			a.send(ctx, chatID, "limit: "+err.Error())
+			a.send(ctx, chatID, "limit: "+plainError(err))
 			return
 		}
 	}
 	text, keyboard, err := a.renderLimits(ctx)
 	if err != nil {
-		a.send(ctx, chatID, "limit: "+err.Error())
+		a.send(ctx, chatID, "limit: "+plainError(err))
 		return
 	}
-	a.sendScreen(ctx, chatID, text, keyboard, &screen{limits: true})
+	a.sendScreen(ctx, chatID, text, keyboard, nil)
 }
 
 // setLimits changes the global limits; nil leaves one as it is. During quiet
@@ -187,22 +187,32 @@ func (a *application) pressLimit(ctx context.Context, key screenKey, choice stri
 		return "This button no longer applies.", true
 	}
 	if err := a.setLimits(ctx, down, up); err != nil {
-		return err.Error(), true
+		return plainError(err), true
 	}
 	text, keyboard, err := a.renderLimits(ctx)
 	if err != nil {
-		return err.Error(), true
+		return plainError(err), true
 	}
 	if err := a.editScreen(ctx, key, text, keyboard); err != nil {
-		return err.Error(), true
+		return plainError(err), true
 	}
 	return "Limits changed", false
 }
 
+// quietHours returns a copy of the quiet hours, if there are any: their
+// limits and totals change while others read them.
+func (a *application) quietHours() (quiet quietHours, ok bool) {
+	a.state.read(func(data *stateData) {
+		if data.Quiet != nil {
+			quiet, ok = *data.Quiet, true
+		}
+	})
+	return quiet, ok
+}
+
 func (a *application) quietSummary() string {
-	var quiet *quietHours
-	a.state.read(func(data *stateData) { quiet = data.Quiet })
-	if quiet == nil {
+	quiet, ok := a.quietHours()
+	if !ok {
 		return ""
 	}
 	var rates []string
@@ -261,12 +271,8 @@ func (a *application) changeQuiet(ctx context.Context, arguments []string) strin
 	zone := "\nTimes are in the bot's time zone, " + a.clock().Format("MST") + "."
 	a.quietMu.Lock()
 	defer a.quietMu.Unlock()
-	var saved *[2]uint64
-	a.state.read(func(data *stateData) {
-		if data.Quiet != nil {
-			saved = data.Quiet.Saved
-		}
-	})
+	current, _ := a.quietHours()
+	saved := current.Saved
 	switch {
 	case len(arguments) == 0:
 		if summary := a.quietSummary(); summary != "" {
@@ -278,34 +284,34 @@ func (a *application) changeQuiet(ctx context.Context, arguments []string) strin
 		// leaves quiet hours on, to end as usual, rather than for good.
 		if saved != nil {
 			if err := a.rtorrent.SetGlobalLimitsContext(ctx, saved[0], saved[1]); err != nil {
-				return "quiet: quiet hours stay on, since the normal limits could not be restored: " + err.Error()
+				return "quiet: quiet hours stay on, since the normal limits could not be restored: " + plainError(err)
 			}
 		}
 		if err := a.state.update(func(data *stateData) { data.Quiet = nil }); err != nil {
-			return "quiet: " + err.Error()
+			return "quiet: " + plainError(err)
 		}
 		return "Quiet hours are off."
 	}
 	start, end, err := parseWindow(arguments[0])
 	if err != nil {
-		return "quiet: " + err.Error()
+		return "quiet: " + plainError(err)
 	}
 	down, up, err := parseLimits(arguments[1:])
 	if err != nil {
-		return "quiet: " + err.Error()
+		return "quiet: " + plainError(err)
 	}
 	// If quiet hours are on now, restore the normal limits first, so the
 	// new quiet limits apply straight away.
 	if saved != nil {
 		if err := a.rtorrent.SetGlobalLimitsContext(ctx, saved[0], saved[1]); err != nil {
-			return "quiet: " + err.Error()
+			return "quiet: " + plainError(err)
 		}
 	}
 	err = a.state.update(func(data *stateData) {
 		data.Quiet = &quietHours{Start: start, End: end, Down: down, Up: up}
 	})
 	if err != nil {
-		return "quiet: " + err.Error()
+		return "quiet: " + plainError(err)
 	}
 	a.checkQuietLocked(ctx, a.clock())
 	return a.quietSummary() + zone
@@ -313,12 +319,7 @@ func (a *application) changeQuiet(ctx context.Context, arguments []string) strin
 
 // watchQuiet applies and lifts quiet hours, checking every minute.
 func (a *application) watchQuiet(ctx context.Context) {
-	for {
-		a.checkQuiet(ctx, a.clock())
-		if !waitFor(ctx, time.Minute) {
-			return
-		}
-	}
+	a.every(ctx, time.Minute, "the quiet hours", func(ctx context.Context) { a.checkQuiet(ctx, a.clock()) })
 }
 
 // checkQuiet starts quiet hours when now is inside the window, saving the
@@ -334,13 +335,7 @@ func (a *application) checkQuiet(ctx context.Context, now time.Time) {
 
 // checkQuietLocked is checkQuiet for callers that hold quietMu.
 func (a *application) checkQuietLocked(ctx context.Context, now time.Time) {
-	var quiet quietHours
-	var configured bool
-	a.state.read(func(data *stateData) {
-		if data.Quiet != nil {
-			quiet, configured = *data.Quiet, true
-		}
-	})
+	quiet, configured := a.quietHours()
 	if !configured {
 		return
 	}

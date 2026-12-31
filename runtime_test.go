@@ -101,6 +101,17 @@ func TestATopicThatIsGoneIsForgotten(t *testing.T) {
 	groupCommand(app, forum, 42, "/digest 08:00")
 	groupCommand(app, forum, 42, "/notify on")
 	drain(telegramFake)
+	if err := app.state.update(func(data *stateData) {
+		for _, at := range []struct {
+			chat   int64
+			thread int
+		}{{forum, 42}, {forum, 7}, {-200, 42}} {
+			data.Watch = append(data.Watch, watchRule{ChatID: at.chat, Thread: at.thread})
+			data.Rules = append(data.Rules, torrentRule{ChatID: at.chat, Thread: at.thread})
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
 	telegramFake.goneTopics = map[int]bool{42: true}
 
 	app.checkDigest(context.Background(), day(2, 8, 0))
@@ -110,6 +121,12 @@ func TestATopicThatIsGoneIsForgotten(t *testing.T) {
 	app.state.read(func(data *stateData) {
 		if data.Digest[forum].Thread != 0 || data.Notify[forum].Thread != 0 {
 			t.Fatalf("the topic was kept: %+v, %+v", data.Digest[forum], data.Notify[forum])
+		}
+		// Other topics, and other chats' topics of the same number, are kept.
+		for i, want := range []int{0, 7, 42} {
+			if data.Watch[i].Thread != want || data.Rules[i].Thread != want {
+				t.Errorf("rules %d post in the topics %d and %d, want %d", i, data.Watch[i].Thread, data.Rules[i].Thread, want)
+			}
 		}
 	})
 }

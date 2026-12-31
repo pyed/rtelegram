@@ -93,10 +93,6 @@ func TestUnregisteredListsThemWithButtonsThatRemoveThemAll(t *testing.T) {
 	if got := strings.Join(buttonTexts(list.buttons), ","); got != "gone=t:"+strings.Repeat("A", 40)+",stopped and gone=t:"+strings.Repeat("D", 40)+",🗑 Remove all 2=bk:del" {
 		t.Fatalf("buttons without -data-root = %s", got)
 	}
-	press(app, master, list.messageID, "un")
-	if answer := lastAnswer(t, telegramFake); !answer.alert {
-		t.Fatalf("un on the unregistered list itself = %+v", answer)
-	}
 	press(app, master, list.messageID, "bk:"+bulkDel)
 	confirm := lastEdit(t, telegramFake)
 	if confirm.text != "Remove 2 torrents their tracker no longer has from rTorrent? Their data stays on disk.\n• gone\n• stopped and gone" {

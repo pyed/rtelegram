@@ -318,6 +318,180 @@ func TestButtonsRefuseStrangersAndExpiredMessages(t *testing.T) {
 	}
 }
 
+// restarted returns app as it is after a restart: with what the state file
+// kept, and nothing else.
+func restarted(t *testing.T, app *application) *application {
+	t.Helper()
+	app.wg.Wait()
+	app.state.path = filepath.Join(t.TempDir(), "state.json")
+	if err := app.state.update(func(*stateData) {}); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := loadState(app.state.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &application{bot: app.bot, rtorrent: app.rtorrent, logger: app.logger, token: app.token, masters: app.masters,
+		dataRoot: app.dataRoot, retryDelay: app.retryDelay, noLive: true, state: loaded}
+}
+
+// The buttons of lists and cards work after the bot restarts.
+func TestListsAndCardsOutliveARestart(t *testing.T) {
+	var torrents rtapi.Torrents
+	for i := range 25 {
+		torrents = append(torrents, &rtapi.Torrent{Name: fmt.Sprintf("t%02d", i), Hash: fmt.Sprintf("%02X%038X", i, 0), State: rtapi.Seeding})
+	}
+	app, telegramFake, rtorrentFake := buttonApp(t, torrents)
+	command(app, "search is:seeding -t24")
+	list := nextSent(t, telegramFake)
+	press(app, master, list.messageID, "pg:1")
+	if answer := lastAnswer(t, telegramFake); answer.alert {
+		t.Fatalf("page 2 = %+v", answer)
+	}
+
+	app = restarted(t, app)
+	press(app, master, list.messageID, "pg:2")
+	if page := lastEdit(t, telegramFake); !strings.Contains(page.text, "Page 3 of 3, 24 torrents") {
+		t.Fatalf("page 3 after a restart = %q", page.text)
+	}
+	press(app, master, list.messageID, "t:"+torrents[21].Hash)
+	if card := lastEdit(t, telegramFake); !strings.Contains(card.text, "t21") || !hasButton(card.buttons, "« Back") {
+		t.Fatalf("card after a restart = %q %v", card.text, buttonTexts(card.buttons))
+	}
+
+	app = restarted(t, app)
+	press(app, master, list.messageID, "a:stop")
+	if stopped := rtorrentFake.called("d.stop"); len(stopped) != 1 || stopped[0][0] != torrents[21].Hash {
+		t.Fatalf("stopped %v from a card after a restart", stopped)
+	}
+	press(app, master, list.messageID, "back")
+	if page := lastEdit(t, telegramFake); !strings.Contains(page.text, "Page 3 of 3, 24 torrents") {
+		t.Fatalf("back from a card after a restart = %q", page.text)
+	}
+
+	// The latest torrents are the same ones again, however many there were.
+	command(app, "latest 12")
+	latest := nextSent(t, telegramFake)
+	app = restarted(t, app)
+	press(app, master, latest.messageID, "pg:1")
+	if page := lastEdit(t, telegramFake); !strings.Contains(page.text, "Page 2 of 2, 12 torrents") {
+		t.Fatalf("latest after a restart = %q", page.text)
+	}
+}
+
+// What a message asked before a restart cannot be confirmed after it, but its
+// Cancel button works.
+func TestQuestionsDoNotOutliveARestart(t *testing.T) {
+	app, telegramFake, rtorrentFake := buttonApp(t, handlerTorrents())
+	app.dataRoot = t.TempDir()
+	hash := strings.Repeat("B", 40)
+	command(app, "seeding")
+	list := nextSent(t, telegramFake)
+	press(app, master, list.messageID, "t:"+hash)
+	press(app, master, list.messageID, "a:deldata")
+	if question := lastEdit(t, telegramFake); !hasButton(question.buttons, "💣 Delete data") {
+		t.Fatalf("question = %q", question.text)
+	}
+	app = restarted(t, app)
+	press(app, master, list.messageID, "y:deldata")
+	if answer := lastAnswer(t, telegramFake); !answer.alert || rtorrentFake.countCalls("d.erase") != 0 {
+		t.Fatalf("confirmed after a restart: %+v", answer)
+	}
+	press(app, master, list.messageID, "n")
+	if card := lastEdit(t, telegramFake); !strings.Contains(card.text, "Ubuntu") || !hasButton(card.buttons, "💣 Remove + data") || !hasButton(card.buttons, "« Back") {
+		t.Fatalf("cancelled after a restart = %q %v", card.text, buttonTexts(card.buttons))
+	}
+
+	command(app, "search a")
+	found := nextSent(t, telegramFake)
+	press(app, master, found.messageID, "bk")
+	press(app, master, found.messageID, "ba:deldata")
+	if question := lastEdit(t, telegramFake); !strings.Contains(question.text, "This cannot be undone.") {
+		t.Fatalf("question = %q", question.text)
+	}
+	app = restarted(t, app)
+	for _, data := range []string{"bc", "ba:del", "ba:deldata"} {
+		press(app, master, found.messageID, data)
+		app.wg.Wait()
+		if answer := lastAnswer(t, telegramFake); !answer.alert || rtorrentFake.countCalls("d.erase") != 0 {
+			t.Fatalf("%s after a restart: %+v", data, answer)
+		}
+	}
+	press(app, master, found.messageID, "back")
+	if again := lastEdit(t, telegramFake); again.text != found.text {
+		t.Fatalf("cancelled after a restart = %q, want %q", again.text, found.text)
+	}
+
+	// Files, and a list that is gone, are forgotten.
+	press(app, master, list.messageID, "files")
+	app = restarted(t, app)
+	press(app, master, list.messageID, "fo:0")
+	if answer := lastAnswer(t, telegramFake); !answer.alert || !strings.Contains(answer.text, "expired") {
+		t.Fatalf("files after a restart = %+v", answer)
+	}
+}
+
+// /notify and /limit work from any message that ever showed them.
+func TestSettingsButtonsNeverExpire(t *testing.T) {
+	app, telegramFake, rtorrentFake := buttonApp(t, handlerTorrents())
+	command(app, "notify")
+	notify := nextSent(t, telegramFake)
+	command(app, "limit")
+	limit := nextSent(t, telegramFake)
+	app = restarted(t, app)
+	press(app, master, notify.messageID, "nt:errors")
+	if edit := lastEdit(t, telegramFake); edit.messageID != notify.messageID || !hasButton(edit.buttons, "✅ New errors") {
+		t.Fatalf("notify after a restart = %q %v", edit.text, buttonTexts(edit.buttons))
+	}
+	press(app, master, notify.messageID, "nt:of an older version")
+	app.state.read(func(data *stateData) {
+		if events := data.Notify[111].Events; len(events) != 1 || events[0] != "errors" {
+			t.Errorf("events = %v", events)
+		}
+	})
+	press(app, master, limit.messageID, "lm:d:5242880")
+	if edit := lastEdit(t, telegramFake); edit.messageID != limit.messageID || !strings.Contains(edit.text, "↓ 5.0 MiB/s") {
+		t.Fatalf("limit after a restart = %q", edit.text)
+	}
+	if rtorrentFake.limits[0] != 5<<20 {
+		t.Fatalf("limits = %v", rtorrentFake.limits)
+	}
+	press(app, 666, notify.messageID, "nt:off")
+	if answer := lastAnswer(t, telegramFake); answer.text != "Only the bot's owners can use these buttons." {
+		t.Fatalf("a stranger's press = %+v", answer)
+	}
+}
+
+// The state keeps the newest maxSavedScreens screens, one for each message,
+// and none of a chat that became another.
+func TestSavedScreensAreBounded(t *testing.T) {
+	app := &application{state: &state{}, logger: log.New(io.Discard, "", 0)}
+	list := func(page int) *screen { return &screen{list: &listSpec{kind: "seeding"}, page: page} }
+	for i := range maxSavedScreens + 5 {
+		app.remember(screenKey{111, i}, list(0))
+	}
+	app.remember(screenKey{111, 10}, list(3))
+	app.remember(screenKey{-5, 10}, list(1))
+	app.forget(screenKey{111, 11})
+	saved := app.state.data.Screens
+	if len(saved) != maxSavedScreens-1 || saved[0].Message != 6 || saved[len(saved)-2].Page != 3 || saved[len(saved)-1].Chat != -5 {
+		t.Fatalf("saved %d: %+v", len(saved), saved)
+	}
+	app.moveChat(-5, -100005)
+	app.screens = screenStore{}
+	if app.screenAt(screenKey{-5, 10}) != nil || app.screenAt(screenKey{111, 11}) != nil || app.screenAt(screenKey{111, 0}) != nil {
+		t.Error("a forgotten screen came back")
+	}
+	if scr := app.screenAt(screenKey{111, 10}); scr == nil || scr.page != 3 || scr.list.kind != "seeding" {
+		t.Errorf("screen = %+v", scr)
+	}
+	// One that another version saved, of a kind this one lacks, has expired.
+	app.state.data.Screens = []savedScreen{{Chat: 111, Message: 1, Kind: "holograms"}}
+	if scr := app.screenAt(screenKey{111, 1}); scr != nil {
+		t.Errorf("screen = %+v", scr)
+	}
+}
+
 func TestInfoCardRefreshes(t *testing.T) {
 	app, telegramFake, rtorrentFake := buttonApp(t, handlerTorrents())
 	command(app, "info bbbbbbb")
@@ -354,5 +528,32 @@ func TestInfoCardRefreshes(t *testing.T) {
 	press(app, master, card.messageID, "a:refresh")
 	if gone := lastEdit(t, telegramFake); gone.text != "This torrent is no longer loaded." {
 		t.Fatalf("card of a removed torrent = %q", gone.text)
+	}
+}
+
+// When the list cannot be read after a torrent went, the card is done with
+// all the same: rTorrent was asked to remove the torrent, and its buttons
+// would act on one that is likely gone.
+func TestDeletingFromACardWhenItCannotCheck(t *testing.T) {
+	root := t.TempDir()
+	app, telegramFake, rtorrentFake := buttonApp(t, rtapi.Torrents{dataTorrent(t, "show", "A", filepath.Join(root, "show"), false)})
+	app.dataRoot = root
+	command(app, "deldata aaa")
+	card := nextSent(t, telegramFake)
+	rtorrentFake.set(func(f *fakeRtorrent) {
+		f.onCall = func(method string) {
+			if method == "d.erase" {
+				f.faults = map[string]bool{"d.multicall2": true} // the fake's lock is held
+			}
+		}
+	})
+	press(app, master, card.messageID, "y:deldata")
+	edit := lastEdit(t, telegramFake)
+	if !strings.HasPrefix(edit.text, "deldata: rTorrent was asked to remove show, but the torrents could not be listed afterwards (") ||
+		!strings.HasSuffix(edit.text, "), so its data was not deleted. Check the list before trying again.") || len(edit.buttons) != 0 {
+		t.Errorf("card = %q %v", edit.text, buttonTexts(edit.buttons))
+	}
+	if !exists(t, filepath.Join(root, "show")) {
+		t.Error("the data was deleted")
 	}
 }

@@ -10,7 +10,6 @@ import (
 	"strings"
 	"time"
 
-	telegram "github.com/go-telegram/bot"
 	"github.com/go-telegram/bot/models"
 	"github.com/pyed/rtapi"
 )
@@ -42,10 +41,6 @@ const (
 	// downAfter is how long rTorrent must fail to answer before chats are
 	// told, so that a busy moment is not an outage.
 	downAfter = time.Minute
-	// Notifications that could not be sent are tried again at each check,
-	// for up to maxPendingAge, and up to maxPending of them are kept.
-	maxPendingAge = 24 * time.Hour
-	maxPending    = 100
 )
 
 // notifyEvents are the events a chat can subscribe to, as /notify lists them.
@@ -86,16 +81,6 @@ type watcher struct {
 	totals    [2]uint64
 	downSince time.Time
 	downTold  bool
-	// pending are the notifications that could not be sent, oldest first.
-	pending []pendingNotice
-}
-
-// A pendingNotice is a notification that could not be sent to a chat, as
-// while Telegram or the network is down, to try again.
-type pendingNotice struct {
-	chatID int64
-	event  event
-	since  time.Time
 }
 
 // sessionTotals are what rTorrent has uploaded and downloaded since it
@@ -141,12 +126,7 @@ type progressMark struct {
 // watchEvents checks rTorrent for events every watch interval until ctx ends.
 func (a *application) watchEvents(ctx context.Context) {
 	w := &watcher{}
-	for {
-		a.checkEvents(ctx, w, time.Now())
-		if !waitFor(ctx, a.watchInterval) {
-			return
-		}
-	}
+	a.every(ctx, a.watchInterval, "the check for notifications", func(ctx context.Context) { a.checkEvents(ctx, w, time.Now()) })
 }
 
 // checkEvents compares rTorrent with the previous check and notifies
@@ -164,15 +144,14 @@ func (a *application) checkEvents(ctx context.Context, w *watcher, now time.Time
 			a.logger.Printf("[ERROR] saving completed torrents: %s", err)
 		}
 	}
-	a.resendPending(ctx, w, now)
 	if a.wants(eventRtorrent) {
 		events, up := a.healthEvents(ctx, w, now)
-		a.deliver(ctx, w, now, events)
+		a.deliver(ctx, now, events)
 		if !up {
 			return
 		}
 	}
-	torrents, err := a.rtorrent.ListContext(ctx, rtapi.ListOptions{})
+	torrents, err := a.relist(ctx)
 	if err != nil {
 		if ctx.Err() == nil && err.Error() != w.lastError {
 			a.logger.Printf("[ERROR] watching rTorrent: %s", err)
@@ -187,7 +166,7 @@ func (a *application) checkEvents(ctx context.Context, w *watcher, now time.Time
 	events = append(events, together(stalled, "🐢 Stalled: %d downloads")...)
 	events = append(events, a.diskEvents(ctx, w, torrents)...)
 	w.started = true
-	a.deliver(ctx, w, now, events)
+	a.deliver(ctx, now, events)
 }
 
 // healthEvents tells when rTorrent has not answered for downAfter, when it
@@ -207,7 +186,7 @@ func (a *application) healthEvents(ctx context.Context, w *watcher, now time.Tim
 		}
 		w.downTold = true
 		a.logger.Printf("[ERROR] rTorrent is not answering: %s", err)
-		return []event{{kind: eventRtorrent, text: "🔴 rTorrent is not answering: " + err.Error()}}, false
+		return []event{{kind: eventRtorrent, text: "🔴 rTorrent is not answering: " + outage(err)}}, false
 	}
 	restarted := w.pid != 0 && !sameRun(w.pid, w.totals, stats)
 	var events []event
@@ -240,7 +219,7 @@ func together(events []event, heading string) []event {
 			fmt.Fprintf(&text, "\n• and %d more", len(events)-i)
 			break
 		}
-		text.WriteString("\n• " + e.line)
+		text.WriteString("\n• " + cutText(e.line, 2*maxCutName))
 	}
 	return []event{{kind: events[0].kind, text: text.String()}}
 }
@@ -305,8 +284,8 @@ func (a *application) completedEvents(torrents rtapi.Torrents) []event {
 	return events
 }
 
-// torrentEvents returns the torrents that newly have an error, and events for
-// downloads that have made no progress for stallAfter.
+// torrentEvents returns copies of the torrents that newly have an error, and
+// events for downloads that have made no progress for stallAfter.
 func (w *watcher) torrentEvents(torrents rtapi.Torrents, now time.Time, stallAfter time.Duration) (rtapi.Torrents, []event) {
 	var fresh rtapi.Torrents
 	var events []event
@@ -316,10 +295,11 @@ func (w *watcher) torrentEvents(torrents rtapi.Torrents, now time.Time, stallAft
 		if torrent.State == rtapi.Error {
 			errored[torrent.Hash] = true
 			if w.started && !w.errored[torrent.Hash] {
-				fresh = append(fresh, torrent)
+				copied := *torrent // the list is shared, and the copy gets a tracker
+				fresh = append(fresh, &copied)
 			}
 		}
-		if torrent.State != rtapi.Leeching || stallAfter <= 0 {
+		if stateOf(torrent) != rtapi.Leeching || stallAfter <= 0 {
 			continue
 		}
 		mark, seen := w.progress[torrent.Hash]
@@ -389,8 +369,9 @@ func (a *application) errorEvents(ctx context.Context, w *watcher, fresh, torren
 		waiting := false
 		for _, hash := range slices.Sorted(maps.Keys(notice.held)) {
 			if torrent := current[hash]; torrent != nil && torrent.State == rtapi.Error {
-				torrent.Tracker = notice.held[hash].Tracker
-				announce(torrent)
+				copied := *torrent
+				copied.Tracker = notice.held[hash].Tracker
+				announce(&copied)
 				waiting = true
 			}
 		}
@@ -420,7 +401,7 @@ func (a *application) errorEvents(ctx context.Context, w *watcher, fresh, torren
 	}
 	events := make([]event, len(due))
 	for i, torrent := range due {
-		events[i] = event{kind: eventErrors, text: fmt.Sprintf("⚠️ Error: %s\n%s", torrent.Name, torrent.Message), hash: torrent.Hash}
+		events[i] = event{kind: eventErrors, text: fmt.Sprintf("⚠️ Error: %s\n%s", torrent.Name, cutText(torrent.Message, maxCardMessage)), hash: torrent.Hash}
 	}
 	return events
 }
@@ -440,9 +421,9 @@ func errorGroups(errored rtapi.Torrents) string {
 	var text strings.Builder
 	for _, key := range kinds[:min(len(kinds), maxErrorKinds)] {
 		if torrents := groups[key]; len(torrents) == 1 {
-			fmt.Fprintf(&text, "\n• %s: %s (%s)", key.tracker, key.message, torrents[0].Name)
+			fmt.Fprintf(&text, "\n• %s: %s (%s)", key.tracker, cutText(key.message, maxCutMessage), cutText(torrents[0].Name, maxCutName))
 		} else {
-			fmt.Fprintf(&text, "\n• %s, %d torrents: %s", key.tracker, len(torrents), key.message)
+			fmt.Fprintf(&text, "\n• %s, %d torrents: %s", key.tracker, len(torrents), cutText(key.message, maxCutMessage))
 		}
 	}
 	if more := len(kinds) - maxErrorKinds; more > 0 {
@@ -494,95 +475,42 @@ func (a *application) freeSpace(ctx context.Context, torrents rtapi.Torrents) (u
 // torrent, and reports 0 until then; active torrents are always open.
 // Downloads come first, as they are what fills the disk.
 func spaceTorrents(torrents rtapi.Torrents) rtapi.Torrents {
-	if downloading := filterTorrents(torrents, func(torrent *rtapi.Torrent) bool { return torrent.State == rtapi.Leeching }); len(downloading) > 0 {
+	if downloading := filterTorrents(torrents, func(torrent *rtapi.Torrent) bool { return stateOf(torrent) == rtapi.Leeching }); len(downloading) > 0 {
 		return downloading
 	}
 	return filterTorrents(torrents, func(torrent *rtapi.Torrent) bool {
-		return torrent.State == rtapi.Seeding || torrent.State == rtapi.Error
+		return stateOf(torrent) == rtapi.Seeding || torrent.State == rtapi.Error
 	})
 }
 
-// deliver sends each event to the chats subscribed to it. A chat that has
-// blocked or removed the bot is unsubscribed; what could not be sent to the
-// others waits in w to be tried again.
-func (a *application) deliver(ctx context.Context, w *watcher, now time.Time, events []event) {
+// deliver sends each event to the chats subscribed to it.
+func (a *application) deliver(ctx context.Context, now time.Time, events []event) {
 	if len(events) == 0 {
 		return
 	}
 	var subscribers map[int64]notifySettings
 	a.state.read(func(data *stateData) { subscribers = maps.Clone(data.Notify) })
+	var notices []notice
 	for _, chatID := range slices.Sorted(maps.Keys(subscribers)) {
-		for _, failed := range a.deliverTo(ctx, chatID, subscribers[chatID], events) {
-			w.pending = append(w.pending, pendingNotice{chatID: chatID, event: failed, since: now})
+		for _, e := range events {
+			if slices.Contains(subscribers[chatID].Events, e.kind) {
+				notices = append(notices, notice{ChatID: chatID, Event: e.kind, Text: e.text, Buttons: e.buttons()})
+			}
 		}
 	}
-	if extra := len(w.pending) - maxPending; extra > 0 {
-		a.logger.Printf("[WARN] dropped %d notifications that could not be sent", extra)
-		w.pending = slices.Delete(w.pending, 0, extra)
-	}
+	a.tell(ctx, now, notices...)
 }
 
-// resendPending tries again to send the notifications that could not be
-// sent, to the chats that still want them, until they are maxPendingAge old.
-func (a *application) resendPending(ctx context.Context, w *watcher, now time.Time) {
-	pending := w.pending
-	w.pending = nil
-	var subscribers map[int64]notifySettings
-	a.state.read(func(data *stateData) { subscribers = maps.Clone(data.Notify) })
-	for i, notice := range pending {
-		settings, subscribed := subscribers[notice.chatID]
-		if !subscribed || now.Sub(notice.since) > maxPendingAge {
-			continue
-		}
-		if failed := a.deliverTo(ctx, notice.chatID, settings, []event{notice.event}); len(failed) > 0 {
-			// Still failing: keep this one and the rest, in order, for the
-			// next check, rather than failing again for each.
-			w.pending = append(w.pending, pending[i:]...)
-			return
-		}
+// buttons are what the message announcing an event offers.
+func (e event) buttons() [][]models.InlineKeyboardButton {
+	var rows [][]models.InlineKeyboardButton
+	if e.hash != "" {
+		rows = append(rows, []models.InlineKeyboardButton{button("ℹ Details", "t:"+e.hash)})
 	}
-}
-
-// deliverTo sends events a chat wants to it, and returns those it could not
-// send. A chat that has blocked or removed the bot is unsubscribed, and gets
-// nothing more.
-func (a *application) deliverTo(ctx context.Context, chatID int64, settings notifySettings, events []event) []event {
-	chatCtx := ctx
-	if settings.Thread != 0 {
-		chatCtx = context.WithValue(ctx, messageThreadIDKey{}, settings.Thread)
+	if e.unregistered > 0 {
+		rows = append(rows, []models.InlineKeyboardButton{button(fmt.Sprintf("🧹 %d unregistered: clean up", e.unregistered), "un")})
 	}
-	var failed []event
-	for _, e := range events {
-		if !slices.Contains(settings.Events, e.kind) {
-			continue
-		}
-		var rows [][]models.InlineKeyboardButton
-		if e.hash != "" {
-			rows = append(rows, []models.InlineKeyboardButton{button("ℹ Details", "t:"+e.hash)})
-		}
-		if e.unregistered > 0 {
-			rows = append(rows, []models.InlineKeyboardButton{button(fmt.Sprintf("🧹 %d unregistered: clean up", e.unregistered), "un")})
-		}
-		var err error
-		if len(rows) == 0 {
-			_, err = a.send(chatCtx, chatID, e.text)
-		} else {
-			// Its buttons need nothing remembered, so it takes no screen.
-			err = a.sendScreen(chatCtx, chatID, e.text, &models.InlineKeyboardMarkup{InlineKeyboard: rows}, nil)
-		}
-		switch {
-		case err == nil:
-		case chatGone(err):
-			a.logger.Printf("[INFO] stopped notifying chat %d: %s", chatID, err)
-			a.state.update(func(data *stateData) { delete(data.Notify, chatID) })
-			return nil
-		case errors.Is(err, telegram.ErrorBadRequest):
-			// Telegram would refuse it again.
-		default:
-			failed = append(failed, e)
-		}
-	}
-	return failed
+	return rows
 }
 
 // notify shows or changes which events this chat is told about.
@@ -598,7 +526,7 @@ func (a *application) notify(ctx context.Context, chatID int64, arguments []stri
 		return
 	}
 	text, keyboard := a.renderNotify(chatID)
-	a.sendScreen(ctx, chatID, text, keyboard, &screen{notify: true})
+	a.sendScreen(ctx, chatID, text, keyboard, nil)
 }
 
 func allEvents() map[string]bool {
@@ -665,10 +593,10 @@ func (a *application) pressNotify(ctx context.Context, key screenKey, choice str
 	})
 	text, keyboard := a.renderNotify(key.chatID)
 	if editErr := a.editScreen(ctx, key, text, keyboard); editErr != nil {
-		return editErr.Error(), true
+		return plainError(editErr), true
 	}
 	if err != nil {
-		return "Changed, but not saved, so a restart will forget it: " + err.Error(), true
+		return "Changed, but not saved, so a restart will forget it: " + plainError(err), true
 	}
 	return "", false
 }

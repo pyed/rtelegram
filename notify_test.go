@@ -740,32 +740,37 @@ func TestUnsentNotificationsAreSentLater(t *testing.T) {
 	ctx, w := context.Background(), &watcher{}
 	start := time.Date(2026, 10, 5, 12, 0, 0, 0, time.UTC)
 	at := func(seconds int) []string {
-		app.checkEvents(ctx, w, start.Add(time.Duration(seconds)*time.Second))
+		now := start.Add(time.Duration(seconds) * time.Second)
+		app.checkOutbox(ctx, now)
+		app.checkEvents(ctx, w, now)
 		return drain(telegramFake)
 	}
 	at(0)
 
 	telegramFake.serverErrors = 100
 	rtorrentFake.set(func(f *fakeRtorrent) { f.torrents[1].Finished = 9000 })
-	if sent := at(30); len(sent) != 0 || len(w.pending) != 1 {
-		t.Fatalf("while Telegram fails: sent %q, %d pending", sent, len(w.pending))
+	if sent := at(30); len(sent) != 0 || len(app.outbox.waiting) != 1 {
+		t.Fatalf("while Telegram fails: sent %q, %d wait", sent, len(app.outbox.waiting))
 	}
 	rtorrentFake.set(func(f *fakeRtorrent) { f.torrents[2].Finished = 9001 })
 	at(60)
 	telegramFake.serverErrors = 0
-	if sent := at(90); len(sent) != 2 || !strings.HasPrefix(sent[0], "✅ Completed: Ubuntu") || !strings.HasPrefix(sent[1], "✅ Completed: Arch") {
+	if sent := at(90); len(sent) != 0 {
+		t.Fatalf("tried again after %q, sooner than the wait", sent)
+	}
+	if sent := at(180); len(sent) != 2 || !strings.HasPrefix(sent[0], "✅ Completed: Ubuntu") || !strings.HasPrefix(sent[1], "✅ Completed: Arch") {
 		t.Fatalf("once Telegram is back = %q", sent)
 	}
-	if sent := at(120); len(sent) != 0 || len(w.pending) != 0 {
+	if sent := at(210); len(sent) != 0 || len(app.outbox.waiting) != 0 {
 		t.Fatalf("sent twice: %q", sent)
 	}
 
 	// Too old, or for a chat that no longer wants them, they are dropped.
 	telegramFake.serverErrors = 100
 	rtorrentFake.set(func(f *fakeRtorrent) { f.torrents[3].Finished = 9002 })
-	at(150)
+	at(240)
 	telegramFake.serverErrors = 0
-	if sent := at(150 + int(maxPendingAge/time.Second) + 30); len(sent) != 0 || len(w.pending) != 0 {
+	if sent := at(240 + int(maxNoticeAge/time.Second) + 30); len(sent) != 0 || len(app.outbox.waiting) != 0 {
 		t.Fatalf("a day later = %q", sent)
 	}
 	telegramFake.serverErrors = 100
@@ -773,7 +778,7 @@ func TestUnsentNotificationsAreSentLater(t *testing.T) {
 	at(100000)
 	subscribe(t, app, 111, eventErrors)
 	telegramFake.serverErrors = 0
-	if sent := at(100030); len(sent) != 0 || len(w.pending) != 0 {
+	if sent := at(100090); len(sent) != 0 || len(app.outbox.waiting) != 0 {
 		t.Fatalf("after unsubscribing = %q", sent)
 	}
 }
@@ -786,5 +791,55 @@ func TestFormatMinutes(t *testing.T) {
 		if got := formatMinutes(d); got != want {
 			t.Errorf("formatMinutes(%s) = %q, want %q", d, got, want)
 		}
+	}
+}
+
+// Names and messages of any length leave a notification one message long.
+func TestNotificationsFitAMessage(t *testing.T) {
+	long := strings.Repeat("long ", 800)
+	app, telegramFake, rtorrentFake := buttonApp(t, handlerTorrents())
+	subscribe(t, app, 111, eventErrors)
+	ctx, w := context.Background(), &watcher{}
+	app.checkEvents(ctx, w, time.Now())
+	rtorrentFake.set(func(f *fakeRtorrent) { f.torrents[0].State, f.torrents[0].Message = rtapi.Error, "Tracker: ["+long+"]" })
+	app.checkEvents(ctx, w, time.Now())
+	if sent := drain(telegramFake); len(sent) != 1 || !strings.HasPrefix(sent[0], "⚠️ Error: Debian\nTracker: [long ") || telegramLength(sent[0]) > maxCardMessage+50 {
+		t.Errorf("an error with a long message came as %d messages: %.60q", len(sent), sent)
+	}
+
+	var alone, shared rtapi.Torrents
+	var events []event
+	for i := range 12 {
+		alone = append(alone, &rtapi.Torrent{Name: long, Message: fmt.Sprint(i, " ", long)})
+		shared = append(shared, &rtapi.Torrent{Name: long, Message: fmt.Sprint(i/2, " ", long)})
+		events = append(events, event{kind: eventCompleted, line: long})
+	}
+	for name, text := range map[string]string{
+		"errors of one torrent each": errorGroups(alone), "errors of two torrents each": errorGroups(shared),
+		"completed torrents": together(events, "✅ Completed: %d downloads")[0].text,
+	} {
+		if length := telegramLength(text); length > maxTelegramMessage-100 || strings.Count(text, "\n• ") < 6 {
+			t.Errorf("%s: %d units, %d lines", name, length, strings.Count(text, "\n• "))
+		}
+	}
+}
+
+// A notification says why rTorrent does not answer, but not where it is.
+func TestOutageNoticesHideTheAddress(t *testing.T) {
+	app, telegramFake, _ := buttonApp(t, nil)
+	client, err := rtapi.NewClient("127.0.0.1:1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	app.rtorrent = client
+	subscribe(t, app, 111, eventRtorrent)
+	w, now := &watcher{}, time.Now()
+	app.checkEvents(context.Background(), w, now)
+	app.checkEvents(context.Background(), w, now.Add(downAfter))
+	if sent := drain(telegramFake); len(sent) != 1 || !strings.HasPrefix(sent[0], "🔴 rTorrent is not answering: ") || strings.Contains(sent[0], "127.0.0.1") {
+		t.Errorf("sent %q", sent)
+	}
+	if got := lastSentText(t, telegramFake, app, "version"); !strings.HasPrefix(got, "rTorrent/libtorrent: not answering (") || strings.Contains(got, "127.0.0.1") {
+		t.Errorf("version = %q", got)
 	}
 }

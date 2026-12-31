@@ -51,7 +51,7 @@ func (a *application) status(ctx context.Context, chatID int64, arguments []stri
 	a.statusMu.Lock()
 	defer a.statusMu.Unlock()
 	a.stopStatusLocked(ctx, chatID, "📊 This status moved to a newer message.")
-	key, err := a.postScreen(ctx, chatID, a.renderStatus(ctx, a.clock()), statusKeyboard(), &screen{status: true})
+	key, err := a.postScreen(ctx, chatID, a.renderStatus(ctx, a.clock(), nil), statusKeyboard(), nil)
 	if err != nil || key.messageID == 0 {
 		return
 	}
@@ -106,12 +106,7 @@ func (a *application) stopStatusLocked(ctx context.Context, chatID int64, note s
 
 // watchStatus keeps status messages up to date until ctx ends.
 func (a *application) watchStatus(ctx context.Context) {
-	for {
-		a.checkStatus(ctx, a.clock())
-		if !waitFor(ctx, statusInterval) {
-			return
-		}
-	}
+	a.every(ctx, statusInterval, "the status message", func(ctx context.Context) { a.checkStatus(ctx, a.clock()) })
 }
 
 // checkStatus brings every chat's status message up to date. With none, it
@@ -122,7 +117,8 @@ func (a *application) checkStatus(ctx context.Context, now time.Time) {
 	if len(chats) == 0 {
 		return
 	}
-	text := a.renderStatus(ctx, now)
+	list, _ := a.recentList()
+	text := a.renderStatus(ctx, now, list.torrents)
 	for _, chatID := range slices.Sorted(maps.Keys(chats)) {
 		a.updateStatus(ctx, chatID, text)
 	}
@@ -142,7 +138,6 @@ func (a *application) updateStatus(ctx context.Context, chatID int64, text strin
 	if !ok {
 		return errNoStatus
 	}
-	key := screenKey{chatID, status.Message}
 	err := a.retryTelegram(ctx, func() error {
 		_, err := a.bot.EditMessageText(ctx, &telegram.EditMessageTextParams{
 			ChatID: chatID, MessageID: status.Message, Text: text, ReplyMarkup: statusKeyboard(),
@@ -157,14 +152,11 @@ func (a *application) updateStatus(ctx context.Context, chatID int64, text strin
 			if saveErr := a.state.update(func(data *stateData) { delete(data.Status, chatID) }); saveErr != nil {
 				a.logger.Printf("[ERROR] saving the status message: %s", saveErr)
 			}
-			a.screens.forget(key)
 		} else {
 			a.logger.Printf("[ERROR] Update the status message: %s", clean)
 		}
 		return errors.New(clean)
 	}
-	// After a restart, the bot learns again what the message is.
-	a.screens.put(key, &screen{status: true})
 	return nil
 }
 
@@ -184,14 +176,15 @@ func (a *application) pressStatus(ctx context.Context, key screenKey) (string, b
 	if status.Message != key.messageID {
 		return errNoStatus.Error(), true
 	}
-	if err := a.updateStatus(ctx, key.chatID, a.renderStatus(ctx, a.clock())); err != nil {
-		return err.Error(), true
+	if err := a.updateStatus(ctx, key.chatID, a.renderStatus(ctx, a.clock(), nil)); err != nil {
+		return plainError(err), true
 	}
 	return "Updated", false
 }
 
-// renderStatus describes rTorrent now.
-func (a *application) renderStatus(ctx context.Context, now time.Time) string {
+// renderStatus describes rTorrent now. torrents are a recent list of every
+// torrent, or nil to ask for one.
+func (a *application) renderStatus(ctx context.Context, now time.Time, torrents rtapi.Torrents) string {
 	var text strings.Builder
 	text.WriteString("📊 rTorrent status")
 	stats, err := a.rtorrent.StatsContext(ctx)
@@ -199,12 +192,11 @@ func (a *application) renderStatus(ctx context.Context, now time.Time) string {
 	if err == nil {
 		down, up, err = a.rtorrent.SpeedsContext(ctx)
 	}
-	var torrents rtapi.Torrents
-	if err == nil {
-		torrents, err = a.rtorrent.ListContext(ctx, rtapi.ListOptions{})
+	if err == nil && torrents == nil {
+		torrents, err = a.rtorrent.ListContext(ctx, rtapi.ListOptions{Brief: true})
 	}
 	if err != nil {
-		fmt.Fprintf(&text, "\n🔴 rTorrent is not answering: %s\nUpdated %s", err, now.Format("15:04"))
+		fmt.Fprintf(&text, "\n🔴 rTorrent is not answering: %s\nUpdated %s", outage(err), now.Format("15:04"))
 		return text.String()
 	}
 	limit := func(rate uint64) string {
@@ -218,7 +210,7 @@ func (a *application) renderStatus(ctx context.Context, now time.Time) string {
 
 	downloading, uploading, errored := 0, 0, 0
 	for _, torrent := range torrents {
-		if torrent.State == rtapi.Leeching {
+		if stateOf(torrent) == rtapi.Leeching {
 			downloading++
 		}
 		if torrent.State == rtapi.Error {
@@ -248,9 +240,7 @@ func (a *application) renderStatus(ctx context.Context, now time.Time) string {
 	if free, err := a.freeSpace(ctx, torrents); err == nil {
 		fmt.Fprintf(&text, "\nFree space: %s", formatBytes(free))
 	}
-	var quiet *quietHours
-	a.state.read(func(data *stateData) { quiet = data.Quiet })
-	if quiet != nil && quiet.Saved != nil {
+	if quiet, ok := a.quietHours(); ok && quiet.Saved != nil {
 		fmt.Fprintf(&text, "\n🌙 Quiet hours until %s", quiet.End)
 	}
 	fmt.Fprintf(&text, "\nUpdated %s", now.Format("15:04"))

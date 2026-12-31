@@ -1,11 +1,15 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"fmt"
+	"maps"
 	"slices"
+	"strconv"
 	"strings"
 
+	"github.com/go-telegram/bot/models"
 	"github.com/pyed/rtapi"
 )
 
@@ -22,6 +26,15 @@ func renderTorrentDetailsWithPrefixes(torrents rtapi.Torrents, prefixes map[stri
 	for _, torrent := range torrents {
 		output.WriteString(formatTorrent(torrent, torrentRef(torrent, prefixes)))
 		output.WriteString("\n\n")
+	}
+	return output.String()
+}
+
+// renderDownloads lists downloads with how far along they are.
+func renderDownloads(torrents rtapi.Torrents, prefixes map[string]string) string {
+	var output strings.Builder
+	for _, torrent := range torrents {
+		fmt.Fprintf(&output, "<%s> %s\n%s\n\n", torrentRef(torrent, prefixes), torrent.Name, formatDownload(torrent))
 	}
 	return output.String()
 }
@@ -46,7 +59,7 @@ func (a *application) head(ctx context.Context, chatID int64, arguments []string
 		var err error
 		n, err = parseCount(arguments, 5, int(^uint(0)>>1))
 		if err != nil {
-			a.send(ctx, chatID, "head: "+err.Error())
+			a.send(ctx, chatID, "head: "+plainError(err))
 			return
 		}
 	}
@@ -62,7 +75,7 @@ func (a *application) tail(ctx context.Context, chatID int64, arguments []string
 		var err error
 		n, err = parseCount(arguments, 5, int(^uint(0)>>1))
 		if err != nil {
-			a.send(ctx, chatID, "tail: "+err.Error())
+			a.send(ctx, chatID, "tail: "+plainError(err))
 			return
 		}
 	}
@@ -81,9 +94,9 @@ func (a *application) active(ctx context.Context, chatID int64) {
 }
 
 func (a *application) liveList(ctx context.Context, chatID int64, label string, selectView func(rtapi.Torrents) rtapi.Torrents) {
-	torrents, err := a.torrents(ctx, chatID)
+	torrents, err := a.torrents(ctx, chatID, false)
 	if err != nil {
-		a.send(ctx, chatID, label+": "+err.Error())
+		a.send(ctx, chatID, label+": "+plainError(err))
 		return
 	}
 	view := selectView(torrents)
@@ -100,7 +113,7 @@ func (a *application) liveList(ctx context.Context, chatID int64, label string, 
 			if !a.wait(liveCtx) {
 				return
 			}
-			updated, err := a.torrents(liveCtx, chatID)
+			updated, err := a.torrents(liveCtx, chatID, false)
 			if err != nil {
 				a.logger.Printf("%s: %s", label, err)
 				continue
@@ -119,7 +132,7 @@ func (a *application) liveList(ctx context.Context, chatID int64, label string, 
 func (a *application) latest(ctx context.Context, chatID int64, arguments []string) {
 	n, err := parseCount(arguments, 5, int(^uint(0)>>1))
 	if err != nil {
-		a.send(ctx, chatID, "latest: "+err.Error())
+		a.send(ctx, chatID, "latest: "+plainError(err))
 		return
 	}
 	a.showList(ctx, chatID, listSpec{kind: "latest", count: n})
@@ -127,10 +140,10 @@ func (a *application) latest(ctx context.Context, chatID int64, arguments []stri
 
 func (a *application) search(ctx context.Context, chatID int64, arguments []string) {
 	if len(arguments) == 0 {
-		a.send(ctx, chatID, "search: needs an argument")
+		a.send(ctx, chatID, "search: give "+filterUsage)
 		return
 	}
-	a.showList(ctx, chatID, listSpec{kind: "search", query: strings.ToLower(strings.Join(arguments, " "))})
+	a.showList(ctx, chatID, listSpec{kind: "search", query: strings.Join(arguments, " ")})
 }
 
 func (a *application) downs(ctx context.Context, chatID int64) {
@@ -155,12 +168,9 @@ func (a *application) paused(ctx context.Context, chatID int64) {
 
 // info sends a card with buttons for each torrent.
 func (a *application) info(ctx context.Context, chatID int64, references []string) {
-	torrents, err := a.selected(ctx, chatID, references, false)
-	if err == nil {
-		err = a.rtorrent.TrackersContext(ctx, torrents)
-	}
+	torrents, err := a.selected(ctx, references, false)
 	if err != nil {
-		a.send(ctx, chatID, "info: "+err.Error())
+		a.send(ctx, chatID, "info: "+plainError(err))
 		return
 	}
 	for _, torrent := range torrents {
@@ -168,44 +178,115 @@ func (a *application) info(ctx context.Context, chatID int64, references []strin
 	}
 }
 
+// trackers answers /trackers with what each tracker's torrents add up to, the
+// trackers with the most torrents first, and buttons that list them.
 func (a *application) trackers(ctx context.Context, chatID int64) {
-	torrents, err := a.torrents(ctx, chatID)
+	torrents, err := a.torrents(ctx, chatID, false)
 	if err == nil {
 		err = a.rtorrent.TrackersContext(ctx, torrents)
 	}
 	if err != nil {
-		a.send(ctx, chatID, "trackers: "+err.Error())
+		a.send(ctx, chatID, "trackers: "+plainError(err))
 		return
 	}
-	counts := make(map[string]int)
+	if len(torrents) == 0 {
+		a.send(ctx, chatID, "trackers: No torrents")
+		return
+	}
+	totals := totalsBy(torrents, func(torrent *rtapi.Torrent) string { return trackerHost(torrent.Tracker) })
+	hosts := slices.SortedFunc(maps.Keys(totals), func(x, y string) int {
+		return cmp.Or(cmp.Compare(totals[y].count, totals[x].count), cmp.Compare(x, y))
+	})
+	groups := make([]group, len(hosts))
+	for i, host := range hosts {
+		sum := totals[host]
+		line := fmt.Sprintf("%s: %s, %s, ↑ %s", host, plural(sum.count, "torrent"), formatBytes(sum.size), formatBytes(sum.up))
+		if sum.errors > 0 {
+			line += fmt.Sprintf(", %d with errors", sum.errors)
+		}
+		groups[i] = group{name: host, line: line, count: sum.count}
+	}
+	text, keyboard := renderGroups("Trackers", groups, "to", "Tap a tracker to list its torrents.")
+	a.sendScreen(ctx, chatID, text, keyboard, &screen{trackers: hosts})
+}
+
+// groupTotal is what the torrents of one tracker or label add up to.
+type groupTotal struct {
+	count, errors int
+	size, up      uint64 // the data they have, and what they uploaded
+}
+
+// totalsBy adds torrents up by what key says of each.
+func totalsBy(torrents rtapi.Torrents, key func(*rtapi.Torrent) string) map[string]groupTotal {
+	totals := make(map[string]groupTotal)
 	for _, torrent := range torrents {
-		counts[trackerHost(torrent.Tracker)]++
+		total := totals[key(torrent)]
+		total.count++
+		if torrent.State == rtapi.Error {
+			total.errors++
+		}
+		total.size += torrent.Completed
+		total.up += torrent.UpTotal
+		totals[key(torrent)] = total
 	}
-	keys := make([]string, 0, len(counts))
-	for key := range counts {
-		keys = append(keys, key)
+	return totals
+}
+
+// A group is the torrents of one tracker or label, as /trackers and /labels
+// list them.
+type group struct {
+	name  string // on its button
+	line  string // in the text
+	count int
+}
+
+// maxGroupButtons is how many trackers or labels have buttons.
+const maxGroupButtons = 50
+
+// renderGroups renders a line for each of groups that a message has room for,
+// and buttons for the first maxGroupButtons, which send verb and the group's
+// index.
+func renderGroups(heading string, groups []group, verb, footer string) (string, *models.InlineKeyboardMarkup) {
+	var text strings.Builder
+	text.WriteString(heading)
+	for i, group := range groups {
+		if telegramLength(text.String()+group.line) > maxPageText {
+			fmt.Fprintf(&text, "\nand %d more", len(groups)-i)
+			break
+		}
+		text.WriteString("\n" + group.line)
 	}
-	slices.Sort(keys)
-	var output strings.Builder
-	for _, key := range keys {
-		fmt.Fprintf(&output, "%d - %s\n", counts[key], key)
+	text.WriteString("\n\n" + footer)
+	var rows [][]models.InlineKeyboardButton
+	for i, group := range groups[:min(len(groups), maxGroupButtons)] {
+		if i%2 == 0 {
+			rows = append(rows, nil)
+		}
+		last := &rows[len(rows)-1]
+		*last = append(*last, button(fmt.Sprintf("%s (%d)", buttonName(group.name), group.count), verb+":"+strconv.Itoa(i)))
 	}
-	if output.Len() == 0 {
-		a.send(ctx, chatID, "No trackers")
-		return
+	return text.String(), &models.InlineKeyboardMarkup{InlineKeyboard: rows}
+}
+
+// pressGroup lists the torrents of the tracker or label that a button names:
+// one of names, by its index.
+func (a *application) pressGroup(ctx context.Context, key screenKey, kind string, names []string, choice string) (string, bool) {
+	index, err := strconv.Atoi(choice)
+	if err != nil || index < 0 || index >= len(names) {
+		return "This button no longer applies.", true
 	}
-	a.send(ctx, chatID, output.String())
+	return a.redrawList(ctx, key, listSpec{kind: kind, query: names[index]}, 0, "")
 }
 
 func (a *application) stats(ctx context.Context, chatID int64) {
 	statistics, err := a.rtorrent.StatsContext(ctx)
 	if err != nil {
-		a.send(ctx, chatID, "stats: "+err.Error())
+		a.send(ctx, chatID, "stats: "+plainError(err))
 		return
 	}
-	torrents, err := a.torrents(ctx, chatID)
+	torrents, err := a.torrents(ctx, chatID, false)
 	if err != nil {
-		a.send(ctx, chatID, "stats: "+err.Error())
+		a.send(ctx, chatID, "stats: "+plainError(err))
 		return
 	}
 	var loadedUp, loadedDown uint64
@@ -231,14 +312,14 @@ func (a *application) stats(ctx context.Context, chatID int64) {
 }
 
 func (a *application) count(ctx context.Context, chatID int64) {
-	torrents, err := a.torrents(ctx, chatID)
+	torrents, err := a.torrents(ctx, chatID, false)
 	if err != nil {
-		a.send(ctx, chatID, "count: "+err.Error())
+		a.send(ctx, chatID, "count: "+plainError(err))
 		return
 	}
 	counts := map[string]int{}
 	for _, torrent := range torrents {
-		counts[torrent.State]++
+		counts[stateOf(torrent)]++
 	}
 	a.send(ctx, chatID, fmt.Sprintf("Leeching: %d\nSeeding: %d\nComplete: %d\nStopped: %d\nHashing: %d\nError: %d\n\nTotal: %d",
 		counts[rtapi.Leeching], counts[rtapi.Seeding], counts[rtapi.Complete], counts[rtapi.Stopped], counts[rtapi.Hashing], counts[rtapi.Error], len(torrents)))
@@ -247,7 +328,7 @@ func (a *application) count(ctx context.Context, chatID int64) {
 func (a *application) speed(ctx context.Context, chatID int64) {
 	down, up, err := a.rtorrent.SpeedsContext(ctx)
 	if err != nil {
-		a.send(ctx, chatID, "speed: "+err.Error())
+		a.send(ctx, chatID, "speed: "+plainError(err))
 		return
 	}
 	text := fmt.Sprintf("↓ %s ↑ %s", formatBytes(down), formatBytes(up))
@@ -262,7 +343,7 @@ func (a *application) speed(ctx context.Context, chatID int64) {
 			}
 			down, up, err := a.rtorrent.SpeedsContext(liveCtx)
 			if err != nil {
-				a.edit(liveCtx, chatID, messageID, "speed: "+err.Error())
+				a.edit(liveCtx, chatID, messageID, "speed: "+plainError(err))
 				return
 			}
 			next := fmt.Sprintf("↓ %s ↑ %s", formatBytes(down), formatBytes(up))

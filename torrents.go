@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -85,55 +86,49 @@ func torrentRef(torrent *rtapi.Torrent, prefixes map[string]string) string {
 	return hash
 }
 
-// resolveTorrent returns the one torrent whose hash starts with reference,
-// which may be as short as one character. A prefix copied from a list with
-// its angle brackets also works.
-func resolveTorrent(torrents rtapi.Torrents, reference string) (*rtapi.Torrent, error) {
+// trimReference is the start of a hash as typed, or copied from a list with
+// its angle brackets, in the form references are compared in.
+func trimReference(reference string) string {
 	reference = strings.ToLower(strings.TrimSpace(reference))
-	reference = strings.TrimSuffix(strings.TrimPrefix(reference, "<"), ">")
+	return strings.TrimSuffix(strings.TrimPrefix(reference, "<"), ">")
+}
+
+var errNoReference = errors.New("at least one torrent hash is required")
+
+// resolveHash returns the one of hashes that starts with reference, which may
+// be as short as one character.
+func resolveHash(hashes []string, reference string) (string, error) {
+	reference = trimReference(reference)
 	if reference == "" {
-		return nil, errors.New("a torrent hash prefix is required")
+		return "", errors.New("a torrent hash prefix is required")
 	}
-	var match *rtapi.Torrent
-	matches := 0
-	for _, torrent := range torrents {
-		if strings.HasPrefix(strings.ToLower(torrent.Hash), reference) {
-			match = torrent
+	match, matches := "", 0
+	for _, hash := range hashes {
+		if len(hash) >= len(reference) && strings.EqualFold(hash[:len(reference)], reference) {
+			match = hash
 			matches++
 		}
 	}
 	switch matches {
 	case 0:
-		return nil, fmt.Errorf("no torrent matches hash prefix %q", reference)
+		return "", fmt.Errorf("no torrent matches hash prefix %q", reference)
 	case 1:
 		return match, nil
 	}
-	return nil, fmt.Errorf("hash prefix %q matches %d torrents; give more of the hash", reference, matches)
+	return "", fmt.Errorf("hash prefix %q matches %d torrents; give more of the hash", reference, matches)
 }
 
-func selectTorrents(torrents rtapi.Torrents, references []string, allowAll bool) (rtapi.Torrents, error) {
-	if len(references) == 0 {
-		return nil, errors.New("at least one torrent hash is required")
-	}
-	if allowAll && len(references) == 1 && strings.EqualFold(references[0], "all") {
-		if len(torrents) == 0 {
-			return nil, errors.New("no torrents are loaded")
-		}
-		return torrents, nil
-	}
-	selected := make(rtapi.Torrents, 0, len(references))
-	seen := make(map[string]struct{}, len(references))
+// selectHashes returns the hashes references name, each once.
+func selectHashes(hashes, references []string) ([]string, error) {
+	selected := make([]string, 0, len(references))
 	for _, reference := range references {
-		torrent, err := resolveTorrent(torrents, reference)
+		hash, err := resolveHash(hashes, reference)
 		if err != nil {
 			return nil, err
 		}
-		key := strings.ToLower(torrent.Hash)
-		if _, duplicate := seen[key]; duplicate {
-			continue
+		if !slices.Contains(selected, hash) {
+			selected = append(selected, hash)
 		}
-		seen[key] = struct{}{}
-		selected = append(selected, torrent)
 	}
 	return selected, nil
 }
@@ -145,27 +140,114 @@ func trackerHost(tracker *url.URL) string {
 	return tracker.Hostname()
 }
 
-func formatTorrent(torrent *rtapi.Torrent, reference string) string {
-	return fmt.Sprintf("<%s> %s\n%s %s (%s) ↓ %s ↑ %s R: %.2f",
-		reference, torrent.Name, torrent.State, formatBytes(torrent.Completed), torrent.Percent,
-		formatBytes(torrent.DownRate), formatBytes(torrent.UpRate), torrent.Ratio)
+// hashesOf returns torrents' hashes.
+func hashesOf(torrents rtapi.Torrents) []string {
+	hashes := make([]string, len(torrents))
+	for i, torrent := range torrents {
+		hashes[i] = torrent.Hash
+	}
+	return hashes
 }
 
+// stateOf is the state the bot shows a torrent in. rTorrent goes on calling a
+// torrent leeching once it has every file it was told to download, while its
+// other files are skipped; it only seeds then.
+func stateOf(torrent *rtapi.Torrent) string {
+	if torrent.State == rtapi.Leeching && torrent.Partial {
+		return rtapi.Seeding
+	}
+	return torrent.State
+}
+
+func formatTorrent(torrent *rtapi.Torrent, reference string) string {
+	text := fmt.Sprintf("<%s> %s\n%s %s (%s) ↓ %s ↑ %s R: %.2f",
+		reference, torrent.Name, stateOf(torrent), formatBytes(torrent.Completed), torrent.Percent,
+		formatBytes(torrent.DownRate), formatBytes(torrent.UpRate), torrent.Ratio)
+	if torrent.ETA > 0 {
+		text += " ETA: " + formatETA(torrent)
+	}
+	return text
+}
+
+// progressBar draws how much of what a torrent downloads it has.
+func progressBar(torrent *rtapi.Torrent) string {
+	const steps = 10
+	filled := 0
+	if total := torrent.Completed + torrent.Left; total > 0 {
+		filled = int(steps * float64(torrent.Completed) / float64(total))
+	}
+	return strings.Repeat("▓", filled) + strings.Repeat("░", steps-filled)
+}
+
+// formatDownload describes a download: how much it has of what it downloads,
+// without the files it skips, how fast it goes, and how long the rest takes.
+func formatDownload(torrent *rtapi.Torrent) string {
+	if strings.HasSuffix(torrent.Name, ".meta") {
+		return "Fetching its details from peers"
+	}
+	total := torrent.Completed + torrent.Left
+	percent := 0.0
+	if total > 0 {
+		percent = 100 * float64(torrent.Completed) / float64(total)
+	}
+	left := "not moving"
+	if torrent.ETA > 0 {
+		left = formatETA(torrent) + " left"
+	}
+	return fmt.Sprintf("%s %.1f%% of %s · ↓ %s/s · %s", progressBar(torrent), percent, formatBytes(total), formatBytes(torrent.DownRate), left)
+}
+
+// formatTorrentInfo is the text of a torrent's card. Fields that say nothing,
+// as for a torrent not from GetTorrent, are left out.
 func formatTorrentInfo(torrent *rtapi.Torrent) string {
-	info := fmt.Sprintf("%s\n%s %s (%s) ↓ %s ↑ %s R: %.2f UP: %s\nAdded: %s, ETA: %s\nTracker: %s",
-		torrent.Name, torrent.State, formatBytes(torrent.Completed), torrent.Percent,
-		formatBytes(torrent.DownRate), formatBytes(torrent.UpRate), torrent.Ratio,
-		formatBytes(torrent.UpTotal), timeFromUnix(torrent.Added()), formatETA(torrent), trackerHost(torrent.Tracker))
+	var info strings.Builder
+	size := formatBytes(torrent.Completed)
+	if torrent.Completed < torrent.Size {
+		size += " of " + formatBytes(torrent.Size)
+	}
+	fmt.Fprintf(&info, "%s\n%s %s (%s) ↓ %s ↑ %s R: %.2f UP: %s",
+		torrent.Name, stateOf(torrent), size, torrent.Percent,
+		formatBytes(torrent.DownRate), formatBytes(torrent.UpRate), torrent.Ratio, formatBytes(torrent.UpTotal))
+	if torrent.Completed < torrent.Size && !torrent.Partial {
+		fmt.Fprintf(&info, "\n%s %s left, ETA: %s", progressBar(torrent), formatBytes(torrent.Left), formatETA(torrent))
+	}
+	if wanted := torrent.Completed + torrent.Left; wanted < torrent.Size {
+		fmt.Fprintf(&info, "\nSkipping %s of its files", formatBytes(torrent.Size-wanted))
+	}
+	if torrent.Peers > 0 {
+		fmt.Fprintf(&info, "\nPeers: %d connected, %d of them seeds", torrent.Peers, torrent.Seeds)
+	}
+	fmt.Fprintf(&info, "\nAdded: %s", timeFromUnix(torrent.Added()))
+	if torrent.Finished > 0 {
+		fmt.Fprintf(&info, "\nFinished: %s, %s ago", timeFromUnix(torrent.Finished), formatSpan(time.Since(time.Unix(int64(torrent.Finished), 0))))
+	}
+	fmt.Fprintf(&info, "\nTracker: %s", trackerHost(torrent.Tracker))
+	if torrent.TrackerCount > 1 {
+		fmt.Fprintf(&info, ", the first of %d", torrent.TrackerCount)
+	}
+	if folder := torrentFolder(torrent); folder != "" {
+		info.WriteString("\nFolder: " + folder)
+	}
 	if label := labelOf(torrent); label != "" {
-		info += "\nLabel: " + label
+		info.WriteString("\nLabel: " + label)
 	}
 	if torrent.Message != "" {
-		info += "\n" + torrent.Message
+		info.WriteString("\n" + cutText(torrent.Message, maxCardMessage))
 	}
 	if unregistered(torrent) {
-		info += "\nIts tracker no longer has it."
+		info.WriteString("\nIts tracker no longer has it.")
 	}
-	return info
+	return info.String()
+}
+
+// torrentFolder is the folder a torrent was added to, as rTorrent sees it,
+// or "" when that is not known.
+func torrentFolder(torrent *rtapi.Torrent) string {
+	folder := filepath.ToSlash(torrent.Directory)
+	if folder != "" && torrent.MultiFile {
+		folder = path.Dir(folder)
+	}
+	return folder
 }
 
 // newestFirst orders torrents by when they were added, the newest first.
@@ -177,14 +259,68 @@ func timeFromUnix(seconds uint64) string {
 	return time.Unix(int64(seconds), 0).Format("2006-01-02 15:04")
 }
 
+const oneDay = 24 * time.Hour
+
 func formatETA(torrent *rtapi.Torrent) string {
 	switch {
-	case torrent.Size > 0 && torrent.Completed >= torrent.Size:
+	case torrent.Partial, torrent.Size > 0 && torrent.Completed >= torrent.Size:
 		return "done"
 	case torrent.ETA == 0:
 		return "unknown" // stalled, or the size is not known yet
+	case torrent.ETA > uint64(365*oneDay/time.Second):
+		return "over a year"
 	}
-	return (time.Duration(torrent.ETA) * time.Second).String()
+	return formatSpan(time.Duration(torrent.ETA) * time.Second)
+}
+
+// formatSpan writes a length of time in its two largest units: 3d4h, 2h5m,
+// or 1m30s, and in days alone from 10 days on.
+func formatSpan(d time.Duration) string {
+	units := []struct {
+		length time.Duration
+		name   string
+	}{{oneDay, "d"}, {time.Hour, "h"}, {time.Minute, "m"}, {time.Second, "s"}}
+	for i, unit := range units[:len(units)-1] {
+		if d < unit.length {
+			continue
+		}
+		text := fmt.Sprintf("%d%s", d/unit.length, unit.name)
+		if rest := d % unit.length / units[i+1].length; rest > 0 && d < 10*oneDay {
+			text += fmt.Sprintf("%d%s", rest, units[i+1].name)
+		}
+		return text
+	}
+	return fmt.Sprintf("%ds", max(d, 0)/time.Second)
+}
+
+const (
+	// maxCutName and maxCutMessage are how much of a name and a message a
+	// page shows when whole ones do not fit a message.
+	maxCutName    = 150
+	maxCutMessage = 150
+	// maxCardMessage is how much of a tracker's message, which can be any
+	// length, a message about one torrent shows.
+	maxCardMessage = 1000
+)
+
+// cutText is text cut to limit, as telegramLength measures.
+func cutText(text string, limit int) string {
+	if telegramLength(text) <= limit {
+		return text
+	}
+	return telegramPrefix(text, limit-1) + "…"
+}
+
+// cutLong returns torrents with their names and messages cut, for a page that
+// would otherwise be too long for a message.
+func cutLong(torrents rtapi.Torrents) rtapi.Torrents {
+	cut := make(rtapi.Torrents, len(torrents))
+	for i, torrent := range torrents {
+		short := *torrent
+		short.Name, short.Message = cutText(torrent.Name, maxCutName), cutText(torrent.Message, maxCutMessage)
+		cut[i] = &short
+	}
+	return cut
 }
 
 func deletionRelative(root, target string) (string, error) {
@@ -210,8 +346,9 @@ func containedRelative(root, target string) (string, error) {
 	return relative, nil
 }
 
-// dataPath returns where a torrent keeps its data, or "" when rTorrent has not
-// said. d.base_path is only reported once rTorrent opens a torrent, so unopened
+// dataPath returns where a torrent keeps its data, as rTorrent sees it, or ""
+// when rTorrent has not said; a.dataPath returns where that is on this
+// machine. d.base_path is only reported once rTorrent opens a torrent, so unopened
 // torrents are located from d.directory. A single-file torrent's file is named
 // after the torrent unless libtorrent had to replace a '/' in the name.
 func dataPath(torrent *rtapi.Torrent) string {
@@ -227,15 +364,6 @@ func dataPath(torrent *rtapi.Torrent) string {
 	default:
 		return filepath.Join(torrent.Directory, torrent.Name)
 	}
-}
-
-// canonicalPath is path with symbolic links resolved, as far as they exist.
-func canonicalPath(path string) string {
-	resolved, err := filepath.EvalSymlinks(path)
-	if err == nil {
-		return filepath.Clean(resolved)
-	}
-	return filepath.Clean(path)
 }
 
 func validateTorrentData(rootPath, targetPath string) (*os.Root, string, error) {

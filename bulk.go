@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/go-telegram/bot/models"
@@ -23,15 +24,16 @@ import (
 // the user did not see.
 
 const (
-	bulkMenu    = ""      // the menu of actions
-	bulkPick    = "pick"  // choosing a label
-	bulkStart   = "start" // the rest are actions awaiting confirmation
-	bulkStop    = "stop"
-	bulkCheck   = "check"
-	bulkLabel   = "label"
-	bulkDel     = "del"
-	bulkDelData = "deldata"
-	bulkDone    = "done" // the outcome, with a way back to the list
+	bulkMenu     = ""      // the menu of actions
+	bulkPick     = "pick"  // choosing a label
+	bulkStart    = "start" // the rest are actions awaiting confirmation
+	bulkStop     = "stop"
+	bulkCheck    = "check"
+	bulkAnnounce = "announce"
+	bulkLabel    = "label"
+	bulkDel      = "del"
+	bulkDelData  = "deldata"
+	bulkDone     = "done" // the outcome, with a way back to the list
 	// maxBulkNames is how many torrents a confirmation or outcome names.
 	maxBulkNames = 10
 )
@@ -48,13 +50,13 @@ type bulkAction struct {
 
 // describe names count torrents of a list, as "25 torrents with errors".
 func (spec listSpec) describe(count int) string {
-	torrents := plural(count, "torrent")
+	torrents, query := plural(count, "torrent"), cutText(spec.query, maxCutName)
 	switch spec.kind {
 	case "list":
 		if spec.query == "" {
 			return "all " + torrents
 		}
-		return fmt.Sprintf("%s whose tracker matches %q", torrents, spec.query)
+		return fmt.Sprintf("%s whose tracker matches %q", torrents, query)
 	case "down":
 		return torrents + " downloading"
 	case "seeding":
@@ -66,14 +68,23 @@ func (spec listSpec) describe(count int) string {
 	case "errors":
 		return torrents + " with errors"
 	case "search":
-		return fmt.Sprintf("%s whose name contains %q", torrents, spec.query)
+		if filter, err := parseFilter(spec.query); err == nil && filter.words {
+			words := quotedFields(query)
+			for i, word := range words {
+				words[i] = strconv.Quote(word)
+			}
+			return torrents + " whose name contains " + strings.Join(words, " and ")
+		}
+		return fmt.Sprintf("%s matching %s", torrents, query)
 	case "latest":
 		return "the " + torrents + " added last"
 	case "label":
 		if spec.query == "" {
 			return torrents + " without a label"
 		}
-		return fmt.Sprintf("%s labelled %s", torrents, spec.query)
+		return fmt.Sprintf("%s labelled %s", torrents, query)
+	case "tracker":
+		return fmt.Sprintf("%s of the tracker %s", torrents, query)
 	case "unregistered":
 		return fmt.Sprintf("%s their tracker no longer has", torrents)
 	}
@@ -93,7 +104,7 @@ func plural(count int, thing string) string {
 // whole library.
 func (a *application) bulkAllows(spec listSpec, action string) bool {
 	switch action {
-	case bulkStart, bulkStop, bulkCheck, bulkLabel, bulkPick:
+	case bulkStart, bulkStop, bulkCheck, bulkAnnounce, bulkLabel, bulkPick:
 		return true
 	case bulkDel:
 		return spec.kind != "list" || spec.query != ""
@@ -121,7 +132,7 @@ func namesOf(torrents rtapi.Torrents) string {
 			fmt.Fprintf(&text, "\n• and %d more", len(torrents)-i)
 			break
 		}
-		text.WriteString("\n• " + torrent.Name)
+		text.WriteString("\n• " + cutText(torrent.Name, maxCutName))
 	}
 	return text.String()
 }
@@ -134,13 +145,9 @@ func (a *application) pressBulk(ctx context.Context, key screenKey, scr *screen,
 	}
 	torrents, _, err := a.listTorrents(ctx, key.chatID, *scr.list)
 	if err != nil {
-		return err.Error(), true
+		return plainError(err), true
 	}
-	hashes := make([]string, len(torrents))
-	for i, torrent := range torrents {
-		hashes[i] = torrent.Hash
-	}
-	return a.redrawBulk(ctx, key, &screen{bulk: &bulkAction{spec: *scr.list, page: scr.page, hashes: hashes, action: action}}, "")
+	return a.redrawBulk(ctx, key, &screen{bulk: &bulkAction{spec: *scr.list, page: scr.page, hashes: hashesOf(torrents), action: action}}, "")
 }
 
 // pressBulkAction chooses an action from a bulk menu: a label picker for
@@ -162,7 +169,7 @@ func (a *application) redrawBulk(ctx context.Context, key screenKey, scr *screen
 	bulk := scr.bulk
 	current, _, err := a.listTorrents(ctx, key.chatID, bulk.spec)
 	if err != nil {
-		return err.Error(), true
+		return plainError(err), true
 	}
 	targets := bulkTargets(current, bulk.hashes)
 	if len(targets) == 0 {
@@ -174,7 +181,7 @@ func (a *application) redrawBulk(ctx context.Context, key screenKey, scr *screen
 	if bulk.action == bulkPick {
 		all, err := a.rtorrent.ListContext(ctx, rtapi.ListOptions{})
 		if err != nil {
-			return err.Error(), true
+			return plainError(err), true
 		}
 		next.picks = labelChoices(all)
 		text = fmt.Sprintf("Label %s: choose a label, or reply to this message with a new one.%s", bulk.spec.describe(len(targets)), namesOf(targets))
@@ -184,9 +191,9 @@ func (a *application) redrawBulk(ctx context.Context, key screenKey, scr *screen
 		text, keyboard = a.renderBulk(bulk, targets)
 	}
 	if err := a.editScreen(ctx, key, text, keyboard); err != nil {
-		return err.Error(), true
+		return plainError(err), true
 	}
-	a.screens.put(key, &next)
+	a.remember(key, &next)
 	return toast, false
 }
 
@@ -198,7 +205,7 @@ func (a *application) renderBulk(bulk *bulkAction, targets rtapi.Torrents) (stri
 		text := fmt.Sprintf("What should happen to %s?%s", bulk.spec.describe(count), namesOf(targets))
 		rows := [][]models.InlineKeyboardButton{
 			{button("▶ Start", "ba:"+bulkStart), button("⏸ Stop", "ba:"+bulkStop), button("🔍 Check", "ba:"+bulkCheck)},
-			{button("🏷 Label", "ba:"+bulkPick)},
+			{button("🏷 Label", "ba:"+bulkPick), button("📣 Announce", "ba:"+bulkAnnounce)},
 		}
 		var removals []models.InlineKeyboardButton
 		if a.bulkAllows(bulk.spec, bulkDel) {
@@ -221,6 +228,8 @@ func (a *application) renderBulk(bulk *bulkAction, targets rtapi.Torrents) (stri
 		question, confirm = "Stop "+described+"?", fmt.Sprintf("⏸ Stop %d", count)
 	case bulkCheck:
 		question, confirm = "Verify the data of "+described+"?", fmt.Sprintf("🔍 Check %d", count)
+	case bulkAnnounce:
+		question, confirm = "Have "+described+" announce to their trackers now?", fmt.Sprintf("📣 Announce %d", count)
 	case bulkLabel:
 		if bulk.label == "" {
 			question, confirm = "Remove the label of "+described+"?", fmt.Sprintf("✖ Unlabel %d", count)
@@ -250,10 +259,10 @@ func (a *application) confirmBulk(ctx context.Context, key screenKey, scr *scree
 	if bulk == nil || bulk.action == bulkMenu || bulk.action == bulkPick || bulk.action == bulkDone || !a.bulkAllows(bulk.spec, bulk.action) {
 		return "This button no longer applies.", true
 	}
-	a.screens.forget(key)
+	a.forget(key)
 	working := "Working on it…"
 	if err := a.editScreen(ctx, key, working, nil); err != nil {
-		return err.Error(), true
+		return plainError(err), true
 	}
 	a.launch(ctx, func(bulkCtx context.Context) {
 		a.bulkMu.Lock()
@@ -264,7 +273,7 @@ func (a *application) confirmBulk(ctx context.Context, key screenKey, scr *scree
 			a.send(bulkCtx, key.chatID, outcome)
 			return
 		}
-		a.screens.put(key, &screen{bulk: &bulkAction{spec: bulk.spec, page: bulk.page, action: bulkDone}})
+		a.remember(key, &screen{bulk: &bulkAction{spec: bulk.spec, page: bulk.page, action: bulkDone}})
 	})
 	return working, false
 }
@@ -274,7 +283,7 @@ func (a *application) confirmBulk(ctx context.Context, key screenKey, scr *scree
 func (a *application) runBulk(ctx context.Context, chatID int64, bulk *bulkAction) string {
 	current, _, err := a.listTorrents(ctx, chatID, bulk.spec)
 	if err != nil {
-		return "Nothing was done: " + err.Error()
+		return "Nothing was done: " + plainError(err)
 	}
 	targets := bulkTargets(current, bulk.hashes)
 	if len(targets) == 0 {
@@ -284,52 +293,44 @@ func (a *application) runBulk(ctx context.Context, chatID int64, bulk *bulkActio
 	if left := len(bulk.hashes) - len(targets); left > 0 {
 		note = fmt.Sprintf("\n\nNot touched: %s that left the list meanwhile.", plural(left, "torrent"))
 	}
-	count := plural(len(targets), "torrent")
-	var done string
-	switch bulk.action {
-	case bulkStart:
-		err, done = a.rtorrent.StartContext(ctx, targets...), "Started "+count+"."
-	case bulkStop:
-		err, done = a.rtorrent.StopContext(ctx, targets...), "Stopped "+count+"."
-	case bulkCheck:
-		err, done = a.rtorrent.CheckContext(ctx, targets...), "Checking "+count+"."
-	case bulkLabel:
-		err, done = a.rtorrent.SetLabelContext(ctx, encodeLabel(bulk.label), targets...), fmt.Sprintf("Labelled %s: %s.", count, bulk.label)
-		if bulk.label == "" {
-			done = "Removed the label of " + count + "."
-		}
-	case bulkDel:
-		err, done = a.rtorrent.DeleteMetadataContext(ctx, targets...), "Removed "+count+" from rTorrent; their data stays on disk."
-	case bulkDelData:
-		hashes := make([]string, len(targets))
-		for i, torrent := range targets {
-			hashes[i] = torrent.Hash
-		}
-		return a.removeWithData(ctx, hashes) + note
-	default:
-		return "Nothing was done."
+	if bulk.action == bulkDelData {
+		return a.removeTorrentsWithData(ctx, hashesOf(targets)).report() + note
 	}
+	done, err := a.act(ctx, bulk.action, bulk.label, targets)
 	if err != nil {
-		a.logger.Printf("[ERROR] %s %s: %s", bulk.action, count, err)
-		return mutationError(bulk.action, len(targets), err) + note
+		a.logger.Printf("[ERROR] %s %s: %s", bulk.action, plural(len(targets), "torrent"), err)
+		return mutationError(bulk.action, targets, err) + note
 	}
 	return done + namesOf(targets) + note
 }
 
-// removeWithData removes torrents, named by hash, from rTorrent and deletes
-// their data, with deldata's safeguards: data is deleted only inside
-// -data-root, never through a symbolic link, and never while another torrent
-// may use it. A torrent whose data overlaps that of a torrent that stays
-// loaded is kept, with its data, and nothing is removed while rTorrent has
-// not said where some torrent's data is. Torrents are erased first, and data
-// is deleted only once rTorrent has let go of every torrent that used it. It
-// says what it did.
-func (a *application) removeWithData(ctx context.Context, hashes []string) string {
-	return a.removeTorrentsWithData(ctx, hashes).report()
+// act does an action on targets, other than removing them with their data,
+// and returns what to say when it is done.
+func (a *application) act(ctx context.Context, action, label string, targets rtapi.Torrents) (done string, err error) {
+	count := plural(len(targets), "torrent")
+	switch action {
+	case bulkStart:
+		return "Started " + count + ".", a.rtorrent.StartContext(ctx, targets...)
+	case bulkStop:
+		return "Stopped " + count + ".", a.rtorrent.StopContext(ctx, targets...)
+	case bulkCheck:
+		return "Checking " + count + ".", a.rtorrent.CheckContext(ctx, targets...)
+	case bulkAnnounce:
+		return "Announced " + count + ".", a.rtorrent.AnnounceContext(ctx, targets...)
+	case bulkLabel:
+		done = fmt.Sprintf("Labelled %s: %s.", count, label)
+		if label == "" {
+			done = "Removed the label of " + count + "."
+		}
+		return done, a.rtorrent.SetLabelContext(ctx, encodeLabel(label), targets...)
+	case bulkDel:
+		return "Removed " + count + " from rTorrent; their data stays on disk.", a.rtorrent.DeleteMetadataContext(ctx, targets...)
+	}
+	return "", fmt.Errorf("there is no action %q", action)
 }
 
 // A removal is what removing torrents with their data did. deldata removes
-// one torrent this way, and lists remove many.
+// one torrent this way, and lists and rules remove many.
 type removal struct {
 	// refused says why nothing was done, when nothing was.
 	refused string
@@ -350,8 +351,13 @@ type removal struct {
 	leaving   int
 }
 
-// removeTorrentsWithData removes torrents, named by hash, and deletes their
-// data, as removeWithData describes, and says what it did.
+// removeTorrentsWithData removes torrents, named by hash, from rTorrent and
+// deletes their data, with deldata's safeguards: data is deleted only inside
+// -data-root, never through a symbolic link, and never while another torrent
+// may use it. A torrent whose data overlaps that of a torrent that stays
+// loaded is kept, with its data, and nothing is removed while rTorrent has
+// not said where some torrent's data is. Torrents are erased first, and data
+// is deleted only once rTorrent has let go of every torrent that used it.
 func (a *application) removeTorrentsWithData(ctx context.Context, hashes []string) removal {
 	r := removal{kept: make(map[*rtapi.Torrent]string)}
 	if a.dataRootPath() == "" {
@@ -360,56 +366,61 @@ func (a *application) removeTorrentsWithData(ctx context.Context, hashes []strin
 	}
 	all, err := a.rtorrent.ListContext(ctx, rtapi.ListOptions{})
 	if err != nil {
-		r.refused = err.Error()
+		r.refused = plainError(err)
 		return r
 	}
-	paths, unknown := canonicalPaths(all)
-	if unknown != nil {
-		r.refused = fmt.Sprintf("rTorrent did not report where %s keeps its data, which it may share", unknown.Name)
+	data := a.locate(all)
+	if data.unknown != nil {
+		r.refused = a.unlocated(data.unknown).Error() + ", and they may share it"
 		return r
 	}
 	r.targets = bulkTargets(all, hashes)
 	going := make(map[*rtapi.Torrent]bool)
-	// rTorrent lists a torrent's files only while it has the torrent, so a
-	// multi-file torrent's are listed before it goes: only they are deleted.
-	files := make(map[*rtapi.Torrent][]rtapi.File)
 	for _, torrent := range r.targets {
 		if err := a.checkDeletable(torrent); err != nil {
 			r.kept[torrent] = err.Error()
 			continue
-		}
-		if torrent.MultiFile {
-			list, err := a.rtorrent.FilesContext(ctx, torrent.Hash)
-			if err != nil {
-				r.kept[torrent] = "its files could not be listed: " + err.Error()
-				continue
-			}
-			files[torrent] = list
 		}
 		going[torrent] = true
 	}
 	// A torrent goes only when every torrent that shares its data goes too.
 	overlaps := make(map[*rtapi.Torrent]rtapi.Torrents, len(going))
 	for torrent := range going {
-		for _, other := range all {
-			if other != torrent && overlapCanonical(paths[torrent], paths[other]) {
-				overlaps[torrent] = append(overlaps[torrent], other)
+		overlaps[torrent] = filterTorrents(data.sharing(data.paths[torrent]), func(other *rtapi.Torrent) bool { return other != torrent })
+	}
+	settle := func() {
+		for changed := true; changed; {
+			changed = false
+			for _, torrent := range r.targets {
+				if !going[torrent] {
+					continue
+				}
+				if stays := slices.IndexFunc(overlaps[torrent], func(other *rtapi.Torrent) bool { return !going[other] }); stays >= 0 {
+					delete(going, torrent)
+					r.kept[torrent] = "its data overlaps that of " + overlaps[torrent][stays].Name + ", which stays"
+					changed = true
+				}
 			}
 		}
 	}
-	for changed := true; changed; {
-		changed = false
-		for _, torrent := range r.targets {
-			if !going[torrent] {
-				continue
-			}
-			if stays := slices.IndexFunc(overlaps[torrent], func(other *rtapi.Torrent) bool { return !going[other] }); stays >= 0 {
-				delete(going, torrent)
-				r.kept[torrent] = "its data overlaps that of " + overlaps[torrent][stays].Name + ", which stays"
-				changed = true
-			}
+	settle()
+	// rTorrent lists a torrent's files only while it has the torrent, so a
+	// multi-file torrent's are listed before it goes: only they are deleted.
+	// One whose files cannot be listed stays, and so do those it shares with.
+	files := make(map[*rtapi.Torrent][]rtapi.File)
+	for _, torrent := range r.targets {
+		if !going[torrent] || !torrent.MultiFile {
+			continue
 		}
+		list, err := a.rtorrent.FilesContext(ctx, torrent.Hash)
+		if err != nil {
+			delete(going, torrent)
+			r.kept[torrent] = "its files could not be listed: " + plainError(err)
+			continue
+		}
+		files[torrent] = list
 	}
+	settle()
 
 	leaving := filterTorrents(r.targets, func(torrent *rtapi.Torrent) bool { return going[torrent] })
 	if len(leaving) == 0 {
@@ -423,14 +434,15 @@ func (a *application) removeTorrentsWithData(ctx context.Context, hashes []strin
 		r.unchecked, r.leaving = err, len(leaving)
 		return r
 	}
-	r.erased, r.dataKept, r.leftovers = a.deleteErasedData(leaving, paths, fresh, files)
+	r.erased, r.dataKept, r.leftovers = a.deleteErasedData(leaving, data.paths, fresh, files)
 	for _, torrent := range leaving {
 		if slices.Contains(r.erased, torrent) {
 			continue
 		}
 		r.kept[torrent] = "rTorrent did not remove it"
-		if eraseErr != nil {
-			r.kept[torrent] += ": " + eraseErr.Error()
+		var batch *rtapi.BatchError
+		if errors.As(eraseErr, &batch) {
+			r.kept[torrent] += ": " + refusal(cmp.Or(batch.Failed[torrent.Hash], batch.Err))
 		}
 	}
 	if eraseErr != nil {
@@ -454,7 +466,7 @@ func (r removal) report() string {
 		return "Nothing was done: " + r.refused + "."
 	case r.unchecked != nil:
 		return fmt.Sprintf("rTorrent was asked to remove %s, but they could not be listed afterwards (%s), so no data was deleted. Check the list before trying again.",
-			plural(r.leaving, "torrent"), r.unchecked) + keptReport(r.targets, r.kept)
+			plural(r.leaving, "torrent"), plainError(r.unchecked)) + keptReport(r.targets, r.kept)
 	}
 	var report strings.Builder
 	var size uint64
@@ -500,7 +512,7 @@ func (a *application) deleteErasedData(leaving rtapi.Torrents, paths map[*rtapi.
 		loaded[strings.ToUpper(torrent.Hash)] = true
 	}
 	erased = filterTorrents(leaving, func(torrent *rtapi.Torrent) bool { return !loaded[strings.ToUpper(torrent.Hash)] })
-	freshPaths, unknown := canonicalPaths(fresh)
+	freshData := a.locate(fresh)
 	// Data inside other data goes first, so that a folder holding another
 	// torrent's folder is empty of it by the time the folder's own turn comes.
 	order := slices.Clone(erased)
@@ -508,15 +520,15 @@ func (a *application) deleteErasedData(leaving rtapi.Torrents, paths map[*rtapi.
 	var removed rtapi.Torrents
 	for _, torrent := range order {
 		path := paths[torrent]
-		if unknown != nil {
-			dataKept[torrent] = "rTorrent did not report where " + unknown.Name + " keeps its data, so it may share it"
+		if freshData.unknown != nil {
+			dataKept[torrent] = a.unlocated(freshData.unknown).Error() + ", so it may share it"
 			continue
 		}
-		if user := slices.IndexFunc(fresh, func(other *rtapi.Torrent) bool { return overlapCanonical(path, freshPaths[other]) }); user >= 0 {
-			dataKept[torrent] = "its data overlaps that of " + fresh[user].Name + ", which is loaded"
+		if users := freshData.sharing(path); len(users) > 0 {
+			dataKept[torrent] = "its data overlaps that of " + users[0].Name + ", which is loaded"
 			continue
 		}
-		root, relative, err := validateTorrentData(a.dataRootPath(), dataPath(torrent))
+		root, relative, err := validateTorrentData(a.dataRootPath(), a.dataPath(torrent))
 		if errors.Is(err, fs.ErrNotExist) && slices.ContainsFunc(removed, func(other *rtapi.Torrent) bool { return containsPath(paths[other], path) }) {
 			continue // it went with data deleted before, such as a cross-seed's
 		}
@@ -536,9 +548,9 @@ func (a *application) deleteErasedData(leaving rtapi.Torrents, paths map[*rtapi.
 	// Once every torrent's files are gone, what is left in their folders was
 	// none of theirs.
 	for _, torrent := range removed {
-		if count := a.filesLeft(dataPath(torrent)); count > 0 {
+		if count := a.filesLeft(a.dataPath(torrent)); count > 0 {
 			leftovers[torrent] = fmt.Sprintf("%s that %s not part of it %s in %s", plural(count, "file"),
-				map[bool]string{true: "is", false: "are"}[count == 1], map[bool]string{true: "stays", false: "stay"}[count == 1], dataPath(torrent))
+				map[bool]string{true: "is", false: "are"}[count == 1], map[bool]string{true: "stays", false: "stay"}[count == 1], a.dataPath(torrent))
 		}
 	}
 	return erased, dataKept, leftovers
@@ -623,11 +635,6 @@ func (a *application) filesLeft(path string) int {
 	return count
 }
 
-// pathDepth is how many folders deep path is.
-func pathDepth(path string) int {
-	return strings.Count(filepath.Clean(path), string(filepath.Separator))
-}
-
 // reasons lists, in the order of torrents, each torrent in why with the
 // reason, up to maxBulkNames.
 func reasons(torrents rtapi.Torrents, why map[*rtapi.Torrent]string) string {
@@ -642,7 +649,7 @@ func reasons(torrents rtapi.Torrents, why map[*rtapi.Torrent]string) string {
 			fmt.Fprintf(&text, "\n• and %d more", len(why)-listed)
 			break
 		}
-		fmt.Fprintf(&text, "\n• %s: %s", torrent.Name, reason)
+		fmt.Fprintf(&text, "\n• %s: %s", cutText(torrent.Name, maxCutName), reason)
 		listed++
 	}
 	return text.String()
@@ -651,7 +658,7 @@ func reasons(torrents rtapi.Torrents, why map[*rtapi.Torrent]string) string {
 // checkDeletable says why a torrent's data cannot be deleted, if it cannot:
 // it must be inside -data-root, exist, and not be a symbolic link.
 func (a *application) checkDeletable(torrent *rtapi.Torrent) error {
-	root, _, err := validateTorrentData(a.dataRootPath(), dataPath(torrent))
+	root, _, err := validateTorrentData(a.dataRootPath(), a.dataPath(torrent))
 	if errors.Is(err, fs.ErrNotExist) {
 		return errors.New("it has no data where rTorrent says, so remove it without its data instead")
 	}
@@ -659,32 +666,4 @@ func (a *application) checkDeletable(torrent *rtapi.Torrent) error {
 		return err
 	}
 	return root.Close()
-}
-
-// canonicalPaths returns where each torrent keeps its data, with symbolic
-// links resolved, and a torrent rTorrent has not said that of, if any.
-func canonicalPaths(torrents rtapi.Torrents) (map[*rtapi.Torrent]string, *rtapi.Torrent) {
-	paths := make(map[*rtapi.Torrent]string, len(torrents))
-	var unknown *rtapi.Torrent
-	for _, torrent := range torrents {
-		path := dataPath(torrent)
-		if !filepath.IsAbs(path) {
-			unknown = cmp.Or(unknown, torrent)
-			continue
-		}
-		paths[torrent] = canonicalPath(path)
-	}
-	return paths, unknown
-}
-
-// overlapCanonical reports whether two canonical paths are the same, or one
-// is inside the other.
-func overlapCanonical(left, right string) bool {
-	return left != "" && right != "" && (containsPath(left, right) || containsPath(right, left))
-}
-
-// containsPath reports whether path is dir or inside it.
-func containsPath(dir, path string) bool {
-	relative, err := filepath.Rel(dir, path)
-	return err == nil && (relative == "." || relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator)) && !filepath.IsAbs(relative))
 }

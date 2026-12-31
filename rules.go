@@ -1,0 +1,747 @@
+package main
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"fmt"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/go-telegram/bot/models"
+	"github.com/pyed/rtapi"
+)
+
+// Rules act on the torrents a filter chooses, as they come to match it: they
+// stop, start, label, or remove them. /rules add shows what a rule would do
+// now, and turning it on does that; from then on it is checked every
+// rulesInterval.
+//
+// A rule that removes torrents takes more care, since nobody looks on. It
+// removes a torrent only when the check before found it too, and rTorrent has
+// kept running since: a tracker or a clock can be wrong for a moment, and an
+// rTorrent that is starting may not have loaded yet the torrents that share
+// the data. When more torrents match than it may remove in a day, it removes
+// none, and says so. Data goes the way of deldata, with its safeguards.
+//
+// No rule touches a torrent that rTorrent is checking, whose numbers say
+// little until it is done.
+
+const (
+	rulesInterval = 15 * time.Minute
+	// maxRuleRemovals is how many torrents a rule removes in a day, unless it
+	// says otherwise.
+	maxRuleRemovals = 25
+	maxRules        = 50
+	// maxRuleName leaves room for a rule's name in a button's data, which
+	// takes 64 bytes.
+	maxRuleName = 60
+)
+
+// A torrentRule acts on the torrents its filter chooses.
+type torrentRule struct {
+	Name   string `json:"name"`
+	Action string `json:"action"`          // bulkStart, bulkStop, bulkLabel, bulkDel, or bulkDelData
+	Label  string `json:"label,omitempty"` // the label bulkLabel sets; "" removes labels
+	Filter string `json:"filter"`
+	Max    int    `json:"max,omitempty"` // how many torrents it may remove in a day; 0 is maxRuleRemovals
+	ChatID int64  `json:"chat"`          // where it says what it did
+	Thread int    `json:"thread,omitempty"`
+	Paused bool   `json:"paused,omitempty"`
+	Muted  bool   `json:"muted,omitempty"` // it says only what went wrong
+}
+
+// A ruleMemory is what the checks keep of a rule from one to the next.
+type ruleMemory struct {
+	// matched are the torrents that a rule which removes them found at the
+	// last check, and removed when it removed each torrent of the last day.
+	matched map[string]bool
+	removed []time.Time
+	// told are the problems it told of, by torrent's hash or by kind, so that
+	// each is told once.
+	told map[string]string
+}
+
+// news reports whether a problem has not been told yet, and notes that it is
+// told now.
+func (m *ruleMemory) news(key, problem string) bool {
+	if m.told == nil {
+		m.told = make(map[string]string)
+	}
+	before, told := m.told[key]
+	m.told[key] = problem
+	return !told || before != problem
+}
+
+const ruleUsage = "rules: use rules, rules add NAME ACTION FILTER, or rules del NAME. ACTION is stop, start, label=NAME, " +
+	"del, or deldata, which removes torrents with their data; FILTER is as search takes it, such as is:seeding ratio>2 seeded>30d"
+
+// removes reports whether a rule removes torrents.
+func (r torrentRule) removes() bool {
+	return r.Action == bulkDel || r.Action == bulkDelData
+}
+
+// limit is how many torrents a rule may remove in a day.
+func (r torrentRule) limit() int {
+	return cmp.Or(r.Max, maxRuleRemovals)
+}
+
+// does says what a rule does, as "stops torrents matching ratio>2".
+func (r torrentRule) does() string {
+	torrents := "torrents matching " + r.Filter
+	switch r.Action {
+	case bulkStart:
+		return "starts " + torrents
+	case bulkStop:
+		return "stops " + torrents
+	case bulkLabel:
+		if r.Label == "" {
+			return "removes the label of " + torrents
+		}
+		return fmt.Sprintf("gives the label %s to %s", r.Label, torrents)
+	case bulkDel:
+		return "removes " + torrents + ", and leaves their data on disk"
+	case bulkDelData:
+		return "removes " + torrents + ", and deletes their data"
+	}
+	return "does something this version does not know: " + r.Action
+}
+
+// command is the command that adds the rule.
+func (r torrentRule) command() string {
+	action := r.Action
+	switch {
+	case action == bulkLabel && strings.ContainsAny(r.Label, " \t"):
+		action = fmt.Sprintf(`label="%s"`, r.Label)
+	case action == bulkLabel:
+		action = "label=" + cmp.Or(r.Label, noLabel)
+	case r.Max > 0:
+		action += fmt.Sprintf(" max=%d", r.Max)
+	}
+	return fmt.Sprintf("/rules add %s %s %s", r.Name, action, r.Filter)
+}
+
+// errorState finds is:error in a filter.
+var errorState = regexp.MustCompile(`(?i)(^|\s)(is|state):(\S*\|)?error(\||\s|$)`)
+
+// parseRule reads a rule: text is ACTION FILTER.
+func parseRule(name, text string) (torrentRule, error) {
+	rule := torrentRule{Name: name}
+	if len(name) > maxRuleName {
+		return rule, errors.New("the rule's name is too long")
+	}
+	word, rest := cutWord(text)
+	action, value, valued := strings.Cut(word, "=")
+	rule.Action = strings.ToLower(action)
+	switch rule.Action {
+	case bulkLabel:
+		if !valued || value == "" {
+			return rule, errors.New("say which label, as label=tv, or label=- to remove labels")
+		}
+		if value != noLabel {
+			label, err := checkLabel(value)
+			if err != nil {
+				return rule, err
+			}
+			rule.Label = label
+		}
+	case bulkStart, bulkStop, bulkDel, bulkDelData:
+		if valued {
+			return rule, fmt.Errorf("%s takes no value", rule.Action)
+		}
+	default:
+		return rule, fmt.Errorf("%q is not something a rule does: use stop, start, label=NAME, del, or deldata", word)
+	}
+	if word, after := cutWord(rest); rule.removes() && strings.HasPrefix(strings.ToLower(word), "max=") {
+		most, err := strconv.Atoi(word[len("max="):])
+		if err != nil || most < 1 {
+			return rule, fmt.Errorf("%s: give the most torrents the rule may remove in a day", word)
+		}
+		rule.Max, rest = most, after
+	}
+	rule.Filter = strings.TrimSpace(rest)
+	_, err := rule.parseFilter()
+	return rule, err
+}
+
+// parseFilter reads a rule's filter, which must have terms: a rule acts on
+// all that match, every time, so an order or a number of them has no meaning.
+func (r torrentRule) parseFilter() (*filter, error) {
+	filter, err := parseFilter(r.Filter)
+	switch {
+	case err != nil:
+		return nil, err
+	case filter.sorted || filter.limit > 0:
+		return nil, errors.New("a rule acts on every torrent that matches, so sort: and limit: have no place in its filter")
+	}
+	return filter, nil
+}
+
+// targets returns the torrents a rule would act on now: those its filter
+// chooses, without ones that rTorrent is checking, or that are already as the
+// rule would have them.
+func (r torrentRule) targets(filter *filter, torrents rtapi.Torrents, now time.Time) rtapi.Torrents {
+	return filterTorrents(torrents, func(torrent *rtapi.Torrent) bool {
+		state := stateOf(torrent)
+		if state == rtapi.Hashing || !filter.matches(torrent, now) {
+			return false
+		}
+		stopped := state == rtapi.Stopped || state == rtapi.Complete
+		switch r.Action {
+		case bulkStart:
+			return stopped
+		case bulkStop:
+			return !stopped
+		case bulkLabel:
+			return labelOf(torrent) != r.Label
+		}
+		return true
+	})
+}
+
+// ruleTorrents lists the torrents with what filters and the rules' actions
+// need.
+func (a *application) ruleTorrents(ctx context.Context, rules []torrentRule) (rtapi.Torrents, error) {
+	full, trackers := false, false
+	for _, rule := range rules {
+		full = full || rule.Action == bulkLabel
+		if filter, err := rule.parseFilter(); err == nil {
+			full, trackers = full || filter.full, trackers || filter.trackers
+		}
+	}
+	return a.rtorrent.ListContext(ctx, rtapi.ListOptions{Brief: !full, Trackers: trackers})
+}
+
+// watchRules checks the rules every rulesInterval until ctx ends.
+func (a *application) watchRules(ctx context.Context) {
+	a.every(ctx, rulesInterval, "the rules", func(ctx context.Context) { a.checkRules(ctx, a.clock()) })
+}
+
+// checkRules has each rule that is on act on what it matches now.
+func (a *application) checkRules(ctx context.Context, now time.Time) {
+	var rules []torrentRule
+	a.state.read(func(data *stateData) { rules = slices.Clone(data.Rules) })
+	rules = slices.DeleteFunc(rules, func(rule torrentRule) bool { return rule.Paused })
+	// One at a time with what is removed by hand.
+	a.bulkMu.Lock()
+	notices := a.applyRules(ctx, now, rules)
+	a.bulkMu.Unlock()
+	a.tell(ctx, now, notices...)
+}
+
+// applyRules applies rules in turn, and returns what to tell of it. bulkMu,
+// which the caller holds, also guards what is kept of the rules.
+func (a *application) applyRules(ctx context.Context, now time.Time, rules []torrentRule) []notice {
+	// A rule that was changed, paused, or deleted is forgotten.
+	memories := make(map[torrentRule]*ruleMemory, len(rules))
+	for _, rule := range rules {
+		if memories[rule] = a.ruleMemories[rule]; memories[rule] == nil {
+			memories[rule] = &ruleMemory{}
+		}
+	}
+	a.ruleMemories = memories
+	if len(rules) == 0 {
+		return nil
+	}
+	failed := func(err error) {
+		if line := a.ruleErrors.line("rules: "+err.Error(), now); line != "" && ctx.Err() == nil {
+			a.logger.Printf("[ERROR] %s", line)
+		}
+	}
+	stats, err := a.rtorrent.StatsContext(ctx)
+	if err != nil {
+		failed(err)
+		return nil
+	}
+	if !sameRun(a.rulesPID, a.rulesTotals, stats) {
+		for _, memory := range memories {
+			memory.matched = nil
+		}
+	}
+	a.rulesPID, a.rulesTotals = stats.PID, sessionTotals(stats)
+
+	var notices []notice
+	var torrents rtapi.Torrents
+	listed := false // whether torrents are as rTorrent has them now
+	for _, rule := range rules {
+		memory := memories[rule]
+		say := func(problem bool, text string, buttons ...[]models.InlineKeyboardButton) {
+			a.logger.Printf("[INFO] rule %s: %s", rule.Name, strings.ReplaceAll(text, "\n", " "))
+			if problem || !rule.Muted {
+				notices = append(notices, notice{ChatID: rule.ChatID, Thread: rule.Thread, Text: "🤖 Rule " + rule.Name + "\n" + text, Buttons: buttons})
+			}
+		}
+		filter, err := rule.parseFilter()
+		if err != nil {
+			// A later version added it, and knew more terms.
+			if memory.news("filter", err.Error()) {
+				say(true, "It does nothing, since this version cannot read its filter: "+err.Error())
+			}
+			continue
+		}
+		if !listed {
+			if torrents, err = a.ruleTorrents(ctx, rules); err != nil {
+				failed(err)
+				return notices
+			}
+			listed = true
+		}
+		targets := rule.targets(filter, torrents, now)
+		if rule.removes() {
+			var tooMany string
+			if targets, tooMany = memory.due(rule, targets, now); tooMany != "" && memory.news("max", "told") {
+				say(true, tooMany, []models.InlineKeyboardButton{button("🔍 Show them", "rs:"+rule.Name)})
+			}
+		}
+		if len(targets) == 0 {
+			continue
+		}
+		listed = false
+		if text, problem := a.applyRule(ctx, now, rule, memory, targets); text != "" {
+			say(problem, text)
+		}
+	}
+	return notices
+}
+
+// due returns those of matching, the torrents a rule that removes them
+// matches now, that it is to remove: the ones it matched at the last check
+// too. When they are more than it may remove, it is none, and tooMany says so.
+func (m *ruleMemory) due(rule torrentRule, matching rtapi.Torrents, now time.Time) (due rtapi.Torrents, tooMany string) {
+	before := m.matched
+	m.matched = make(map[string]bool, len(matching))
+	for _, torrent := range matching {
+		m.matched[torrent.Hash] = true
+	}
+	for hash := range m.told {
+		if before[hash] && !m.matched[hash] {
+			delete(m.told, hash) // it is news again if it comes back
+		}
+	}
+	m.removed = slices.DeleteFunc(m.removed, func(at time.Time) bool { return now.Sub(at).Abs() >= oneDay })
+	if len(matching)+len(m.removed) <= rule.limit() {
+		delete(m.told, "max")
+		return filterTorrents(matching, func(torrent *rtapi.Torrent) bool { return before[torrent.Hash] }), ""
+	}
+	matches := "It matches " + plural(len(matching), "torrent")
+	if len(m.removed) > 0 {
+		matches = fmt.Sprintf("It removed %s in the last day, and matches %d more", plural(len(m.removed), "torrent"), len(matching))
+	}
+	return nil, fmt.Sprintf("%s, but may remove only %d a day, so it leaves them. Remove them yourself, or let it remove more: delete it, and add it with max=N after %s.",
+		matches, rule.limit(), rule.Action)
+}
+
+// applyRule does what a rule does to targets, and says what came of it, or ""
+// when it is nothing new. problem says that something went wrong.
+func (a *application) applyRule(ctx context.Context, now time.Time, rule torrentRule, memory *ruleMemory, targets rtapi.Torrents) (text string, problem bool) {
+	removed := func(count int) { memory.removed = append(memory.removed, slices.Repeat([]time.Time{now}, count)...) }
+	if rule.Action != bulkDelData {
+		done, err := a.act(ctx, rule.Action, rule.Label, targets)
+		if rule.removes() {
+			removed(len(targets)) // or fewer, when err says so
+		}
+		if err == nil {
+			delete(memory.told, "error")
+			return done + namesOf(targets), false
+		}
+		if text = mutationError(rule.Action, targets, err); !memory.news("error", text) {
+			return "", true
+		}
+		return text, true
+	}
+	removal := a.removeTorrentsWithData(ctx, hashesOf(targets))
+	removed(len(removal.erased))
+	if removal.unchecked != nil {
+		removed(removal.leaving)
+		return removal.report(), true
+	}
+	if removal.refused != "" {
+		if !memory.news("error", removal.refused) {
+			return "", true
+		}
+		return removal.report(), true
+	}
+	delete(memory.told, "error")
+	// What stays for the reason it stayed before is no news.
+	for torrent, reason := range removal.kept {
+		if !memory.news(torrent.Hash, reason) {
+			delete(removal.kept, torrent)
+		}
+	}
+	if len(removal.erased) == 0 && len(removal.kept) == 0 {
+		return "", true
+	}
+	return removal.report(), len(removal.kept)+len(removal.dataKept)+len(removal.leftovers) > 0
+}
+
+// findRule returns the rule called name, whatever its case.
+func (a *application) findRule(name string) (rule torrentRule, ok bool) {
+	a.state.read(func(data *stateData) {
+		if at := ruleIndex(data.Rules, name); at >= 0 {
+			rule, ok = data.Rules[at], true
+		}
+	})
+	return rule, ok
+}
+
+func ruleIndex(rules []torrentRule, name string) int {
+	return slices.IndexFunc(rules, func(rule torrentRule) bool { return strings.EqualFold(rule.Name, name) })
+}
+
+// dropRule deletes the rule called name, and returns it.
+func (a *application) dropRule(name string) (rule torrentRule, found bool, err error) {
+	err = a.state.update(func(data *stateData) {
+		if at := ruleIndex(data.Rules, name); at >= 0 {
+			rule, found = data.Rules[at], true
+			data.Rules = slices.Delete(data.Rules, at, at+1)
+		}
+	})
+	return rule, found, err
+}
+
+// rules answers /rules: the rules, add NAME ACTION FILTER, or del NAME.
+func (a *application) rules(ctx context.Context, chatID int64, arguments []string) {
+	if len(arguments) == 0 {
+		text, keyboard, scr := a.renderRules()
+		if keyboard == nil {
+			a.send(ctx, chatID, text)
+			return
+		}
+		a.sendScreen(ctx, chatID, text, keyboard, scr)
+		return
+	}
+	switch strings.ToLower(arguments[0]) {
+	case "add":
+		if len(arguments) < 4 {
+			a.send(ctx, chatID, ruleUsage)
+			return
+		}
+		a.draftRule(ctx, chatID, arguments[1], strings.Join(arguments[2:], " "))
+	case "del", "rm", "remove":
+		if len(arguments) != 2 {
+			a.send(ctx, chatID, ruleUsage)
+			return
+		}
+		rule, found, err := a.dropRule(arguments[1])
+		switch {
+		case err != nil:
+			a.send(ctx, chatID, "rules: "+plainError(err))
+		case !found:
+			a.send(ctx, chatID, "rules: no rule named "+arguments[1])
+		default:
+			a.send(ctx, chatID, deletedRule(rule))
+		}
+	default:
+		a.send(ctx, chatID, ruleUsage)
+	}
+}
+
+func deletedRule(rule torrentRule) string {
+	return fmt.Sprintf("Deleted the rule %s. This adds it again:\n%s", rule.Name, rule.command())
+}
+
+// A ruleDraft is a rule that is not on yet, and the torrents it would act on
+// when it is turned on.
+type ruleDraft struct {
+	rule   torrentRule
+	hashes []string
+}
+
+// checkRule says why a rule cannot be added, if it cannot.
+func (a *application) checkRule(rule torrentRule) error {
+	count, taken := 0, false
+	a.state.read(func(data *stateData) { count, taken = len(data.Rules), ruleIndex(data.Rules, rule.Name) >= 0 })
+	switch {
+	case taken:
+		return fmt.Errorf("a rule named %s already exists", rule.Name)
+	case count >= maxRules:
+		return fmt.Errorf("there are %d rules, which is all there can be", count)
+	case rule.Action == bulkDelData && a.dataRootPath() == "":
+		return errors.New("deleting data is off; set -data-root to the directory on this machine where rTorrent keeps data")
+	}
+	return nil
+}
+
+// draftRule answers /rules add with what the rule would do now, and a button
+// that turns it on.
+func (a *application) draftRule(ctx context.Context, chatID int64, name, text string) {
+	rule, err := parseRule(name, text)
+	if err == nil {
+		err = a.checkRule(rule)
+	}
+	if err != nil {
+		a.send(ctx, chatID, "rules: "+plainError(err))
+		return
+	}
+	rule.ChatID = chatID
+	rule.Thread, _ = ctx.Value(messageThreadIDKey{}).(int)
+	targets, err := a.ruleTargets(ctx, rule)
+	if err != nil {
+		a.send(ctx, chatID, "rules: "+plainError(err))
+		return
+	}
+	var preview strings.Builder
+	fmt.Fprintf(&preview, "Rule %s %s", rule.Name, rule.does())
+	if rule.removes() {
+		fmt.Fprintf(&preview, ", at most %d a day", rule.limit())
+	}
+	preview.WriteString(".\n\n" + matchesNow(rule, targets))
+	soon := "it checks every 15 minutes"
+	if rule.removes() {
+		soon = "others go once two checks in a row, 15 minutes apart, find them"
+	}
+	if len(targets) == 0 {
+		fmt.Fprintf(&preview, "\n\nOnce it is on, %s.", soon)
+	} else {
+		fmt.Fprintf(&preview, "\n\nTurning it on does this to them now; after that, %s.", soon)
+	}
+	if rule.removes() && errorState.MatchString(rule.Filter) {
+		preview.WriteString("\n\n⚠️ Errors come and go with tracker outages. is:unregistered finds only torrents that their tracker deleted.")
+	}
+	a.sendScreen(ctx, chatID, preview.String(), &models.InlineKeyboardMarkup{InlineKeyboard: [][]models.InlineKeyboardButton{
+		{button("✅ Turn on", "ru:on"), button("Cancel", "ru:cancel")},
+	}}, &screen{draft: &ruleDraft{rule: rule, hashes: hashesOf(targets)}})
+}
+
+// ruleTargets returns the torrents a rule would act on now.
+func (a *application) ruleTargets(ctx context.Context, rule torrentRule) (rtapi.Torrents, error) {
+	filter, err := rule.parseFilter()
+	if err != nil {
+		return nil, err
+	}
+	torrents, err := a.ruleTorrents(ctx, []torrentRule{rule})
+	if err != nil {
+		return nil, err
+	}
+	return rule.targets(filter, torrents, a.clock()), nil
+}
+
+// matchesNow says which torrents a rule would act on now.
+func matchesNow(rule torrentRule, targets rtapi.Torrents) string {
+	if len(targets) == 0 {
+		return "It has nothing to do now."
+	}
+	text := "It would do this to " + plural(len(targets), "torrent") + " now"
+	if rule.Action == bulkDelData {
+		var size uint64
+		for _, torrent := range targets {
+			size += torrent.Completed
+		}
+		text += ", with " + formatBytes(size) + " of data"
+	}
+	return text + ":" + namesOf(targets)
+}
+
+// renderRules lists the rules, with a button for each. The keyboard is nil
+// when there are none.
+func (a *application) renderRules() (string, *models.InlineKeyboardMarkup, *screen) {
+	var rules []torrentRule
+	a.state.read(func(data *stateData) { rules = slices.Clone(data.Rules) })
+	if len(rules) == 0 {
+		return "No rules. A rule acts by itself on torrents that match a filter: for example, rules add old stop is:seeding ratio>2 seeded>30d.\n\n" + ruleUsage, nil, nil
+	}
+	var text strings.Builder
+	text.WriteString("Rules, checked every 15 minutes:")
+	names := make([]string, len(rules))
+	var rows [][]models.InlineKeyboardButton
+	for i, rule := range rules {
+		names[i] = rule.Name
+		mark := map[bool]string{true: "⏸ ", false: ""}[rule.Paused]
+		line := fmt.Sprintf("\n%s%s %s", mark, rule.Name, cutText(rule.does(), maxCutMessage))
+		if telegramLength(text.String()+line) <= maxPageText {
+			text.WriteString(line)
+		}
+		if i%2 == 0 {
+			rows = append(rows, nil)
+		}
+		last := &rows[len(rows)-1]
+		*last = append(*last, button(mark+buttonName(rule.Name), "ru:"+strconv.Itoa(i)))
+	}
+	text.WriteString("\n\nTap a rule to see what it would do now, to pause it, or to delete it.")
+	return text.String(), &models.InlineKeyboardMarkup{InlineKeyboard: rows}, &screen{rules: names}
+}
+
+// renderRule renders a rule's card.
+func (a *application) renderRule(ctx context.Context, rule torrentRule) (string, *models.InlineKeyboardMarkup) {
+	var text strings.Builder
+	fmt.Fprintf(&text, "Rule %s %s", rule.Name, rule.does())
+	if rule.removes() {
+		fmt.Fprintf(&text, ", at most %d a day", rule.limit())
+	}
+	text.WriteString(".")
+	if rule.Paused {
+		text.WriteString(" It is paused.")
+	}
+	if rule.Muted {
+		text.WriteString(" It says only what goes wrong.")
+	}
+	targets, err := a.ruleTargets(ctx, rule)
+	if err != nil {
+		text.WriteString("\n\nWhat it would do now is not known: " + plainError(err))
+	} else {
+		text.WriteString("\n\n" + matchesNow(rule, targets))
+	}
+	pause, mute := button("⏸ Pause", "ru:pause"), button("🔕 Mute", "ru:mute")
+	if rule.Paused {
+		pause = button("▶ Resume", "ru:pause")
+	}
+	if rule.Muted {
+		mute = button("🔔 Unmute", "ru:mute")
+	}
+	return text.String(), &models.InlineKeyboardMarkup{InlineKeyboard: [][]models.InlineKeyboardButton{
+		{pause, mute},
+		{button("🔍 Show matches", "rs:"+rule.Name), button("🗑 Delete rule", "ru:del")},
+		{button("« Rules", "ru:list")},
+	}}
+}
+
+// pressRules answers the buttons of the rules, of one rule's card, and of a
+// draft.
+func (a *application) pressRules(ctx context.Context, key screenKey, scr *screen, choice string) (string, bool) {
+	const stale = "This button no longer applies."
+	switch {
+	case scr.draft != nil && choice == "on":
+		return a.turnOnRule(ctx, key, scr.draft)
+	case scr.draft != nil && choice == "cancel":
+		a.forget(key)
+		note := "The rule " + scr.draft.rule.Name + " was not added."
+		a.editScreen(ctx, key, note, nil) // logs its own failure
+		return note, false
+	case scr.rule == "" && scr.rules == nil:
+		return stale, true
+	case choice == "list":
+		return a.redrawRules(ctx, key, "")
+	}
+	if index, err := strconv.Atoi(choice); err == nil && index >= 0 && index < len(scr.rules) {
+		return a.redrawRule(ctx, key, scr.rules[index], "")
+	}
+	if scr.rule == "" {
+		return stale, true
+	}
+	toast := ""
+	var err error
+	switch choice {
+	case "pause", "mute":
+		err = a.state.update(func(data *stateData) {
+			at := ruleIndex(data.Rules, scr.rule)
+			if at < 0 {
+				return
+			}
+			rule := &data.Rules[at]
+			if choice == "pause" {
+				rule.Paused = !rule.Paused
+				toast = map[bool]string{true: "Paused", false: "On again"}[rule.Paused]
+			} else {
+				rule.Muted = !rule.Muted
+				toast = map[bool]string{true: "It says only what goes wrong", false: "It says what it does"}[rule.Muted]
+			}
+		})
+	case "del":
+		var rule torrentRule
+		var found bool
+		if rule, found, err = a.dropRule(scr.rule); err == nil && found {
+			a.send(ctx, key.chatID, deletedRule(rule))
+			return a.redrawRules(ctx, key, "Deleted "+rule.Name)
+		}
+	default:
+		return stale, true
+	}
+	if err != nil {
+		return "Changed, but not saved, so a restart will forget it: " + plainError(err), true
+	}
+	return a.redrawRule(ctx, key, scr.rule, toast)
+}
+
+func (a *application) redrawRules(ctx context.Context, key screenKey, toast string) (string, bool) {
+	text, keyboard, scr := a.renderRules()
+	if err := a.editScreen(ctx, key, text, keyboard); err != nil {
+		return plainError(err), true
+	}
+	if scr == nil {
+		a.forget(key)
+	} else {
+		a.remember(key, scr)
+	}
+	return toast, false
+}
+
+func (a *application) redrawRule(ctx context.Context, key screenKey, name, toast string) (string, bool) {
+	rule, ok := a.findRule(name)
+	if !ok {
+		a.redrawRules(ctx, key, "")
+		return "There is no rule " + name + " any more.", true
+	}
+	text, keyboard := a.renderRule(ctx, rule)
+	if err := a.editScreen(ctx, key, text, keyboard); err != nil {
+		return plainError(err), true
+	}
+	a.remember(key, &screen{rule: rule.Name})
+	return toast, false
+}
+
+// showMatches lists the torrents that match a rule's filter, whose buttons
+// can act on all of them.
+func (a *application) showMatches(ctx context.Context, chatID int64, name string) (string, bool) {
+	rule, ok := a.findRule(name)
+	if !ok {
+		return "There is no rule " + name + " any more.", true
+	}
+	a.showList(ctx, chatID, listSpec{kind: "search", query: rule.Filter})
+	return "", false
+}
+
+// turnOnRule adds a drafted rule, and does what it does to those of the
+// torrents its draft showed that still match, in the background.
+func (a *application) turnOnRule(ctx context.Context, key screenKey, draft *ruleDraft) (string, bool) {
+	rule := draft.rule
+	if err := a.checkRule(rule); err != nil {
+		return plainError(err), true
+	}
+	if err := a.state.update(func(data *stateData) {
+		if ruleIndex(data.Rules, rule.Name) < 0 {
+			data.Rules = append(data.Rules, rule)
+		}
+	}); err != nil {
+		a.logger.Printf("[ERROR] saving the rule %s: %s", rule.Name, err)
+		a.dropRule(rule.Name) // a rule that a restart forgets is worse than none
+		return "The rule was not added, since it could not be saved: " + plainError(err), true
+	}
+	a.logger.Printf("[INFO] rule %s was added: it %s", rule.Name, rule.does())
+	a.forget(key)
+	on := fmt.Sprintf("Rule %s is on: it %s.", rule.Name, rule.does())
+	if len(draft.hashes) == 0 {
+		a.editScreen(ctx, key, on, nil) // logs its own failure
+		return "It is on", false
+	}
+	a.editScreen(ctx, key, on+"\n\nWorking on it…", nil)
+	a.launch(ctx, func(ctx context.Context) {
+		a.bulkMu.Lock()
+		defer a.bulkMu.Unlock()
+		outcome := on + "\n\n" + a.runBulk(ctx, key.chatID, &bulkAction{
+			spec: listSpec{kind: "search", query: rule.Filter}, hashes: draft.hashes, action: rule.Action, label: rule.Label})
+		if err := a.editScreen(ctx, key, outcome, nil); err != nil {
+			a.send(ctx, key.chatID, outcome)
+		}
+	})
+	return "It is on", false
+}
+
+// cutWord cuts text after its first word, in which quotes may hold spaces,
+// as in label="tv shows" is:seeding. The word is without its quotes, and the
+// rest with those it has.
+func cutWord(text string) (word, rest string) {
+	text = strings.TrimSpace(text)
+	open := false
+	for i, r := range text {
+		switch {
+		case r == '"' || r == '“' || r == '”':
+			open = !open
+		case !open && (r == ' ' || r == '\t' || r == '\n' || r == '\r'):
+			return strings.Join(quotedFields(text[:i]), " "), text[i:]
+		}
+	}
+	return strings.Join(quotedFields(text), " "), ""
+}

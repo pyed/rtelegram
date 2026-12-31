@@ -30,15 +30,24 @@ type stateData struct {
 	Quiet *quietHours `json:"quiet,omitempty"`
 	// Watch holds the rules that add new search results automatically.
 	Watch []watchRule `json:"watch,omitempty"`
+	// Rules act on the torrents their filters choose.
+	Rules []torrentRule `json:"rules,omitempty"`
 	// Digest holds each chat's digest.
 	Digest map[int64]digestSettings `json:"digest,omitempty"`
-	// Traffic counts what rTorrent transfers, for digests.
-	Traffic *traffic `json:"traffic,omitempty"`
+	// Traffic counts what rTorrent transfers, for digests, and Days what it
+	// transferred each day, in order, for /traffic.
+	Traffic *traffic     `json:"traffic,omitempty"`
+	Days    []dayTraffic `json:"days,omitempty"`
 	// Menu is the commands of the menu the bot last registered, so that it
 	// can tell its own menu from one set in BotFather.
 	Menu []string `json:"menu,omitempty"`
 	// Status holds each chat's status message.
 	Status map[int64]statusMessage `json:"status,omitempty"`
+	// Outbox holds the messages that wait to be sent, oldest first.
+	Outbox []notice `json:"outbox,omitempty"`
+	// Screens are the lists and cards shown last, the newest at the end, so
+	// that their buttons work after a restart.
+	Screens []savedScreen `json:"screens,omitempty"`
 }
 
 type notifySettings struct {

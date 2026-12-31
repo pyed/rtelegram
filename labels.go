@@ -24,8 +24,6 @@ import (
 const (
 	// maxLabelChoices is how many labels a picker offers, the most used first.
 	maxLabelChoices = 20
-	// maxLabelButtons is how many labels /labels has buttons for.
-	maxLabelButtons = 50
 	// maxLabelRunes bounds a label typed in a chat.
 	maxLabelRunes = 100
 	// maxBreakdownLabels is how many labels a digest names.
@@ -133,9 +131,9 @@ func unlabelledLast(x, y string) int {
 	return cmp.Or(cmp.Compare(strings.ToLower(x), strings.ToLower(y)), cmp.Compare(x, y))
 }
 
-// labels answers /labels with how many torrents have each label, and a
-// button for each that lists them; /labels NAME lists them directly, and
-// /labels - the torrents without a label.
+// labels answers /labels with how many torrents have each label and how much
+// data, and a button for each that lists them; /labels NAME lists them
+// directly, and /labels - the torrents without a label.
 func (a *application) labels(ctx context.Context, chatID int64, arguments []string) {
 	if len(arguments) > 0 {
 		label := strings.Join(arguments, " ")
@@ -147,47 +145,22 @@ func (a *application) labels(ctx context.Context, chatID int64, arguments []stri
 	}
 	torrents, err := a.rtorrent.ListContext(ctx, rtapi.ListOptions{})
 	if err != nil {
-		a.send(ctx, chatID, "labels: "+err.Error())
+		a.send(ctx, chatID, "labels: "+plainError(err))
 		return
 	}
-	counts := labelCounts(torrents)
-	if counts[""] == len(torrents) {
+	totals := totalsBy(torrents, labelOf)
+	if totals[""].count == len(torrents) {
 		a.send(ctx, chatID, "No torrent has a label. Set one with /setlabel, or with l=LABEL in a .torrent file's caption.")
 		return
 	}
-	labels := slices.SortedFunc(maps.Keys(counts), unlabelledLast)
-	var text strings.Builder
-	text.WriteString("Labels")
-	var rows [][]models.InlineKeyboardButton
-	var row []models.InlineKeyboardButton
+	labels := slices.SortedFunc(maps.Keys(totals), unlabelledLast)
+	groups := make([]group, len(labels))
 	for i, label := range labels {
-		name := label
-		if label == "" {
-			name = "No label"
-		}
-		fmt.Fprintf(&text, "\n%s: %d", name, counts[label])
-		if i >= maxLabelButtons {
-			continue
-		}
-		row = append(row, button(fmt.Sprintf("%s (%d)", buttonName(name), counts[label]), "lo:"+strconv.Itoa(i)))
-		if len(row) == 2 {
-			rows, row = append(rows, row), nil
-		}
+		name, sum := cmp.Or(label, "No label"), totals[label]
+		groups[i] = group{name: name, line: fmt.Sprintf("%s: %s, %s", name, plural(sum.count, "torrent"), formatBytes(sum.size)), count: sum.count}
 	}
-	if len(row) > 0 {
-		rows = append(rows, row)
-	}
-	text.WriteString("\n\nTap a label to list its torrents.")
-	a.sendScreen(ctx, chatID, text.String(), &models.InlineKeyboardMarkup{InlineKeyboard: rows}, &screen{labels: labels})
-}
-
-// pressLabels lists the torrents with the label a /labels button names.
-func (a *application) pressLabels(ctx context.Context, key screenKey, scr *screen, choice string) (string, bool) {
-	index, err := strconv.Atoi(choice)
-	if err != nil || index < 0 || index >= len(scr.labels) {
-		return "This button no longer applies.", true
-	}
-	return a.redrawList(ctx, key, listSpec{kind: "label", query: scr.labels[index]}, 0, "")
+	text, keyboard := renderGroups("Labels", groups, "lo", "Tap a label to list its torrents.")
+	a.sendScreen(ctx, chatID, text, keyboard, &screen{labels: labels})
 }
 
 // setLabel answers /setlabel HASH LABEL by labelling a torrent, /setlabel
@@ -197,18 +170,19 @@ func (a *application) setLabel(ctx context.Context, chatID int64, arguments []st
 		a.send(ctx, chatID, "setlabel: use setlabel HASH LABEL, or setlabel HASH - to remove the label")
 		return
 	}
-	torrents, err := a.rtorrent.ListContext(ctx, rtapi.ListOptions{})
+	torrents, err := a.selected(ctx, arguments[:1], false)
 	if err != nil {
-		a.send(ctx, chatID, "setlabel: "+err.Error())
+		a.send(ctx, chatID, "setlabel: "+plainError(err))
 		return
 	}
-	torrent, err := resolveTorrent(torrents, arguments[0])
-	if err != nil {
-		a.send(ctx, chatID, "setlabel: "+err.Error())
-		return
-	}
+	torrent := torrents[0]
 	if len(arguments) == 1 {
-		scr := &screen{hash: torrent.Hash, confirm: "label", picks: labelChoices(torrents)}
+		all, err := a.rtorrent.ListContext(ctx, rtapi.ListOptions{})
+		if err != nil {
+			a.send(ctx, chatID, "setlabel: "+plainError(err))
+			return
+		}
+		scr := &screen{hash: torrent.Hash, confirm: "label", picks: labelChoices(all)}
 		text, keyboard := a.renderCard(torrent, scr)
 		a.sendScreen(ctx, chatID, text, keyboard, scr)
 		return
@@ -216,13 +190,13 @@ func (a *application) setLabel(ctx context.Context, chatID int64, arguments []st
 	label := strings.Join(arguments[1:], " ")
 	if label != noLabel {
 		if label, err = checkLabel(label); err != nil {
-			a.send(ctx, chatID, "setlabel: "+err.Error())
+			a.send(ctx, chatID, "setlabel: "+plainError(err))
 			return
 		}
 	}
 	done, err := a.applyLabel(ctx, torrent, label)
 	if err != nil {
-		done = "setlabel: " + err.Error()
+		done = "setlabel: " + plainError(err)
 	}
 	a.send(ctx, chatID, done)
 }
@@ -303,11 +277,11 @@ func (a *application) chooseLabel(ctx context.Context, key screenKey, scr *scree
 	}
 	torrent, err := a.rtorrent.GetTorrentContext(ctx, scr.hash)
 	if err != nil {
-		return err.Error(), true
+		return plainError(err), true
 	}
 	done, err := a.applyLabel(ctx, torrent, label)
 	if err != nil {
-		return err.Error(), true
+		return plainError(err), true
 	}
 	next := *scr
 	next.confirm, next.picks = "", nil
@@ -318,7 +292,7 @@ func (a *application) chooseLabel(ctx context.Context, key screenKey, scr *scree
 func (a *application) typedLabel(ctx context.Context, chatID int64, key screenKey, scr *screen, text string) {
 	label, err := checkLabel(text)
 	if err != nil {
-		a.send(ctx, chatID, "setlabel: "+err.Error())
+		a.send(ctx, chatID, "setlabel: "+plainError(err))
 		return
 	}
 	done, failed := a.chooseLabel(ctx, key, scr, label)

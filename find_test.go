@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/sha1"
+	"encoding/base32"
 	"encoding/hex"
 	"fmt"
 	"html"
@@ -72,6 +73,15 @@ func hashOf(name string) string {
 	return strings.ToUpper(hex.EncodeToString(sum[:]))
 }
 
+// base32Of is an info-hash the other way magnet links can have it.
+func base32Of(hash string) string {
+	raw, err := hex.DecodeString(hash)
+	if err != nil {
+		panic(err)
+	}
+	return base32.StdEncoding.EncodeToString(raw)
+}
+
 func magnetFor(name string) string {
 	return "magnet:?xt=urn:btih:" + hashOf(name) + "&dn=" + url.QueryEscape(name)
 }
@@ -91,7 +101,7 @@ func loadByName(rtorrentFake *fakeRtorrent, names ...string) {
 			return &rtapi.Torrent{Name: "downloaded file", Hash: strings.ToUpper(hex.EncodeToString(fileHash[:]))}
 		}
 		for _, name := range names {
-			if strings.Contains(body, hashOf(name)) {
+			if body := strings.ToUpper(body); strings.Contains(body, hashOf(name)) || strings.Contains(body, base32Of(hashOf(name))) {
 				return &rtapi.Torrent{Name: name, Hash: hashOf(name)}
 			}
 		}
@@ -126,6 +136,45 @@ func TestIndexerSearchParsesTorznab(t *testing.T) {
 	}
 	if ix.queries[0] != "search:ubuntu" {
 		t.Fatalf("queries = %v", ix.queries)
+	}
+}
+
+// A result whose size is missing or odd is still a result, and hides no other.
+func TestIndexerSearchTakesOddSizes(t *testing.T) {
+	ix := newFakeIndexer(t)
+	item := func(title, rest string) string {
+		return "<item><title>" + title + "</title><link>https://example.org/" + title + ".torrent</link>" + rest + "</item>"
+	}
+	want := map[string]uint64{}
+	var items []string
+	for _, test := range []struct {
+		title, rest string
+		size        uint64
+	}{
+		{"plain", "<size>2048</size>", 2048},
+		{"empty", "<size></size>", 0},
+		{"spaced", "<size> 2048\n</size>", 2048},
+		{"words", "<size>1.4 GB</size>", 0},
+		{"exponent", "<size>1.5e9</size>", 1500000000},
+		{"negative", "<size>-1</size>", 0},
+		{"huge", "<size>99999999999999999999999</size>", 0},
+		{"nan", "<size>NaN</size>", 0},
+		{"enclosed", `<size/><enclosure url="https://example.org/x" length="4096"/>`, 4096},
+		{"attribute", `<torznab:attr name="size" value="8192"/>`, 8192},
+		{"both", `<size>2048</size><torznab:attr name="size" value="8192"/>`, 2048},
+	} {
+		want[test.title] = test.size
+		items = append(items, item(test.title, test.rest))
+	}
+	ix.setItems("x", items...)
+	results, err := newIndexer(ix.server.URL+"/api", indexerKey).search(context.Background(), "x")
+	if err != nil || len(results) != len(items) {
+		t.Fatalf("%d results of %d, %v", len(results), len(items), err)
+	}
+	for _, result := range results {
+		if result.Size != want[result.Title] {
+			t.Errorf("%s: size %d, want %d", result.Title, result.Size, want[result.Title])
+		}
 	}
 }
 
@@ -188,7 +237,7 @@ func TestFindNeedsAnIndexerAndAQuery(t *testing.T) {
 	}
 	ix := newFakeIndexer(t)
 	app.indexer = newIndexer(ix.server.URL+"/api", indexerKey)
-	if got := lastSentText(t, telegramFake, app, "find"); got != "find: use find QUERY" {
+	if got := lastSentText(t, telegramFake, app, "find l=tv"); got != "find: use find QUERY [l=LABEL] [d=DIR]" {
 		t.Fatalf("without a query = %q", got)
 	}
 	command(app, "find nothing")
@@ -210,7 +259,7 @@ func TestWatchAddsOnlyNewReleases(t *testing.T) {
 	}
 	loadByName(rtorrentFake, names...)
 
-	if got := lastSentText(t, telegramFake, app, "watch add tv show l=tv d=tv"); got != "Watching tv: show. The 1 results there are now are skipped; new ones are added as they appear." {
+	if got := lastSentText(t, telegramFake, app, "watch add tv show l=tv d=tv"); got != "Watching tv: show, label tv, in /downloads/tv. What there is now, 1 result, is skipped; new releases are added as they appear." {
 		t.Fatalf("watch add = %q", got)
 	}
 	app.checkWatches(context.Background())
@@ -292,7 +341,7 @@ func TestWatchListsAndDeletesRules(t *testing.T) {
 	app.indexer = newIndexer(ix.server.URL+"/api", indexerKey)
 	for text, want := range map[string]string{
 		"watch":             "No watch rules. Add one with watch add NAME QUERY.",
-		"watch add":         "watch: use watch, watch add NAME QUERY [l=LABEL] [d=DIR], or watch del NAME",
+		"watch add":         watchUsage,
 		"watch add x l=tv":  "watch: give a search query",
 		"watch del missing": "watch: no rule named missing",
 	} {
@@ -326,5 +375,60 @@ func TestIndexerConfig(t *testing.T) {
 	}
 	if got := indexerName("http://prowlarr:9696/1/api?apikey=k"); got != "prowlarr:9696/1/api" {
 		t.Fatalf("indexerName = %q", got)
+	}
+}
+
+// A label and a directory given with a search go to what is added from it.
+func TestFindAddsWithItsOptions(t *testing.T) {
+	ix := newFakeIndexer(t)
+	ix.setItems("linux", torznabItem("One", magnetFor("one"), 1<<30, 3), torznabItem("Two", magnetFor("two"), 1<<30, 2))
+	app, telegramFake, rtorrentFake := buttonApp(t, nil)
+	app.indexer, app.downloadRoot = newIndexer(ix.server.URL+"/api", indexerKey), "/downloads"
+	loadByName(rtorrentFake, "one", "two")
+	command(app, `find linux l="tv shows" d=tv`)
+	app.wg.Wait()
+	results := nextSent(t, telegramFake)
+	if !strings.HasPrefix(results.text, "Results for linux.") {
+		t.Fatalf("results = %q", results.text)
+	}
+	press(app, master, results.messageID, "fd:0")
+	app.wg.Wait()
+	loads := rtorrentFake.loadCalls()
+	if len(loads) != 1 || !strings.HasSuffix(strings.Join(loads[0], " "), ` d.directory.set="/downloads/tv" d.custom1.set="tv%20shows"`) {
+		t.Fatalf("loads = %q", loads)
+	}
+	drain(telegramFake)
+
+	// What rTorrent does not take is said.
+	rtorrentFake.set(func(f *fakeRtorrent) { f.faults = map[string]bool{"load.start_verbose": true} })
+	press(app, master, results.messageID, "fd:1")
+	app.wg.Wait()
+	if sent := drain(telegramFake); len(sent) != 1 || sent[0] != "find: rTorrent refused: refused" {
+		t.Errorf("a result rTorrent refuses = %q", sent)
+	}
+}
+
+// A directory outside the download root is refused before the indexer is
+// asked.
+func TestFindChecksItsDirectory(t *testing.T) {
+	app, telegramFake, _, ix, _ := watchApp(t)
+	if got := lastSentText(t, telegramFake, app, "find release d=/elsewhere"); got != "find: /elsewhere is outside the download root /downloads; set -download-root to allow it" {
+		t.Errorf("find with a directory elsewhere = %q", got)
+	}
+	if len(ix.queries) != 0 {
+		t.Errorf("asked the indexer %q", ix.queries)
+	}
+}
+
+// Results keep their buttons however long the titles and the search are.
+func TestFindResultsFitAMessage(t *testing.T) {
+	long := strings.TrimSpace(strings.Repeat("long ", 500))
+	var results []searchResult
+	for i := range maxFindResults {
+		results = append(results, searchResult{Title: fmt.Sprint(i, " ", long), Size: 1 << 40, Seeders: 1000, Indexer: "TestIndexer"})
+	}
+	text, keyboard := renderResults(long, results)
+	if length := telegramLength(text); length > maxTelegramMessage || len(keyboard.InlineKeyboard) != maxFindResults || !strings.Contains(text, "\n8. 7 long ") {
+		t.Errorf("results are %d units long, with %d rows of buttons", length, len(keyboard.InlineKeyboard))
 	}
 }

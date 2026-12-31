@@ -25,6 +25,7 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"testing/iotest"
 	"time"
 	"unicode/utf16"
 	"unicode/utf8"
@@ -246,31 +247,75 @@ func TestStableHashPrefixesResolveAcrossReorder(t *testing.T) {
 	if len(ref) <= 7 {
 		t.Fatalf("colliding prefix was not extended: %q", ref)
 	}
-	resolved, err := resolveTorrent(rtapi.Torrents{second, first}, ref)
-	if err != nil || resolved != first {
+	resolved, err := resolveHash([]string{second.Hash, first.Hash}, ref)
+	if err != nil || resolved != first.Hash {
 		t.Fatalf("resolved %v, %v", resolved, err)
 	}
-	selected, err := selectTorrents(torrents, []string{ref, torrentRef(second, prefixes)}, false)
-	if err != nil || len(selected) != 2 {
-		t.Fatalf("selected %d torrents: %v", len(selected), err)
+	hashes := []string{first.Hash, second.Hash}
+	selected, err := selectHashes(hashes, []string{ref, torrentRef(second, prefixes), "<" + ref + ">"})
+	if err != nil || !slices.Equal(selected, hashes) {
+		t.Fatalf("selected %v, want each once: %v", selected, err)
 	}
 	for _, ambiguous := range []string{"a", "abcdef0"} {
-		if _, err := resolveTorrent(torrents, ambiguous); err == nil || !strings.Contains(err.Error(), "matches 2 torrents") {
+		if _, err := resolveHash(hashes, ambiguous); err == nil || !strings.Contains(err.Error(), "matches 2 torrents") {
 			t.Fatalf("ambiguous prefix %q: %v", ambiguous, err)
 		}
 	}
 	for unique, want := range map[string]*rtapi.Torrent{"abcdef01": first, "ABCDEF09": second, "<abcdef09>": second} {
-		if resolved, err := resolveTorrent(torrents, unique); err != nil || resolved != want {
-			t.Fatalf("resolveTorrent(%q) = %v, %v", unique, resolved, err)
+		if resolved, err := resolveHash(hashes, unique); err != nil || resolved != want.Hash {
+			t.Fatalf("resolveHash(%q) = %v, %v", unique, resolved, err)
 		}
 	}
 	for _, empty := range []string{"", " ", "<>"} {
-		if _, err := resolveTorrent(rtapi.Torrents{first}, empty); err == nil {
-			t.Fatalf("resolveTorrent(%q) succeeded", empty)
+		if _, err := resolveHash(hashes[:1], empty); err == nil {
+			t.Fatalf("resolveHash(%q) succeeded", empty)
 		}
 	}
-	if _, err := selectTorrents(nil, []string{"all"}, true); err == nil {
-		t.Fatal("empty all-selection reported a successful mutation")
+	if _, err := resolveHash(hashes, first.Hash+"0"); err == nil {
+		t.Fatal("a reference longer than a hash resolved")
+	}
+}
+
+// Commands on torrents ask rTorrent for the ones named, not for all of them.
+func TestCommandsAskOnlyForTheTorrentsNamed(t *testing.T) {
+	app, telegramFake, rtorrentFake := buttonApp(t, handlerTorrents())
+	for _, text := range []string{"stop aaa", "start aaa", "check aaa", "announce aaa", "info aaa", "files aaa", "setlabel aaa tv", "del aaa"} {
+		command(app, text)
+		drain(telegramFake)
+	}
+	for _, call := range rtorrentFake.called("d.multicall2") {
+		if fields := strings.Join(call[2:], " "); fields != "d.hash=" {
+			t.Errorf("listed %s, want only hashes", fields)
+		}
+	}
+	for _, call := range rtorrentFake.called("d.name") {
+		if call[0] != strings.Repeat("A", 40) {
+			t.Errorf("asked about %s, which no command named", call[0])
+		}
+	}
+
+	// Without a torrent named, there is nothing to ask.
+	asked := len(rtorrentFake.requestsContaining(""))
+	for _, name := range []string{"stop", "check", "announce", "info", "del"} {
+		if got := lastSentText(t, telegramFake, app, name); got != name+": at least one torrent hash is required" {
+			t.Errorf("%s without a hash = %q", name, got)
+		}
+	}
+	if now := len(rtorrentFake.requestsContaining("")); now != asked {
+		t.Errorf("asked rTorrent %d times about no torrent", now-asked)
+	}
+
+	command(app, "stop all")
+	command(app, "start all")
+	for _, fields := range rtorrentFake.called("d.multicall2")[len(rtorrentFake.called("d.multicall2"))-2:] {
+		if text := strings.Join(fields, " "); !strings.Contains(text, "d.name=") || strings.Contains(text, "d.directory=") {
+			t.Errorf("listed %s to stop or start all, want a brief list", text)
+		}
+	}
+	rtorrentFake.set(func(f *fakeRtorrent) { f.torrents = nil })
+	drain(telegramFake)
+	if got := lastSentText(t, telegramFake, app, "stop all"); got != "stop: no torrents are loaded" {
+		t.Errorf("stop all with no torrents = %q", got)
 	}
 }
 
@@ -358,7 +403,14 @@ type fakeTelegram struct {
 	methods      []string
 	file         []byte
 	getFileCalls int
-	sent         chan sentMessage
+	// fileSize is the size getFile says the file has, and getFileErrors how
+	// many getFile requests get a 502.
+	fileSize, getFileErrors int
+	// downloads are how many file downloads were tried, downloadErrors how
+	// many of them get a 502, and downloadsCut how many break off. When it is
+	// not 0, downloadStatus is what every download gets.
+	downloads, downloadErrors, downloadsCut, downloadStatus int
+	sent                                                    chan sentMessage
 	// rateLimited answers that many sendMessage calls with 429 and retryAfter.
 	rateLimited int
 	retryAfter  int
@@ -371,7 +423,11 @@ type fakeTelegram struct {
 	edits                           []sentMessage
 	answers                         []callbackAnswer
 	forbidden                       map[int64]bool // chats that have blocked the bot
-	commands                        string         // the command menu, as JSON
+	// failing are the chats sends to get 502.
+	failing  map[int64]bool
+	commands string // the command menu, as JSON
+	// incoming are the updates getUpdates gets, as JSON.
+	incoming chan string
 	// migrated maps groups that have become supergroups to their new IDs.
 	migrated map[int64]int64
 	// goneTopics are forum topics that no longer exist.
@@ -386,6 +442,15 @@ type fakeTelegram struct {
 	// editRefused maps messages to the Bad Request description edits of
 	// them get.
 	editRefused map[int]string
+	// getMe are what getMe requests get, in order: a status and a body, or
+	// status 0 for a connection that fails. Once they run out, the bot is
+	// "rtelegram_bot".
+	getMe []telegramReply
+}
+
+type telegramReply struct {
+	status int
+	body   string
 }
 
 type sentMessage struct {
@@ -421,11 +486,33 @@ type errorHTTPClient struct{ err error }
 func (c errorHTTPClient) Do(*http.Request) (*http.Response, error) { return nil, c.err }
 
 func (f *fakeTelegram) Do(request *http.Request) (*http.Response, error) {
+	method := filepath.Base(request.URL.Path)
+	if method == "getUpdates" {
+		// Telegram holds the request until there is something to answer.
+		select {
+		case update := <-f.incoming:
+			return response(http.StatusOK, `{"ok":true,"result":[`+update+`]}`), nil
+		case <-request.Context().Done():
+			return nil, request.Context().Err()
+		}
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	method := filepath.Base(request.URL.Path)
 	if request.Method == http.MethodGet {
-		return response(http.StatusOK, string(f.file)), nil
+		f.downloads++
+		if f.downloadErrors > 0 {
+			f.downloadErrors--
+			return response(http.StatusBadGateway, "Bad Gateway"), nil
+		}
+		if f.downloadStatus != 0 {
+			return response(f.downloadStatus, ""), nil
+		}
+		answer := response(http.StatusOK, string(f.file))
+		if f.downloadsCut > 0 {
+			f.downloadsCut--
+			answer.Body = io.NopCloser(io.MultiReader(strings.NewReader("d4:in"), iotest.ErrReader(io.ErrUnexpectedEOF)))
+		}
+		return answer, nil
 	}
 	if err := request.ParseMultipartForm(1 << 20); err != nil && !errors.Is(err, http.ErrNotMultipart) {
 		return nil, err
@@ -459,6 +546,8 @@ func (f *fakeTelegram) Do(request *http.Request) (*http.Response, error) {
 			return response(http.StatusBadRequest, `{"ok":false,"error_code":400,"description":"Bad Request: message is too long"}`), nil
 		}
 		switch to, migrated := f.migrated[chatID]; {
+		case f.failing[chatID]:
+			return response(http.StatusBadGateway, `{"ok":false,"error_code":502,"description":"Bad Gateway"}`), nil
 		case f.forbidden[chatID]:
 			return response(http.StatusForbidden, `{"ok":false,"error_code":403,"description":"Forbidden: bot was blocked by the user"}`), nil
 		case migrated:
@@ -525,9 +614,24 @@ func (f *fakeTelegram) Do(request *http.Request) (*http.Response, error) {
 		f.methods = append(f.methods, method)
 		f.commands = request.FormValue("commands")
 		result = "true"
+	case "getMe":
+		f.methods = append(f.methods, method)
+		if len(f.getMe) > 0 {
+			reply := f.getMe[0]
+			f.getMe = f.getMe[1:]
+			if reply.status == 0 {
+				return nil, &url.Error{Op: "Post", URL: request.URL.String(), Err: errors.New("dial tcp: lookup api.telegram.org: no such host")}
+			}
+			return response(reply.status, reply.body), nil
+		}
+		result = `{"id":1,"is_bot":true,"first_name":"rtelegram","username":"rtelegram_bot"}`
 	case "getFile":
 		f.getFileCalls++
-		result = `{"file_id":"file","file_unique_id":"unique","file_size":4,"file_path":"files/a.torrent"}`
+		if f.getFileErrors > 0 {
+			f.getFileErrors--
+			return response(http.StatusBadGateway, `{"ok":false,"error_code":502,"description":"Bad Gateway"}`), nil
+		}
+		result = fmt.Sprintf(`{"file_id":"file","file_unique_id":"unique","file_size":%d,"file_path":"files/a.torrent"}`, cmp.Or(f.fileSize, 4))
 	default:
 		return nil, fmt.Errorf("unexpected Telegram method %q", method)
 	}
@@ -712,13 +816,49 @@ func TestSendAttachesLongRepliesAsFile(t *testing.T) {
 	}
 }
 
-func TestBatchMutationErrorsWarnAboutPartialApplication(t *testing.T) {
-	err := errors.New("second item faulted")
-	if got := mutationError("del", 1, err); strings.Contains(got, "some torrents") {
-		t.Fatalf("single mutation reported a partial batch: %q", got)
+// A change that fails for some torrents says which, and why, and which it is
+// not known about.
+// A command for many torrents names ten of them, a line each.
+func TestCommandsForManyTorrentsNameTen(t *testing.T) {
+	app, telegramFake, _ := buttonApp(t, seedingTorrents(6))
+	if got := lastSentText(t, telegramFake, app, "stop all"); got != "Stopped: seed 1, seed 2, seed 3, seed 4, seed 5, seed 6" {
+		t.Errorf("stop all of a few = %q", got)
 	}
-	if got := mutationError("del", 2, err); !strings.Contains(got, "some torrents") || !strings.Contains(got, "refresh") {
-		t.Fatalf("batch mutation hid partial application: %q", got)
+	var many rtapi.Torrents
+	for i := range maxBulkNames + 2 {
+		many = append(many, &rtapi.Torrent{Name: fmt.Sprintf("t%d", i), Hash: hashOf(fmt.Sprint(i)), State: rtapi.Seeding})
+	}
+	app, telegramFake, _ = buttonApp(t, many)
+	if got := lastSentText(t, telegramFake, app, "stop all"); got != "Stopped 12 torrents.\n• t0\n• t1\n• t2\n• t3\n• t4\n• t5\n• t6\n• t7\n• t8\n• t9\n• and 2 more" {
+		t.Errorf("stop all of many = %q", got)
+	}
+}
+
+func TestMutationErrorsSayHowFarTheyGot(t *testing.T) {
+	torrents := rtapi.Torrents{{Name: "one", Hash: "A"}, {Name: "two", Hash: "B"}, {Name: "three", Hash: "C"}, {Name: "four", Hash: "D"}}
+	fault := fmt.Errorf("rtapi: d.stop: %w", &rtapi.XMLRPCFault{Code: -503, Message: "Inactive download."})
+	gone := fmt.Errorf("rtapi: d.stop: %w", rtapi.ErrNotFound)
+	timeout := errors.New("rtapi: send request: i/o timeout")
+	tests := []struct {
+		name     string
+		torrents rtapi.Torrents
+		err      error
+		want     string
+	}{
+		{"one torrent refused", torrents[:1], &rtapi.BatchError{Err: fault, Failed: map[string]error{"A": fault}}, "stop: rTorrent refused: Inactive download"},
+		{"one torrent gone", torrents[:1], &rtapi.BatchError{Err: gone, Failed: map[string]error{"A": gone}}, "stop: it is no longer loaded"},
+		{"one torrent unanswered", torrents[:1], &rtapi.BatchError{Err: timeout, Unconfirmed: []string{"A"}}, "stop: send request: i/o timeout"},
+		{"some refused", torrents, &rtapi.BatchError{Err: fault, Failed: map[string]error{"B": fault, "D": gone}},
+			"stop: done for 2 of 4 torrents.\n\nrTorrent refused 2:\n• two: Inactive download\n• four: it is no longer loaded"},
+		{"some unanswered", torrents, &rtapi.BatchError{Err: timeout, Failed: map[string]error{"A": fault}, Unconfirmed: []string{"C", "D"}},
+			"stop: done for 1 of 4 torrents.\n\nrTorrent refused 1:\n• one: Inactive download\n\n" +
+				"It is not known whether it reached 2, so look before trying again (send request: i/o timeout):\n• three\n• four"},
+		{"another error", torrents, timeout, "stop: send request: i/o timeout; it may have reached some of the torrents, so look before trying again"},
+	}
+	for _, test := range tests {
+		if got := mutationError("stop", test.torrents, test.err); got != test.want {
+			t.Errorf("%s = %q, want %q", test.name, got, test.want)
+		}
 	}
 }
 
@@ -837,14 +977,14 @@ func TestProcessOptionsIgnoresNotes(t *testing.T) {
 func TestTorrentInfoShowsDoneAndTheYear(t *testing.T) {
 	added := uint64(time.Date(2023, 11, 14, 12, 0, 0, 0, time.Local).Unix())
 	finished := formatTorrentInfo(&rtapi.Torrent{Name: "done", State: rtapi.Seeding, Size: 10, Completed: 10, Age: added})
-	if !strings.Contains(finished, "Added: 2023-11-14 12:00, ETA: done") {
+	if !strings.Contains(finished, "\nAdded: 2023-11-14 12:00\n") || strings.Contains(finished, "ETA") {
 		t.Fatalf("finished torrent info = %q", finished)
 	}
-	stalled := formatTorrentInfo(&rtapi.Torrent{Name: "stalled", State: rtapi.Leeching, Size: 10, Completed: 5, Age: added})
-	if !strings.Contains(stalled, "ETA: unknown") {
+	stalled := formatTorrentInfo(&rtapi.Torrent{Name: "stalled", State: rtapi.Leeching, Size: 10, Completed: 5, Left: 5, Age: added})
+	if !strings.Contains(stalled, "\n▓▓▓▓▓░░░░░ 5 B left, ETA: unknown\n") {
 		t.Fatalf("stalled torrent info = %q", stalled)
 	}
-	moving := formatTorrentInfo(&rtapi.Torrent{Name: "moving", State: rtapi.Leeching, Size: 10, Completed: 5, ETA: 90, Age: added})
+	moving := formatTorrentInfo(&rtapi.Torrent{Name: "moving", State: rtapi.Leeching, Size: 10, Completed: 5, Left: 5, ETA: 90, Age: added})
 	if !strings.Contains(moving, "ETA: 1m30s") {
 		t.Fatalf("downloading torrent info = %q", moving)
 	}

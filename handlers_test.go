@@ -61,18 +61,20 @@ func TestCommandHandlers(t *testing.T) {
 		{"list", []string{"list"}, []reply{{is: "<aaa> Debian\n<bbb> Ubuntu\n<ccc> Arch\n<ddd> Fedora\n<eee> Gentoo\n"}}, nil},
 		{"list by tracker", []string{"li other"}, []reply{{is: "<bbb> Ubuntu\n"}}, nil},
 		{"list without matches", []string{"list nowhere"}, []reply{{is: "list: No torrents"}}, nil},
-		{"down", []string{"dl"}, []reply{{is: "<aaa> Debian\n"}}, nil},
+		{"down", []string{"dl"}, []reply{{is: "<aaa> Debian\n▓▓░░░░░░░░ 25.0% of 4.0 KiB · ↓ 2.0 KiB/s · 2s left\n\n"}}, nil},
 		{"seeding", []string{"seeding"}, []reply{{is: "<bbb> Ubuntu\n"}}, nil},
 		{"paused", []string{"pa"}, []reply{{has: []string{"<ccc> Arch\nStopped 512 B (50.0%)"}, lacks: []string{"Debian"}}}, nil},
 		{"checking", []string{"checking"}, []reply{{is: "<ddd> Fedora\n"}}, nil},
 		{"errors", []string{"er"}, []reply{{is: "<eee> Gentoo\nTracker: [Timeout was reached]\n\n"}}, nil},
 		{"search", []string{"se ub"}, []reply{{is: "<bbb> Ubuntu\n"}}, nil},
-		{"search usage", []string{"search"}, []reply{{is: "search: needs an argument"}}, nil},
+		{"search usage", []string{"search"}, []reply{{is: "search: give " + filterUsage}}, nil},
+		{"search by a filter", []string{"search is:seeding ratio>1 -arch"}, []reply{{is: "<bbb> Ubuntu\n"}}, nil},
+		{"search refuses unknown terms", []string{"search size>big"}, []reply{{is: "search: size>big: sizes look like 500K, 5M, or 1.5G"}}, nil},
 		{"search without matches", []string{"search zz"}, []reply{{is: "No matches"}}, nil},
 		{"latest", []string{"la 2"}, []reply{{is: "<bbb> Ubuntu\n<ccc> Arch\n"}}, nil},
 		{"latest rejects words", []string{"latest two"}, []reply{{is: "latest: argument must be a positive number"}}, nil},
 		{"head rejects zero", []string{"head 0"}, []reply{{is: "head: argument must be a positive number"}}, nil},
-		{"trackers", []string{"tr"}, []reply{{is: "2 - tracker.example.org\n1 - tracker.other.net\n2 - unknown\n"}}, nil},
+		{"trackers", []string{"tr"}, []reply{{is: "Trackers\ntracker.example.org: 2 torrents, 1.5 KiB, ↑ 512 B\nunknown: 2 torrents, 0 B, ↑ 0 B, 1 with errors\ntracker.other.net: 1 torrent, 2.0 KiB, ↑ 3.0 KiB\n\nTap a tracker to list its torrents."}}, nil},
 		{"count", []string{"co"}, []reply{{is: "Leeching: 1\nSeeding: 1\nComplete: 0\nStopped: 1\nHashing: 1\nError: 1\n\nTotal: 5"}}, nil},
 		{"head", []string{"he 2"}, []reply{{has: []string{"<aaa> Debian\nLeeching", "<bbb> Ubuntu\nSeeding"}, lacks: []string{"Arch"}}}, nil},
 		{"tail", []string{"ta 1"}, []reply{{has: []string{"<eee> Gentoo\nError"}, lacks: []string{"Fedora"}}}, nil},
@@ -93,6 +95,9 @@ func TestCommandHandlers(t *testing.T) {
 		{"start all", []string{"st all"}, []reply{{is: "Started: Debian, Ubuntu, Arch, Fedora, Gentoo"}},
 			calledWith("d.start", "A", "B", "C", "D", "E")},
 		{"check", []string{"ck ccccccc"}, []reply{{is: "Checking: Arch"}}, calledWith("d.check_hash", "C")},
+		{"announce", []string{"announce a b"}, []reply{{is: "Announced: Debian, Ubuntu"}}, calledWith("d.tracker_announce", "A", "B")},
+		{"announce all", []string{"announce all"}, []reply{{is: "Announced: Debian, Ubuntu, Arch, Fedora, Gentoo"}},
+			calledWith("d.tracker_announce", "A", "B", "C", "D", "E")},
 		{"check unknown", []string{"check fffffff"}, []reply{{is: `check: no torrent matches hash prefix "fffffff"`}}, calledWith("d.check_hash")},
 		{"del", []string{"del eeeeeee", "list"}, []reply{
 			{is: "Deleted: Gentoo"},
@@ -114,8 +119,8 @@ func TestCommandHandlers(t *testing.T) {
 		{"speed", []string{"ss"}, []reply{{is: "↓ 2.0 KiB ↑ 1.0 KiB"}}, nil},
 		{"version", []string{"version"}, []reply{{is: "rTorrent/libtorrent: 0.9.8/0.13.8\nrtelegram: " + version}}, nil},
 		{"version asks rTorrent each time", []string{"version", "version"}, []reply{{has: []string{"0.9.8"}}, {has: []string{"0.9.8"}}}, func(t *testing.T, rtorrentFake *fakeRtorrent) {
-			if asked := rtorrentFake.countCalls("system.client_version"); asked != 3 { // once to connect
-				t.Errorf("asked rTorrent's version %d times, want 3", asked)
+			if asked := rtorrentFake.countCalls("system.client_version"); asked != 2 {
+				t.Errorf("asked rTorrent's version %d times, want 2", asked)
 			}
 		}},
 		{"help", []string{"help"}, []reply{{is: helpText}}, nil},
@@ -246,7 +251,31 @@ func TestAddedTimesSurviveAnRTorrentRestart(t *testing.T) {
 	if got := lastSentText(t, telegramFake, app, "list"); got != newestFirst {
 		t.Errorf("list sorted by reversed age = %q", got)
 	}
-	if got := lastSentText(t, telegramFake, app, "info a"); !strings.Contains(got, "\nAdded: "+timeFromUnix(1000)+",") {
+	if got := lastSentText(t, telegramFake, app, "info a"); !strings.Contains(got, "\nAdded: "+timeFromUnix(1000)+"\n") {
 		t.Errorf("card = %q, want it added at %s", got, timeFromUnix(1000))
+	}
+}
+
+// The other tests' rTorrent answers without a connection; this one is reached
+// over SCGI, as a real one is.
+func TestCommandsOverSCGI(t *testing.T) {
+	app, telegramFake, rtorrentFake := buttonApp(t, handlerTorrents())
+	app.rtorrent = rtorrentFake.listen()
+	loadByName(rtorrentFake, "release")
+	for text, want := range map[string]string{
+		"list":                        "<aaa> Debian\n",
+		"info aaa":                    "Debian\nLeeching",
+		"stop aaa bbb":                "Stopped: Debian, Ubuntu",
+		"check zzz":                   `check: no torrent matches hash prefix "zzz"`,
+		"add " + magnetFor("release"): "Added: <",
+	} {
+		command(app, text)
+		app.wg.Wait()
+		if got := nextSent(t, telegramFake).text; !strings.HasPrefix(got, want) {
+			t.Errorf("%s = %q, want %q", text, got, want)
+		}
+	}
+	if got := strings.Join(hashesCalled(rtorrentFake, "d.stop"), ""); got != "AB" {
+		t.Errorf("stopped %q", got)
 	}
 }

@@ -4,46 +4,170 @@ import (
 	"context"
 	"encoding/base32"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"path"
+	"regexp"
 	"strings"
 	"time"
 
+	"github.com/go-telegram/bot/models"
 	"github.com/pyed/rtapi"
 )
 
-func mutationError(action string, count int, err error) string {
-	message := action + ": " + err.Error()
-	if count > 1 {
-		message += "; rTorrent may have applied the operation to some torrents, so refresh before retrying"
+// plainError is the text of an error of rTorrent's, or of rtelegram's own, for
+// a chat.
+func plainError(err error) string {
+	var fault *rtapi.XMLRPCFault
+	switch {
+	case errors.Is(err, rtapi.ErrNotFound):
+		return "it is no longer loaded"
+	case errors.As(err, &fault):
+		return "rTorrent refused: " + strings.TrimSuffix(fault.Message, ".")
+	case unanswered(err):
+		return "rTorrent is not answering: " + outage(err)
 	}
-	return message
+	return strings.TrimPrefix(err.Error(), "rtapi: ")
 }
 
-func (a *application) add(ctx context.Context, chatID int64, sources []string) {
-	if len(sources) == 0 {
+// unanswered reports whether err says that rTorrent could not be reached, or
+// took too long.
+func unanswered(err error) bool {
+	var network *net.OpError
+	return errors.Is(err, context.DeadlineExceeded) || errors.As(err, &network) && network.Op == "dial"
+}
+
+// outage says why rTorrent did not answer, for a message that says it did
+// not. Where rTorrent is stays out of it: not everyone in a chat needs to know.
+func outage(err error) string {
+	var network *net.OpError
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return "it took too long"
+	case errors.As(err, &network) && network.Op == "dial":
+		return network.Err.Error()
+	}
+	return strings.TrimPrefix(err.Error(), "rtapi: ")
+}
+
+// refusal is plainError for a message that says rTorrent refused.
+func refusal(err error) string {
+	return strings.TrimPrefix(plainError(err), "rTorrent refused: ")
+}
+
+// mutationError says how far a change of torrents got before err, and why it
+// got no further.
+func mutationError(action string, torrents rtapi.Torrents, err error) string {
+	var batch *rtapi.BatchError
+	if len(torrents) <= 1 {
+		return action + ": " + plainError(err)
+	}
+	if !errors.As(err, &batch) {
+		return action + ": " + plainError(err) + "; it may have reached some of the torrents, so look before trying again"
+	}
+	unconfirmed := bulkTargets(torrents, batch.Unconfirmed)
+	refused := make(map[*rtapi.Torrent]string, len(batch.Failed))
+	for _, torrent := range torrents {
+		if reason, ok := batch.Failed[torrent.Hash]; ok {
+			refused[torrent] = refusal(reason)
+		}
+	}
+	var text strings.Builder
+	fmt.Fprintf(&text, "%s: done for %d of %s.", action, len(torrents)-len(refused)-len(unconfirmed), plural(len(torrents), "torrent"))
+	if len(refused) > 0 {
+		fmt.Fprintf(&text, "\n\nrTorrent refused %d:%s", len(refused), reasons(torrents, refused))
+	}
+	if len(unconfirmed) > 0 {
+		fmt.Fprintf(&text, "\n\nIt is not known whether it reached %d, so look before trying again (%s):%s",
+			len(unconfirmed), plainError(batch.Err), namesOf(unconfirmed))
+	}
+	return text.String()
+}
+
+// isLink reports whether word is a link /add takes.
+func isLink(word string) bool {
+	word = strings.ToLower(word)
+	return strings.HasPrefix(word, "magnet:?") || strings.HasPrefix(word, "http://") || strings.HasPrefix(word, "https://")
+}
+
+// infoHash matches a torrent's hash on its own, as sites print it.
+var infoHash = regexp.MustCompile(`^(?i)([0-9a-f]{40}|[a-z2-7]{32})$`)
+
+// add answers /add LINK... [l=LABEL] [d=DIRECTORY]. A torrent's hash on its
+// own stands for its magnet link.
+func (a *application) add(ctx context.Context, chatID int64, arguments []string) {
+	links, directory, label := addOptions(arguments)
+	a.addLinks(ctx, chatID, links, directory, label)
+}
+
+// addLinks adds links, in a directory and with a label unless those are "".
+func (a *application) addLinks(ctx context.Context, chatID int64, links []string, directory, label string) {
+	if len(links) == 0 {
 		a.send(ctx, chatID, "add: needs at least one URL")
 		return
 	}
+	for i, link := range links {
+		if infoHash.MatchString(link) {
+			links[i] = "magnet:?xt=urn:btih:" + link
+		} else if scheme, rest, ok := strings.Cut(link, ":"); ok {
+			// Phones write the first letter of a message in capitals, and then
+			// rTorrent takes the link for a file's name.
+			links[i] = strings.ToLower(scheme) + ":" + rest
+		}
+	}
+	directory, err := a.downloadDirectory(ctx, directory)
+	if err != nil {
+		a.send(ctx, chatID, "add: "+plainError(err))
+		return
+	}
+	options := rtapi.DotTorrentWithOptions{Dir: directory, Label: encodeLabel(label)}
 	// Confirming a link can take a while, so it happens off the update loop.
 	// Links are handled in order so that a new torrent is not credited to the
 	// wrong link.
 	a.launch(ctx, func(addCtx context.Context) {
-		for _, source := range sources {
-			a.addSource(addCtx, chatID, source)
+		for _, link := range links {
+			if err := a.addLink(addCtx, chatID, "add", link, "", options); err != nil {
+				a.addFailed(addCtx, chatID, "add", err)
+			}
 		}
 	})
 }
 
-func (a *application) addSource(ctx context.Context, chatID int64, source string) {
-	a.addLink(ctx, chatID, "add", source, "", rtapi.DotTorrentWithOptions{})
+// addOptions takes the l=LABEL and d=DIRECTORY options out of words.
+func addOptions(words []string) (rest []string, directory, label string) {
+	for _, word := range quotedFields(strings.Join(words, " ")) {
+		if value, ok := strings.CutPrefix(word, "d="); ok {
+			directory = value
+		} else if value, ok := strings.CutPrefix(word, "l="); ok {
+			label = value
+		} else {
+			rest = append(rest, word)
+		}
+	}
+	return rest, directory, label
+}
+
+// alreadyLoaded says that rTorrent already has a torrent to add.
+type alreadyLoaded struct{ name string }
+
+func (e alreadyLoaded) Error() string { return e.name + " is already loaded" }
+
+// addFailed tells a chat, and the log, that nothing was added.
+func (a *application) addFailed(ctx context.Context, chatID int64, label string, err error) {
+	text := label + ": " + redact(a.token, plainError(err))
+	if !errors.As(err, new(alreadyLoaded)) {
+		a.logger.Print(text)
+	}
+	a.send(ctx, chatID, text)
 }
 
 // addLink loads a URL or magnet link into rTorrent and reports, prefixed with
 // label, whether the torrent appeared. name, when given, is used in replies
-// instead of a name taken from the link.
-func (a *application) addLink(ctx context.Context, chatID int64, label, source, name string, options rtapi.DotTorrentWithOptions) {
+// instead of a name taken from the link. It returns an error, and reports
+// nothing, when rTorrent was not given the link.
+func (a *application) addLink(ctx context.Context, chatID int64, label, source, name string, options rtapi.DotTorrentWithOptions) error {
 	hash, magnetName := magnetInfo(source)
 	if name == "" {
 		name = magnetName
@@ -53,20 +177,17 @@ func (a *application) addLink(ctx context.Context, chatID int64, label, source, 
 	}
 	before, err := a.loadedHashes(ctx)
 	if err != nil {
-		a.send(ctx, chatID, label+": "+err.Error())
-		return
+		return err
 	}
 	if before[hash] {
-		a.send(ctx, chatID, label+": "+name+" is already loaded")
-		return
+		return alreadyLoaded{name}
 	}
 	options.Link, options.Stopped = source, a.addStopped
 	if err := a.rtorrent.DownloadWithOptionsContext(ctx, &options); err != nil {
-		a.logger.Printf("%s: %s", label, err)
-		a.send(ctx, chatID, label+": "+err.Error())
-		return
+		return err
 	}
 	a.confirmAdded(ctx, chatID, label, name, hash, before)
+	return nil
 }
 
 func (a *application) loadedHashes(ctx context.Context) (map[string]bool, error) {
@@ -91,7 +212,14 @@ func (a *application) confirmAdded(ctx context.Context, chatID int64, label, nam
 		added, hashes, err := a.findAdded(ctx, hash, before)
 		lastErr = err
 		if added != nil {
-			a.send(ctx, chatID, fmt.Sprintf("Added: <%s> %s", torrentRef(added, prefixesOf(hashes)), added.Name))
+			title := added.Name
+			if strings.HasSuffix(title, ".meta") {
+				// rTorrent names a magnet link's torrent by its hash until it
+				// has the metadata.
+				title = name + " (fetching its details from peers)"
+			}
+			// Its button needs nothing remembered, so it takes no screen.
+			a.sendScreen(ctx, chatID, fmt.Sprintf("Added: <%s> %s", torrentRef(added, prefixesOf(hashes)), title), detailsKeyboard(added.Hash), nil)
 			return
 		}
 		if !time.Now().Before(deadline) || !waitFor(ctx, a.addPollInterval) {
@@ -101,11 +229,16 @@ func (a *application) confirmAdded(ctx context.Context, chatID int64, label, nam
 	switch {
 	case ctx.Err() != nil:
 	case lastErr != nil:
-		a.send(ctx, chatID, label+": "+lastErr.Error())
+		a.send(ctx, chatID, label+": "+plainError(lastErr))
 	default:
 		a.send(ctx, chatID, fmt.Sprintf("%s: rTorrent did not load %s within %s; the link or file may be invalid, or rTorrent may still be fetching it",
 			label, name, a.addTimeout))
 	}
+}
+
+// detailsKeyboard is a button that opens a torrent's card.
+func detailsKeyboard(hash string) *models.InlineKeyboardMarkup {
+	return &models.InlineKeyboardMarkup{InlineKeyboard: [][]models.InlineKeyboardButton{{button("ℹ Details", "t:"+hash)}}}
 }
 
 // findAdded returns the torrent with hash or, when the hash is not known in
@@ -190,54 +323,75 @@ func sourceName(source string) string {
 	return path.Base(source)
 }
 
-func (a *application) selected(ctx context.Context, chatID int64, references []string, allowAll bool) (rtapi.Torrents, error) {
-	torrents, err := a.torrents(ctx, chatID)
+// selected returns the torrents that references, the starts of their hashes,
+// name, or every torrent for "all" when allowAll is set. It lists only hashes
+// to tell which are meant, and then asks for those torrents alone, as cards
+// show them: describing thousands of torrents keeps rTorrent from its peers.
+func (a *application) selected(ctx context.Context, references []string, allowAll bool) (rtapi.Torrents, error) {
+	if allowAll && len(references) == 1 && strings.EqualFold(references[0], "all") {
+		torrents, err := a.rtorrent.ListContext(ctx, rtapi.ListOptions{Brief: true})
+		if err == nil && len(torrents) == 0 {
+			err = errors.New("no torrents are loaded")
+		}
+		return torrents, err
+	}
+	if len(references) == 0 {
+		return nil, errNoReference
+	}
+	hashes, err := a.rtorrent.HashesContext(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return selectTorrents(torrents, references, allowAll)
+	chosen, err := selectHashes(hashes, references)
+	if err != nil {
+		return nil, err
+	}
+	torrents := make(rtapi.Torrents, len(chosen))
+	for i, hash := range chosen {
+		if torrents[i], err = a.rtorrent.GetTorrentContext(ctx, hash); err != nil {
+			return nil, fmt.Errorf("%s: %s", strings.ToLower(hash[:min(len(hash), 8)]), plainError(err))
+		}
+	}
+	return torrents, nil
+}
+
+// changeTorrents answers a command that changes the torrents references name:
+// it applies change to them and says what it did, as "Stopped: NAMES".
+func (a *application) changeTorrents(ctx context.Context, chatID int64, action, done string, references []string, allowAll bool,
+	change func(context.Context, ...*rtapi.Torrent) error) {
+	torrents, err := a.selected(ctx, references, allowAll)
+	if err != nil {
+		a.send(ctx, chatID, action+": "+plainError(err))
+		return
+	}
+	if err := change(ctx, torrents...); err != nil {
+		a.logger.Printf("%s: %s", action, err)
+		a.send(ctx, chatID, mutationError(action, torrents, err))
+		return
+	}
+	if len(torrents) > maxBulkNames {
+		a.send(ctx, chatID, fmt.Sprintf("%s %s.%s", done, plural(len(torrents), "torrent"), namesOf(torrents)))
+		return
+	}
+	a.send(ctx, chatID, done+": "+pluralNames(torrents))
 }
 
 func (a *application) start(ctx context.Context, chatID int64, references []string) {
-	torrents, err := a.selected(ctx, chatID, references, true)
-	if err != nil {
-		a.send(ctx, chatID, "start: "+err.Error())
-		return
-	}
-	if err := a.rtorrent.StartContext(ctx, torrents...); err != nil {
-		a.logger.Printf("start: %s", err)
-		a.send(ctx, chatID, mutationError("start", len(torrents), err))
-		return
-	}
-	a.send(ctx, chatID, "Started: "+pluralNames(torrents))
+	a.changeTorrents(ctx, chatID, "start", "Started", references, true, a.rtorrent.StartContext)
 }
 
 func (a *application) stop(ctx context.Context, chatID int64, references []string) {
-	torrents, err := a.selected(ctx, chatID, references, true)
-	if err != nil {
-		a.send(ctx, chatID, "stop: "+err.Error())
-		return
-	}
-	if err := a.rtorrent.StopContext(ctx, torrents...); err != nil {
-		a.logger.Printf("stop: %s", err)
-		a.send(ctx, chatID, mutationError("stop", len(torrents), err))
-		return
-	}
-	a.send(ctx, chatID, "Stopped: "+pluralNames(torrents))
+	a.changeTorrents(ctx, chatID, "stop", "Stopped", references, true, a.rtorrent.StopContext)
 }
 
 func (a *application) check(ctx context.Context, chatID int64, references []string) {
-	torrents, err := a.selected(ctx, chatID, references, true)
-	if err != nil {
-		a.send(ctx, chatID, "check: "+err.Error())
-		return
-	}
-	if err := a.rtorrent.CheckContext(ctx, torrents...); err != nil {
-		a.logger.Printf("check: %s", err)
-		a.send(ctx, chatID, mutationError("check", len(torrents), err))
-		return
-	}
-	a.send(ctx, chatID, "Checking: "+pluralNames(torrents))
+	a.changeTorrents(ctx, chatID, "check", "Checking", references, true, a.rtorrent.CheckContext)
+}
+
+// announce answers /announce: the torrents tell their trackers now that they
+// are here, and ask for peers, rather than when they are next due.
+func (a *application) announce(ctx context.Context, chatID int64, references []string) {
+	a.changeTorrents(ctx, chatID, "announce", "Announced", references, true, a.rtorrent.AnnounceContext)
 }
 
 // removalReferences refuses hash prefixes shorter than lists show, for the
@@ -245,7 +399,7 @@ func (a *application) check(ctx context.Context, chatID int64, references []stri
 // torrent once torrents come and go, and a removal cannot be undone.
 func removalReferences(references []string) error {
 	for _, reference := range references {
-		if prefix := strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(reference), "<"), ">"); len(prefix) < minPrefixLength {
+		if len(trimReference(reference)) < minPrefixLength {
 			return fmt.Errorf("give at least %d characters of a hash to remove its torrent, as lists show them; %q is too short", minPrefixLength, reference)
 		}
 	}
@@ -254,20 +408,10 @@ func removalReferences(references []string) error {
 
 func (a *application) del(ctx context.Context, chatID int64, references []string) {
 	if err := removalReferences(references); err != nil {
-		a.send(ctx, chatID, "del: "+err.Error())
+		a.send(ctx, chatID, "del: "+plainError(err))
 		return
 	}
-	torrents, err := a.selected(ctx, chatID, references, false)
-	if err != nil {
-		a.send(ctx, chatID, "del: "+err.Error())
-		return
-	}
-	if err := a.rtorrent.DeleteMetadataContext(ctx, torrents...); err != nil {
-		a.logger.Printf("del: %s", err)
-		a.send(ctx, chatID, mutationError("del", len(torrents), err))
-		return
-	}
-	a.send(ctx, chatID, "Deleted: "+pluralNames(torrents))
+	a.changeTorrents(ctx, chatID, "del", "Deleted", references, false, a.rtorrent.DeleteMetadataContext)
 }
 
 // deldata deletes a torrent and its data. "deldata HASH" asks with buttons,
@@ -275,25 +419,22 @@ func (a *application) del(ctx context.Context, chatID int64, references []string
 func (a *application) deldata(ctx context.Context, chatID int64, arguments []string) {
 	if len(arguments) > 0 {
 		if err := removalReferences(arguments[:1]); err != nil {
-			a.send(ctx, chatID, "deldata: "+err.Error())
+			a.send(ctx, chatID, "deldata: "+plainError(err))
 			return
 		}
 	}
 	switch {
 	case len(arguments) == 2 && strings.EqualFold(arguments[1], "confirm"):
-		message, _ := a.deleteWithData(ctx, chatID, arguments[0])
+		message, _ := a.deleteWithData(ctx, arguments[0])
 		a.send(ctx, chatID, message)
 	case len(arguments) == 1:
 		if a.dataRootPath() == "" {
 			a.send(ctx, chatID, "deldata: deldata is off; set -data-root to the directory on this machine where rTorrent keeps data")
 			return
 		}
-		torrents, err := a.selected(ctx, chatID, arguments, false)
-		if err == nil {
-			err = a.rtorrent.TrackersContext(ctx, torrents)
-		}
+		torrents, err := a.selected(ctx, arguments, false)
 		if err != nil {
-			a.send(ctx, chatID, "deldata: "+err.Error())
+			a.send(ctx, chatID, "deldata: "+plainError(err))
 			return
 		}
 		a.sendCard(ctx, chatID, torrents[0], "deldata")
@@ -305,25 +446,22 @@ func (a *application) deldata(ctx context.Context, chatID int64, arguments []str
 // deleteWithData removes a torrent and deletes its data, with the safeguards
 // of removing many (removeTorrentsWithData). It returns what happened, and
 // whether rTorrent may have removed the torrent.
-func (a *application) deleteWithData(ctx context.Context, chatID int64, reference string) (string, bool) {
+func (a *application) deleteWithData(ctx context.Context, reference string) (string, bool) {
 	if a.dataRootPath() == "" {
 		return "deldata: deldata is off; set -data-root to the directory on this machine where rTorrent keeps data", false
 	}
-	torrents, err := a.torrents(ctx, chatID)
+	torrents, err := a.selected(ctx, []string{reference}, false)
 	if err != nil {
-		return "deldata: " + err.Error(), false
+		return "deldata: " + plainError(err), false
 	}
-	torrent, err := resolveTorrent(torrents, reference)
-	if err != nil {
-		return "deldata: " + err.Error(), false
-	}
+	torrent := torrents[0]
 	r := a.removeTorrentsWithData(ctx, []string{torrent.Hash})
 	switch {
 	case r.refused != "":
 		return "deldata: " + r.refused, false
 	case r.unchecked != nil:
 		return fmt.Sprintf("deldata: rTorrent was asked to remove %s, but the torrents could not be listed afterwards (%s), so its data was not deleted. Check the list before trying again.",
-			torrent.Name, r.unchecked), true
+			torrent.Name, plainError(r.unchecked)), true
 	case len(r.targets) == 0:
 		return "deldata: " + torrent.Name + " is no longer loaded", false
 	}

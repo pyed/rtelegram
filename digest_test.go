@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"log"
 	"net/url"
 	"strings"
 	"testing"
@@ -230,6 +232,8 @@ func TestDigestSummarizesTheDay(t *testing.T) {
 		&rtapi.Torrent{Name: "old", Hash: strings.Repeat("A", 40), State: rtapi.Seeding, Finished: unix(now.Add(-48 * time.Hour)), Age: unix(now.Add(-96 * time.Hour))},
 		&rtapi.Torrent{Name: "fresh", Hash: strings.Repeat("B", 40), State: rtapi.Leeching, Age: unix(now.Add(-time.Hour))},
 		&rtapi.Torrent{Name: "broken", Hash: strings.Repeat("C", 40), State: rtapi.Error, Message: "failed", Age: unix(now.Add(-96 * time.Hour))},
+		// It has all of the files it is to have, and seeds them.
+		&rtapi.Torrent{Name: "some of its files", Hash: strings.Repeat("D", 40), State: rtapi.Leeching, Partial: true, Size: 10, Completed: 5, Age: unix(now.Add(-96 * time.Hour))},
 	)
 	// Errors with the same tracker and message are counted together.
 	gone, _ := url.Parse("https://gone.example/announce")
@@ -257,7 +261,7 @@ func TestDigestSummarizesTheDay(t *testing.T) {
 		"📰 Daily digest, Mon 5 Oct\n",
 		"\nCompleted: 12\nAdded: 1\n",
 		"\nUploaded: 0 B\nDownloaded: 0 B\n(counted since Mon 5 Oct 08:00)",
-		"\n\nTorrents: 1 downloading, 13 seeding, 7 with errors\nErrors:" +
+		"\n\nTorrents: 1 downloading, 14 seeding, 7 with errors\nErrors:" +
 			"\n• gone.example, 3 torrents: Tracker: [Failure reason \"Unregistered torrent\"]" +
 			"\n• slow.example, 2 torrents: Tracker: [Timeout was reached]" +
 			"\n• gone.example: Tracker: [Timeout was reached] (error 5)" +
@@ -442,5 +446,28 @@ func TestWeeklyAndMonthlyDigests(t *testing.T) {
 	got := sent(november)
 	if len(got) != 1 || !strings.HasPrefix(got[0], "📰 Monthly digest, Sun 1 Nov\nSince Thu 1 Oct 10:00\n") {
 		t.Fatalf("monthly digest = %q", got)
+	}
+}
+
+// A digest that cannot be made is tried again each minute, and the log says
+// so once.
+func TestDigestsWaitForRTorrent(t *testing.T) {
+	app, telegramFake, rtorrentFake := buttonApp(t, seedingTorrents(1))
+	var logs bytes.Buffer
+	app.logger = log.New(&logs, "", 0)
+	app.now = func() time.Time { return day(1, 10, 0) }
+	command(app, "digest 08:00")
+	nextSent(t, telegramFake)
+	rtorrentFake.set(func(f *fakeRtorrent) { f.faults = map[string]bool{"d.multicall2": true} })
+	for minute := range 5 {
+		app.checkDigest(context.Background(), day(2, 8, minute))
+	}
+	if sent := drain(telegramFake); len(sent) != 0 || strings.Count(logs.String(), "[ERROR] digest: ") != 1 || strings.Count(logs.String(), "[ERROR] count traffic: ") != 1 {
+		t.Errorf("sent %q, and logged %s", sent, logs.String())
+	}
+	rtorrentFake.set(func(f *fakeRtorrent) { f.faults = nil })
+	app.checkDigest(context.Background(), day(2, 8, 5))
+	if sent := drain(telegramFake); len(sent) != 1 || !strings.HasPrefix(sent[0], "📰 Daily digest, Fri 2 Oct\n") {
+		t.Errorf("sent %q once rTorrent answered", sent)
 	}
 }

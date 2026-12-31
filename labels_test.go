@@ -23,9 +23,9 @@ func replyTo(app *application, messageID int, text string) {
 func labelledTorrents() rtapi.Torrents {
 	hash := func(c string) string { return strings.Repeat(c, 40) }
 	return rtapi.Torrents{
-		{Name: "Alien", Hash: hash("A"), State: rtapi.Seeding, Label: "Movies"},
-		{Name: "Brazil", Hash: hash("B"), State: rtapi.Seeding, Label: "Movies"},
-		{Name: "Cosmos", Hash: hash("C"), State: rtapi.Stopped, Label: "TV%20Shows"},
+		{Name: "Alien", Hash: hash("A"), State: rtapi.Seeding, Completed: 4 << 30, Label: "Movies"},
+		{Name: "Brazil", Hash: hash("B"), State: rtapi.Seeding, Completed: 2 << 30, Label: "Movies"},
+		{Name: "Cosmos", Hash: hash("C"), State: rtapi.Stopped, Completed: 1 << 20, Label: "TV%20Shows"},
 		{Name: "Dune", Hash: hash("D"), State: rtapi.Seeding},
 	}
 }
@@ -66,7 +66,7 @@ func TestLabelsListsEachLabelAndItsTorrents(t *testing.T) {
 
 	command(app, "labels")
 	labels := nextSent(t, telegramFake)
-	if labels.text != "Labels\nMovies: 2\nTV Shows: 1\nNo label: 1\n\nTap a label to list its torrents." {
+	if labels.text != "Labels\nMovies: 2 torrents, 6.0 GiB\nTV Shows: 1 torrent, 1.0 MiB\nNo label: 1 torrent, 0 B\n\nTap a label to list its torrents." {
 		t.Fatalf("labels = %q", labels.text)
 	}
 	if got := strings.Join(buttonTexts(labels.buttons), ","); got != "Movies (2)=lo:0,TV Shows (1)=lo:1,No label (1)=lo:2" {
@@ -103,18 +103,18 @@ func TestLabelsListsEachLabelAndItsTorrents(t *testing.T) {
 	}
 }
 
-// Every label is listed, but only the first maxLabelButtons have buttons.
+// Every label is listed, but only the first maxGroupButtons have buttons.
 func TestLabelsListsManyLabels(t *testing.T) {
 	var torrents rtapi.Torrents
-	for i := range maxLabelButtons + 2 {
+	for i := range maxGroupButtons + 2 {
 		torrents = append(torrents, &rtapi.Torrent{Name: fmt.Sprint("t", i), Hash: fmt.Sprintf("%02X%038X", i, 0), State: rtapi.Seeding, Label: fmt.Sprintf("label %02d", i)})
 	}
 	app, telegramFake, _ := buttonApp(t, torrents)
 	command(app, "labels")
 	labels := nextSent(t, telegramFake)
 	buttons := buttonTexts(labels.buttons)
-	if len(buttons) != maxLabelButtons || !strings.HasSuffix(buttons[len(buttons)-1], fmt.Sprintf("=lo:%d", maxLabelButtons-1)) ||
-		!strings.Contains(labels.text, fmt.Sprintf("\nlabel %02d: 1\n", maxLabelButtons+1)) {
+	if len(buttons) != maxGroupButtons || !strings.HasSuffix(buttons[len(buttons)-1], fmt.Sprintf("=lo:%d", maxGroupButtons-1)) ||
+		!strings.Contains(labels.text, fmt.Sprintf("\nlabel %02d: 1 torrent, 0 B\n", maxGroupButtons+1)) {
 		t.Fatalf("labels = %q, buttons %v", labels.text, buttons)
 	}
 }
@@ -194,7 +194,7 @@ func TestCardsPickLabels(t *testing.T) {
 
 	command(app, "setlabel d")
 	picker = nextSent(t, telegramFake)
-	if !strings.HasPrefix(picker.text, "Choose a label for Dune") || hasButton(picker.buttons, "✖ No label") {
+	if !strings.HasPrefix(picker.text, "Choose a label for Dune") || hasButton(picker.buttons, "✖ No label") || !hasButton(picker.buttons, "🏷 Movies") {
 		t.Fatalf("setlabel d = %q %v", picker.text, buttonTexts(picker.buttons))
 	}
 	replyTo(app, picker.messageID, "two\nlines")

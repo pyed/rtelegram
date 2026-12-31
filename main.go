@@ -13,11 +13,13 @@ import (
 	"os/signal"
 	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
+	_ "time/tzdata" // time zones, for systems and containers without them
 
 	telegram "github.com/go-telegram/bot"
 	"github.com/go-telegram/bot/models"
@@ -63,6 +65,7 @@ const dataRootOff = "off"
 
 type config struct {
 	token           string
+	tokenFile       string
 	masters         principals
 	rtorrentAddress string
 	maxResponseMiB  int64
@@ -76,6 +79,8 @@ type config struct {
 	feedInterval    time.Duration
 	dataRoot        string
 	downloadRoot    string
+	paths           pathMap // -path-map
+	location        *time.Location
 	statePath       string
 	noLive          bool
 	showVersion     bool
@@ -115,6 +120,7 @@ type application struct {
 	dataRoot     string
 	dataRootMu   sync.RWMutex
 	downloadRoot string
+	paths        pathMap // where rTorrent's folders are on this machine
 	addStopped   bool
 	noLive       bool
 	interval     time.Duration
@@ -132,17 +138,48 @@ type application struct {
 	addTimeout      time.Duration
 	addPollInterval time.Duration
 
+	// telegramErrors are the failures to receive messages logged lately,
+	// watchErrors those of the indexer's searches for watch rules, ruleErrors
+	// those of checking the rules, and digestErrorLog those of digests and the
+	// traffic count.
+	telegramErrors errorLog
+	watchErrors    errorLog
+	ruleErrors     errorLog
+	digestErrorLog errorLog
+
+	// outbox holds what the bot says on its own until it is sent.
+	outbox outbox
+
+	// lastList is the watcher's last list of torrents, which other checks go
+	// by (recentList); listMu guards it.
+	listMu   sync.Mutex
+	lastList torrentList
+
 	state     *state
 	screens   screenStore
 	ignoredMu sync.Mutex
-	// trafficSaved is when the traffic count was last saved, and transfers
-	// each torrent's totals at the last look; trafficMu guards both.
-	trafficMu    sync.Mutex
-	trafficSaved time.Time
-	transfers    map[string]rtapi.Transfer
-	// uploadMu sends files one at a time, and bulkMu does bulk actions so.
+	// trafficCounted and trafficSaved are when traffic was last counted, and
+	// saved, trafficUnsaved whether it has grown since, transfers each
+	// torrent's totals at the last look, and transfersAt a time by which that
+	// look had them; trafficMu guards them.
+	trafficMu      sync.Mutex
+	trafficCounted time.Time
+	trafficSaved   time.Time
+	trafficUnsaved bool
+	transfers      map[string]rtapi.Transfer
+	transfersAt    time.Time
+	// uploadMu sends files one at a time, and bulkMu does bulk actions so,
+	// rules' included.
 	uploadMu sync.Mutex
 	bulkMu   sync.Mutex
+	// leftoversMu lets one /leftovers look at a time.
+	leftoversMu sync.Mutex
+	// ruleMemories are what the checks keep of each rule, and rulesPID and
+	// rulesTotals tell which run of rTorrent the last check saw; bulkMu guards
+	// them.
+	ruleMemories map[torrentRule]*ruleMemory
+	rulesPID     int
+	rulesTotals  [2]uint64
 	// statusMu keeps status messages from changing while they are updated.
 	statusMu sync.Mutex
 	// quietMu keeps quiet hours and limit changes from crossing; quietError
@@ -199,6 +236,10 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 		logger.SetOutput(logFile)
 	}
 
+	if cfg.location != nil {
+		time.Local = cfg.location
+	}
+
 	httpClient := telegramClient{client: &http.Client{}, request: telegramTimeout, upload: uploadTimeout}
 	var app *application
 	b, err := telegram.New(cfg.token,
@@ -206,9 +247,7 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 		telegram.WithHTTPClient(60*time.Second, httpClient),
 		telegram.WithAllowedUpdates(telegram.AllowedUpdates{models.AllowedUpdateMessage, models.AllowedUpdateCallbackQuery}),
 		telegram.WithNotAsyncHandlers(),
-		telegram.WithErrorsHandler(func(err error) {
-			logger.Printf("[ERROR] Telegram: %s", redact(cfg.token, err.Error()))
-		}),
+		telegram.WithErrorsHandler(func(err error) { app.telegramFailed(err) }),
 		telegram.WithDefaultHandler(func(handlerCtx context.Context, _ *telegram.Bot, update *models.Update) {
 			app.dispatch(handlerCtx, update)
 		}),
@@ -217,12 +256,6 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 		return fmt.Errorf("telegram: %s", redact(cfg.token, err.Error()))
 	}
 
-	startupCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	me, err := b.GetMe(startupCtx)
-	cancel()
-	if err != nil {
-		return fmt.Errorf("telegram authorization: %s", redact(cfg.token, err.Error()))
-	}
 	// rTorrent may not be answering yet, as after a reboot that starts the
 	// bot first; the bot starts anyway, and can say when rTorrent is down.
 	rtorrent, err := rtapi.NewClient(cfg.rtorrentAddress)
@@ -230,10 +263,6 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 		return fmt.Errorf("rTorrent: %w", err)
 	}
 	rtorrent.MaxResponseSize = cfg.maxResponseMiB << 20
-	startupCtx, cancel = context.WithTimeout(ctx, 10*time.Second)
-	_, rtorrentErr := rtorrent.GetVersionContext(startupCtx)
-	dataRoot, dataRootNote, dataRootPending := chooseDataRoot(startupCtx, cfg, rtorrent)
-	cancel()
 
 	app = &application{
 		bot:             b,
@@ -241,14 +270,13 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 		httpClient:      httpClient,
 		logger:          logger,
 		token:           cfg.token,
-		botUsername:     me.Username,
 		masters:         cfg.masters,
 		watchInterval:   cfg.watchInterval,
 		stallAfter:      cfg.stallAfter,
 		lowDisk:         cfg.lowDisk,
 		feedInterval:    cfg.feedInterval,
-		dataRoot:        dataRoot,
 		downloadRoot:    cfg.downloadRoot,
+		paths:           cfg.paths,
 		addStopped:      cfg.addStopped,
 		noLive:          cfg.noLive,
 		interval:        defaultLiveInterval,
@@ -257,7 +285,18 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 		addPollInterval: time.Second,
 		state:           appState,
 	}
-	logger.Printf("[INFO] Authorized as @%s; rTorrent=%s", me.Username, redactAddress(cfg.rtorrentAddress))
+	// The network may not be up yet either. Only a refused token ends the bot.
+	username, telegramErr := app.identify(ctx)
+	if telegramErr != nil && tokenRefused(telegramErr) {
+		return fmt.Errorf("telegram authorization: %w", telegramErr)
+	}
+	startupCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	_, rtorrentErr := rtorrent.GetVersionContext(startupCtx)
+	dataRoot, dataRootNote, dataRootPending := chooseDataRoot(startupCtx, cfg, rtorrent)
+	cancel()
+	app.dataRoot = dataRoot
+
+	logger.Printf("[INFO] rtelegram %s; rTorrent=%s", version, redactAddress(cfg.rtorrentAddress))
 	if rtorrentErr != nil {
 		logger.Printf("[WARN] rTorrent is not answering (%s); rtelegram runs anyway, and /notify can tell chats when rTorrent is down and back",
 			redact(cfg.token, rtorrentErr.Error()))
@@ -266,29 +305,46 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 	for _, warning := range securityWarnings(cfg) {
 		logger.Printf("[WARN] %s", warning)
 	}
-	if cfg.masters.setup() {
-		logger.Printf("[INFO] Setup: the only master is %d, a placeholder. Send @%s a private message from your Telegram account: "+
-			"it replies with your user ID, which also appears in this log. Then restart with RT_MASTERS (or -masters) set to that ID.",
-			setupMaster, me.Username)
-	}
+	ctx, stop := context.WithCancel(ctx)
+	defer stop()
 	if dataRootPending {
 		app.launch(ctx, func(ctx context.Context) { app.resolveDataRoot(ctx, cfg, dataRootRetry) })
 	}
-	app.launch(ctx, app.registerCommands)
+	app.resumeOutbox()
+	app.launch(ctx, app.watchOutbox)
 	app.launch(ctx, app.watchEvents)
 	app.launch(ctx, app.watchQuiet)
 	app.launch(ctx, app.watchDigest)
 	app.launch(ctx, app.watchStatus)
+	app.launch(ctx, app.watchRules)
 	if cfg.indexerURL != "" {
 		app.indexer = newIndexer(cfg.indexerURL, cfg.indexerKey)
 		logger.Printf("[INFO] Indexer: %s", indexerName(cfg.indexerURL))
 		app.launch(ctx, app.watchFeeds)
 	}
-	b.Start(ctx)
+	if telegramErr != nil {
+		logger.Printf("[WARN] Telegram is not answering (%s); rtelegram tries until it does", telegramErr)
+		username, telegramErr = app.awaitTelegram(ctx)
+	}
+	if telegramErr == nil {
+		app.botUsername = username
+		logger.Printf("[INFO] Authorized as @%s", username)
+		if cfg.masters.setup() {
+			logger.Printf("[INFO] Setup: the only master is %d, a placeholder. Send @%s a private message from your Telegram account: "+
+				"it replies with your user ID, which also appears in this log. Then restart with RT_MASTERS (or -masters) set to that ID.",
+				setupMaster, username)
+		}
+		app.launch(ctx, app.registerCommands)
+		b.Start(ctx)
+	}
+	stop()
 	app.wg.Wait()
 	// Save what was counted since the last save, such as traffic.
 	if err := appState.update(func(*stateData) {}); err != nil {
 		logger.Printf("[ERROR] save state: %s", err)
+	}
+	if telegramErr != nil && tokenRefused(telegramErr) {
+		return fmt.Errorf("telegram authorization: %w", telegramErr)
 	}
 	return nil
 }
@@ -298,21 +354,30 @@ func parseConfig(args []string, getenv func(string) string, stderr io.Writer) (c
 	var mastersText string
 	fs := flag.NewFlagSet("rtelegram", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	fs.StringVar(&cfg.token, "token", "", "Telegram bot token (or RT_TOKEN)")
-	fs.StringVar(&mastersText, "masters", "", "Comma-separated numeric Telegram user IDs (or RT_MASTERS)")
-	fs.StringVar(&cfg.rtorrentAddress, "url", "", "rTorrent address: an SCGI socket path or host:port, or an http(s):// XML-RPC URL (or RT_URL; default "+defaultRtorrentAddress+")")
+	fs.Usage = func() {
+		fmt.Fprintf(stderr, "Usage of rtelegram:\n")
+		fs.PrintDefaults()
+		fmt.Fprintf(stderr, "Every setting can also come from the environment: RT_ and its name in capitals, as RT_TOKEN for -token and RT_LOW_DISK for -low-disk.\n")
+	}
+	fs.StringVar(&cfg.token, "token", "", "Telegram bot token")
+	fs.StringVar(&cfg.tokenFile, "token-file", "", "Read the Telegram bot token from this file, such as a Docker secret")
+	fs.StringVar(&mastersText, "masters", "", "Comma-separated numeric Telegram user IDs")
+	fs.StringVar(&cfg.rtorrentAddress, "url", "", "rTorrent address: an SCGI socket path or host:port, or an http(s):// XML-RPC URL (default "+defaultRtorrentAddress+")")
 	fs.Int64Var(&cfg.maxResponseMiB, "max-response-mib", defaultMaxResponseMiB, "Largest rTorrent response to accept, in MiB; raise it for very large libraries")
 	fs.BoolVar(&cfg.addStopped, "add-stopped", false, "Add torrents without starting them")
 	fs.StringVar(&cfg.logFile, "logfile", "", "Send logs to a file, which is moved aside to FILE.1 at 10 MiB")
 	fs.DurationVar(&cfg.watchInterval, "watch-interval", defaultWatchInterval, "How often to check rTorrent for notifications")
 	fs.DurationVar(&cfg.stallAfter, "stall-after", defaultStallAfter, "Report a download as stalled after this long without progress (0 disables)")
 	lowDisk := fs.String("low-disk", "5G", "Report low disk space below this much free space where rTorrent saves data (0 disables)")
-	fs.StringVar(&cfg.indexerURL, "indexer-url", "", "Torznab endpoint of Prowlarr or Jackett, for find and watch (or RT_INDEXER_URL)")
-	fs.StringVar(&cfg.indexerKey, "indexer-key", "", "API key of the indexer (or RT_INDEXER_KEY)")
+	fs.StringVar(&cfg.indexerURL, "indexer-url", "", "Torznab endpoint of Prowlarr or Jackett, for find and watch")
+	fs.StringVar(&cfg.indexerKey, "indexer-key", "", "API key of the indexer")
 	fs.DurationVar(&cfg.feedInterval, "feed-interval", defaultFeedInterval, "How often watch rules search for new releases")
 	fs.StringVar(&cfg.dataRoot, "data-root", "", "Local directory beneath which /get and deldata may read and delete data "+
 		"(default: rTorrent's download directory, when rTorrent runs on this machine; off turns them off)")
 	fs.StringVar(&cfg.downloadRoot, "download-root", "", "Absolute rTorrent directory that upload captions may choose download directories under (default: rTorrent's default directory)")
+	pathRules := fs.String("path-map", "", "Where this machine has rTorrent's folders, when it sees them under other paths, as when rTorrent runs in a container: "+
+		"/downloads=/volume1/downloads, with commas between several")
+	timezone := fs.String("timezone", "", "Time zone of quiet hours, digests, and the log, such as Europe/Berlin (default: the system's)")
 	fs.StringVar(&cfg.statePath, "state", "", "File where rtelegram keeps settings such as sort orders (default: rtelegram/state.json in the user's config directory)")
 	fs.BoolVar(&cfg.noLive, "no-live", false, "Do not edit messages with live updates")
 	fs.BoolVar(&cfg.showVersion, "version", false, "Print the rtelegram version and exit")
@@ -341,31 +406,43 @@ func parseConfig(args []string, getenv func(string) string, stderr io.Writer) (c
 			return config{}, err
 		}
 	}
+	fromEnvironment, err := applyEnvironment(fs, getenv)
+	if err != nil {
+		return config{}, err
+	}
+	cfg.rewriteConfig = cfg.rewriteConfig || fromEnvironment
+	fromTokenFile := cfg.tokenFile != "" && strings.TrimSpace(cfg.token) == ""
+	if fromTokenFile {
+		// A service may run elsewhere, so the path saved for it is absolute.
+		if cfg.tokenFile, err = filepath.Abs(cfg.tokenFile); err != nil {
+			return config{}, fmt.Errorf("-token-file: %w", err)
+		}
+		fs.Set("token-file", cfg.tokenFile)
+		token, err := os.ReadFile(cfg.tokenFile)
+		if err != nil {
+			return config{}, fmt.Errorf("-token-file: %w", err)
+		}
+		cfg.token = strings.TrimSpace(string(token))
+	}
 	cfg.settings = make(map[string]string)
 	fs.Visit(func(f *flag.Flag) {
 		if !nonSettings[f.Name] {
 			cfg.settings[f.Name] = f.Value.String()
 		}
 	})
-	fromEnvironment := func(name, variable string, value *string) {
-		if *value == "" {
-			if *value = getenv(variable); *value != "" {
-				cfg.settings[name] = *value
-				cfg.rewriteConfig = true
-			}
-		}
+	if fromTokenFile {
+		delete(cfg.settings, "token") // it stays in its file
+	} else {
+		delete(cfg.settings, "token-file")
 	}
-	fromEnvironment("token", "RT_TOKEN", &cfg.token)
 	if strings.TrimSpace(cfg.token) == "" {
 		return config{}, errors.New("telegram token is missing")
 	}
-	fromEnvironment("masters", "RT_MASTERS", &mastersText)
 	masters, err := parsePrincipals(mastersText)
 	if err != nil {
 		return config{}, err
 	}
 	cfg.masters = masters
-	fromEnvironment("url", "RT_URL", &cfg.rtorrentAddress)
 	if strings.TrimSpace(cfg.rtorrentAddress) == "" {
 		cfg.rtorrentAddress = defaultRtorrentAddress
 	}
@@ -386,8 +463,14 @@ func parseConfig(args []string, getenv func(string) string, stderr io.Writer) (c
 	if cfg.lowDisk, err = parseSize(*lowDisk); err != nil {
 		return config{}, fmt.Errorf("-low-disk: %w", err)
 	}
-	fromEnvironment("indexer-url", "RT_INDEXER_URL", &cfg.indexerURL)
-	fromEnvironment("indexer-key", "RT_INDEXER_KEY", &cfg.indexerKey)
+	if cfg.paths, err = parsePathMap(*pathRules); err != nil {
+		return config{}, fmt.Errorf("-path-map: %w", err)
+	}
+	if *timezone != "" {
+		if cfg.location, err = time.LoadLocation(*timezone); err != nil {
+			return config{}, fmt.Errorf("-timezone: %w; use a name such as Europe/Berlin", err)
+		}
+	}
 	if cfg.indexerURL != "" {
 		if parsed, err := url.Parse(cfg.indexerURL); err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
 			return config{}, errors.New("-indexer-url must be an http:// or https:// URL")
@@ -519,6 +602,12 @@ func (a *application) handle(ctx context.Context, update *models.Update) {
 			return
 		}
 	}
+	// Links sent to the bot on their own are for adding, with any options.
+	if words := strings.Fields(message.Text); message.Chat.Type == models.ChatTypePrivate && len(words) > 0 && isLink(words[0]) {
+		links, directory, label := addOptions(words)
+		a.addLinks(ctx, chatID, slices.DeleteFunc(links, func(word string) bool { return !isLink(word) }), directory, label)
+		return
+	}
 	command, args, ok := parseCommand(message, a.botUsername)
 	if !ok {
 		return
@@ -551,8 +640,12 @@ func (a *application) handle(ctx context.Context, update *models.Update) {
 		a.setLabel(ctx, chatID, args)
 	case "sort", "so":
 		a.sort(ctx, chatID, args)
+	case "leftovers":
+		a.leftovers(ctx, chatID)
 	case "trackers", "tr":
 		a.trackers(ctx, chatID)
+	case "traffic":
+		a.traffic(ctx, chatID, args)
 	case "add", "ad":
 		a.add(ctx, chatID, args)
 	case "search", "se":
@@ -572,6 +665,8 @@ func (a *application) handle(ctx context.Context, update *models.Update) {
 		a.start(ctx, chatID, args)
 	case "check", "ck":
 		a.check(ctx, chatID, args)
+	case "announce":
+		a.announce(ctx, chatID, args)
 	case "stats", "sa":
 		a.stats(ctx, chatID)
 	case "status":
@@ -598,6 +693,8 @@ func (a *application) handle(ctx context.Context, update *models.Update) {
 		a.find(ctx, chatID, args)
 	case "watch":
 		a.watch(ctx, chatID, args)
+	case "rules":
+		a.rules(ctx, chatID, args)
 	case "notify":
 		a.notify(ctx, chatID, args)
 	case "whoami":

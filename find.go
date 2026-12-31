@@ -20,11 +20,11 @@ import (
 )
 
 const (
-	maxFindResults        = 8
+	maxFindResults = 8
+	// maxCutTitle is how much of a title a result shows, so that all of them
+	// fit a message.
+	maxCutTitle           = 300
 	maxIndexerResponse    = 4 << 20
-	maxWatchAddsPerCheck  = 5
-	maxWatchSeen          = 500
-	defaultFeedInterval   = 15 * time.Minute
 	indexerRequestTimeout = 60 * time.Second
 )
 
@@ -83,13 +83,15 @@ type torznabFeed struct {
 	XMLName     xml.Name
 	Description string `xml:"description,attr"` // set on an <error> root
 	Items       []struct {
-		Title     string `xml:"title"`
-		GUID      string `xml:"guid"`
-		Link      string `xml:"link"`
-		Size      uint64 `xml:"size"`
+		Title string `xml:"title"`
+		GUID  string `xml:"guid"`
+		Link  string `xml:"link"`
+		// Sizes are read as text: one an indexer leaves empty or writes in
+		// another form must not hide all its results.
+		Size      string `xml:"size"`
 		Enclosure struct {
 			URL    string `xml:"url,attr"`
-			Length uint64 `xml:"length,attr"`
+			Length string `xml:"length,attr"`
 		} `xml:"enclosure"`
 		Prowlarr string `xml:"prowlarrindexer"`
 		Jackett  string `xml:"jackettindexer"`
@@ -98,6 +100,15 @@ type torznabFeed struct {
 			Value string `xml:"value,attr"`
 		} `xml:"attr"`
 	} `xml:"channel>item"`
+}
+
+// feedSize reads a size in bytes, or returns 0 for anything else.
+func feedSize(text string) uint64 {
+	size, err := strconv.ParseFloat(strings.TrimSpace(text), 64)
+	if err != nil || !(size > 0 && size < 1<<62) {
+		return 0
+	}
+	return uint64(size)
 }
 
 // search asks the indexer for query, or for its latest releases when query is
@@ -127,13 +138,8 @@ func (ix *indexer) search(ctx context.Context, query string) ([]searchResult, er
 	}
 	results := make([]searchResult, 0, len(feed.Items))
 	for _, item := range feed.Items {
-		result := searchResult{Title: item.Title, GUID: item.GUID, Link: item.Link, Size: item.Size, Indexer: cmp.Or(item.Prowlarr, item.Jackett)}
-		if result.Size == 0 {
-			result.Size = item.Enclosure.Length
-		}
-		if result.Link == "" {
-			result.Link = item.Enclosure.URL
-		}
+		result := searchResult{Title: item.Title, GUID: item.GUID, Link: cmp.Or(item.Link, item.Enclosure.URL),
+			Size: cmp.Or(feedSize(item.Size), feedSize(item.Enclosure.Length)), Indexer: cmp.Or(item.Prowlarr, item.Jackett)}
 		for _, attr := range item.Attrs {
 			switch attr.Name {
 			case "seeders":
@@ -142,6 +148,8 @@ func (ix *indexer) search(ctx context.Context, query string) ([]searchResult, er
 				result.InfoHash = attr.Value
 			case "magneturl":
 				result.Link = attr.Value // a magnet needs no download from the indexer
+			case "size":
+				result.Size = cmp.Or(result.Size, feedSize(attr.Value))
 			}
 		}
 		if result.Title != "" && result.Link != "" {
@@ -181,25 +189,21 @@ func (ix *indexer) get(ctx context.Context, address string) ([]byte, error) {
 
 // grab loads a search result into rTorrent and confirms it appeared. Magnet
 // links go to rTorrent directly; .torrent downloads are fetched by the bot,
-// which knows the indexer's address and key.
-func (a *application) grab(ctx context.Context, chatID int64, label string, result searchResult, options rtapi.DotTorrentWithOptions) {
+// which knows the indexer's address and key. It returns an error, and reports
+// nothing, when rTorrent was not given the result.
+func (a *application) grab(ctx context.Context, chatID int64, label string, result searchResult, options rtapi.DotTorrentWithOptions) error {
 	if strings.HasPrefix(result.Link, "magnet:") {
-		a.addLink(ctx, chatID, label, result.Link, result.Title, options)
-		return
+		return a.addLink(ctx, chatID, label, result.Link, result.Title, options)
 	}
 	data, err := a.indexer.get(ctx, result.Link)
 	if err != nil {
-		a.send(ctx, chatID, label+": "+err.Error())
-		return
+		return err
 	}
 	if strings.HasPrefix(string(data), "magnet:") {
-		a.addLink(ctx, chatID, label, string(data), result.Title, options)
-		return
+		return a.addLink(ctx, chatID, label, string(data), result.Title, options)
 	}
 	options.Name = result.Title
-	if failure := a.addData(ctx, chatID, label, result.Title, data, options); failure != "" {
-		a.send(ctx, chatID, failure)
-	}
+	return a.addData(ctx, chatID, label, result.Title, data, options)
 }
 
 // find answers /find QUERY with the best results as buttons to add.
@@ -208,16 +212,22 @@ func (a *application) find(ctx context.Context, chatID int64, arguments []string
 		a.send(ctx, chatID, "find: no indexer is configured; set -indexer-url and RT_INDEXER_KEY")
 		return
 	}
-	if len(arguments) == 0 {
-		a.send(ctx, chatID, "find: use find QUERY")
+	words, directory, label := addOptions(arguments)
+	if len(words) == 0 {
+		a.send(ctx, chatID, "find: use find QUERY [l=LABEL] [d=DIR]")
 		return
 	}
-	query := strings.Join(arguments, " ")
+	directory, err := a.downloadDirectory(ctx, directory)
+	if err != nil {
+		a.send(ctx, chatID, "find: "+plainError(err))
+		return
+	}
+	query := strings.Join(words, " ")
 	// Indexers can take a while, so search off the update loop.
 	a.launch(ctx, func(findCtx context.Context) {
 		results, err := a.indexer.search(findCtx, query)
 		if err != nil {
-			a.send(findCtx, chatID, "find: "+err.Error())
+			a.send(findCtx, chatID, "find: "+plainError(err))
 			return
 		}
 		if len(results) == 0 {
@@ -227,16 +237,17 @@ func (a *application) find(ctx context.Context, chatID int64, arguments []string
 		slices.SortStableFunc(results, func(x, y searchResult) int { return cmp.Compare(y.Seeders, x.Seeders) })
 		results = results[:min(len(results), maxFindResults)]
 		text, keyboard := renderResults(query, results)
-		a.sendScreen(findCtx, chatID, text, keyboard, &screen{results: results})
+		a.sendScreen(findCtx, chatID, text, keyboard, &screen{results: results,
+			addTo: rtapi.DotTorrentWithOptions{Dir: directory, Label: encodeLabel(label)}})
 	})
 }
 
 func renderResults(query string, results []searchResult) (string, *models.InlineKeyboardMarkup) {
 	var text strings.Builder
-	fmt.Fprintf(&text, "Results for %s. Tap one to add it.\n", query)
+	fmt.Fprintf(&text, "Results for %s. Tap one to add it.\n", cutText(query, maxCutTitle))
 	var rows [][]models.InlineKeyboardButton
 	for i, result := range results {
-		fmt.Fprintf(&text, "\n%d. %s\n%s, %d seeders", i+1, result.Title, formatBytes(result.Size), result.Seeders)
+		fmt.Fprintf(&text, "\n%d. %s\n%s, %d seeders", i+1, cutText(result.Title, maxCutTitle), formatBytes(result.Size), result.Seeders)
 		if result.Indexer != "" {
 			text.WriteString(", " + result.Indexer)
 		}
@@ -253,207 +264,11 @@ func (a *application) pressFind(ctx context.Context, key screenKey, scr *screen,
 	}
 	result := scr.results[index]
 	a.launch(ctx, func(grabCtx context.Context) {
-		a.grab(grabCtx, key.chatID, "find", result, rtapi.DotTorrentWithOptions{})
+		if err := a.grab(grabCtx, key.chatID, "find", result, scr.addTo); err != nil {
+			a.addFailed(grabCtx, key.chatID, "find", err)
+		}
 	})
 	return "Adding " + result.Title, false
-}
-
-// A watchRule adds new results for a search as they appear.
-type watchRule struct {
-	Name   string   `json:"name"`
-	Query  string   `json:"query"`
-	Dir    string   `json:"dir,omitempty"` // already confined to the download root
-	Label  string   `json:"label,omitempty"`
-	ChatID int64    `json:"chat"`
-	Thread int      `json:"thread,omitempty"`
-	Seen   []string `json:"seen,omitempty"` // result keys already handled, oldest first
-}
-
-// watch answers /watch: list, add NAME QUERY [l=LABEL] [d=DIR], del NAME.
-func (a *application) watch(ctx context.Context, chatID int64, arguments []string) {
-	const usage = "watch: use watch, watch add NAME QUERY [l=LABEL] [d=DIR], or watch del NAME"
-	if len(arguments) == 0 {
-		a.send(ctx, chatID, a.watchList())
-		return
-	}
-	switch strings.ToLower(arguments[0]) {
-	case "add":
-		if len(arguments) < 3 {
-			a.send(ctx, chatID, usage)
-			return
-		}
-		a.addWatch(ctx, chatID, arguments[1], arguments[2:])
-	case "del", "rm", "remove":
-		if len(arguments) != 2 {
-			a.send(ctx, chatID, usage)
-			return
-		}
-		var found bool
-		err := a.state.update(func(data *stateData) {
-			data.Watch = slices.DeleteFunc(data.Watch, func(rule watchRule) bool {
-				found = found || strings.EqualFold(rule.Name, arguments[1])
-				return strings.EqualFold(rule.Name, arguments[1])
-			})
-		})
-		switch {
-		case err != nil:
-			a.send(ctx, chatID, "watch: "+err.Error())
-		case !found:
-			a.send(ctx, chatID, "watch: no rule named "+arguments[1])
-		default:
-			a.send(ctx, chatID, "Stopped watching "+arguments[1])
-		}
-	default:
-		a.send(ctx, chatID, usage)
-	}
-}
-
-func (a *application) watchList() string {
-	var rules []watchRule
-	a.state.read(func(data *stateData) { rules = slices.Clone(data.Watch) })
-	if len(rules) == 0 {
-		return "No watch rules. Add one with watch add NAME QUERY."
-	}
-	var text strings.Builder
-	text.WriteString("Watch rules:")
-	for _, rule := range rules {
-		fmt.Fprintf(&text, "\n%s: %s", rule.Name, rule.Query)
-		if rule.Label != "" {
-			fmt.Fprintf(&text, ", label %s", rule.Label)
-		}
-		if rule.Dir != "" {
-			fmt.Fprintf(&text, ", in %s", rule.Dir)
-		}
-	}
-	return text.String()
-}
-
-// addWatch creates a rule. Results the indexer has now are marked seen, so
-// only releases that appear later are added.
-func (a *application) addWatch(ctx context.Context, chatID int64, name string, terms []string) {
-	if a.indexer == nil {
-		a.send(ctx, chatID, "watch: no indexer is configured; set -indexer-url and RT_INDEXER_KEY")
-		return
-	}
-	rule := watchRule{Name: name, ChatID: chatID}
-	rule.Thread, _ = ctx.Value(messageThreadIDKey{}).(int)
-	var query []string
-	for _, term := range terms {
-		switch {
-		case strings.HasPrefix(term, "l="):
-			rule.Label = strings.TrimPrefix(term, "l=")
-		case strings.HasPrefix(term, "d="):
-			dir, err := a.downloadDirectory(ctx, strings.TrimPrefix(term, "d="))
-			if err != nil {
-				a.send(ctx, chatID, "watch: "+err.Error())
-				return
-			}
-			rule.Dir = dir
-		default:
-			query = append(query, term)
-		}
-	}
-	rule.Query = strings.Join(query, " ")
-	if rule.Query == "" {
-		a.send(ctx, chatID, "watch: give a search query")
-		return
-	}
-	results, err := a.indexer.search(ctx, rule.Query)
-	if err != nil {
-		a.send(ctx, chatID, "watch: "+err.Error())
-		return
-	}
-	for _, result := range results {
-		rule.Seen = append(rule.Seen, result.key())
-	}
-	var exists bool
-	err = a.state.update(func(data *stateData) {
-		exists = slices.ContainsFunc(data.Watch, func(other watchRule) bool { return strings.EqualFold(other.Name, name) })
-		if !exists {
-			data.Watch = append(data.Watch, rule)
-		}
-	})
-	switch {
-	case err != nil:
-		a.send(ctx, chatID, "watch: "+err.Error())
-	case exists:
-		a.send(ctx, chatID, "watch: a rule named "+name+" already exists")
-	default:
-		a.send(ctx, chatID, fmt.Sprintf("Watching %s: %s. The %d results there are now are skipped; new ones are added as they appear.",
-			name, rule.Query, len(results)))
-	}
-}
-
-// watchFeeds checks every watch rule each feed interval until ctx ends.
-func (a *application) watchFeeds(ctx context.Context) {
-	if a.indexer == nil {
-		return
-	}
-	for waitFor(ctx, a.feedInterval) {
-		a.checkWatches(ctx)
-	}
-}
-
-// checkWatches adds new results for each rule, at most a few per check so a
-// misbehaving indexer cannot flood rTorrent, and remembers them as seen.
-func (a *application) checkWatches(ctx context.Context) {
-	var rules []watchRule
-	a.state.read(func(data *stateData) { rules = slices.Clone(data.Watch) })
-	for _, rule := range rules {
-		results, err := a.indexer.search(ctx, rule.Query)
-		if err != nil {
-			a.logger.Printf("[ERROR] watch %s: %s", rule.Name, err)
-			continue
-		}
-		var fresh []searchResult
-		listed := make(map[string]bool, len(results))
-		for _, result := range results {
-			listed[result.key()] = true
-			if !slices.Contains(rule.Seen, result.key()) && len(fresh) < maxWatchAddsPerCheck {
-				fresh = append(fresh, result)
-			}
-		}
-		if len(fresh) == 0 {
-			continue
-		}
-		var added []string
-		for _, result := range fresh {
-			added = append(added, result.key())
-		}
-		a.state.update(func(data *stateData) {
-			for i := range data.Watch {
-				if data.Watch[i].Name == rule.Name {
-					data.Watch[i].Seen = keepSeen(append(data.Watch[i].Seen, added...), listed)
-				}
-			}
-		})
-		ruleCtx := ctx
-		if rule.Thread != 0 {
-			ruleCtx = context.WithValue(ctx, messageThreadIDKey{}, rule.Thread)
-		}
-		for _, result := range fresh {
-			a.grab(ruleCtx, rule.ChatID, "watch "+rule.Name, result, rtapi.DotTorrentWithOptions{Dir: rule.Dir, Label: encodeLabel(rule.Label)})
-		}
-	}
-}
-
-// keepSeen trims a rule's seen keys, oldest first, to maxWatchSeen, but keeps
-// every key the indexer still lists: dropping one would make its release
-// look new, and add it. A search with more results than that keeps them all.
-func keepSeen(seen []string, listed map[string]bool) []string {
-	extra := len(seen) - maxWatchSeen
-	if extra <= 0 {
-		return seen
-	}
-	kept := make([]string, 0, len(seen))
-	for _, key := range seen {
-		if extra > 0 && !listed[key] {
-			extra--
-			continue
-		}
-		kept = append(kept, key)
-	}
-	return kept
 }
 
 // indexerName names an indexer endpoint in logs without its query string.

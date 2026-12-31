@@ -45,7 +45,7 @@ func TestBulkActionsAskAndActOnlyOnWhatTheListShowed(t *testing.T) {
 	if menu.text != "What should happen to 3 torrents seeding?\n• Alpha\n• Beta\n• Gamma" {
 		t.Fatalf("menu = %q", menu.text)
 	}
-	if got := strings.Join(buttonTexts(menu.buttons), ","); got != "▶ Start=ba:start,⏸ Stop=ba:stop,🔍 Check=ba:check,🏷 Label=ba:pick,🗑 Remove=ba:del,« Back=back" {
+	if got := strings.Join(buttonTexts(menu.buttons), ","); got != "▶ Start=ba:start,⏸ Stop=ba:stop,🔍 Check=ba:check,🏷 Label=ba:pick,📣 Announce=ba:announce,🗑 Remove=ba:del,« Back=back" {
 		t.Fatalf("menu buttons = %s", got)
 	}
 	press(app, master, list.messageID, "ba:stop")
@@ -136,7 +136,7 @@ func TestBulkRemovalWithDataReportsDataThatDisappeared(t *testing.T) {
 }
 
 func TestBulkActionsEachCallRTorrent(t *testing.T) {
-	for action, method := range map[string]string{bulkStart: "d.start", bulkStop: "d.stop", bulkCheck: "d.check_hash", bulkDel: "d.erase"} {
+	for action, method := range map[string]string{bulkStart: "d.start", bulkStop: "d.stop", bulkCheck: "d.check_hash", bulkAnnounce: "d.tracker_announce", bulkDel: "d.erase"} {
 		app, telegramFake, rtorrentFake := buttonApp(t, greekTorrents())
 		command(app, "seeding")
 		list := nextSent(t, telegramFake)
@@ -150,7 +150,7 @@ func TestBulkActionsEachCallRTorrent(t *testing.T) {
 	}
 }
 
-// A failure says rTorrent may have applied the action to some torrents.
+// A failure says how many torrents rTorrent changed, and which it did not.
 func TestBulkActionFailuresWarnOfPartialChanges(t *testing.T) {
 	app, telegramFake, rtorrentFake := buttonApp(t, greekTorrents())
 	rtorrentFake.set(func(f *fakeRtorrent) { f.faults = map[string]bool{"d.start " + strings.Repeat("B", 40): true} })
@@ -160,7 +160,7 @@ func TestBulkActionFailuresWarnOfPartialChanges(t *testing.T) {
 	press(app, master, list.messageID, "ba:start")
 	press(app, master, list.messageID, "bc")
 	app.wg.Wait()
-	if outcome := lastEdit(t, telegramFake); !strings.HasPrefix(outcome.text, "start: ") || !strings.Contains(outcome.text, "refresh before retrying") {
+	if outcome := lastEdit(t, telegramFake); outcome.text != "start: done for 2 of 3 torrents.\n\nrTorrent refused 1:\n• Beta: refused" {
 		t.Fatalf("outcome = %q", outcome.text)
 	}
 }
@@ -335,7 +335,7 @@ func TestBulkRemovalWithDataDeletesOnlyWhatNothingElseUses(t *testing.T) {
 		"Removed 3 torrents and deleted their data, 3.0 MiB.\n• x-a\n• x-d\n• x-e",
 		"\n\nRemoved 1 torrent from rTorrent, but kept their data:\n• x-i: its data overlaps that of x-h, which is loaded",
 		"\n\nKept 4 torrents loaded, with their data:\n• x-b: its data overlaps that of keep-c, which stays\n• x-f: torrent data path is not strictly inside the configured data root\n" +
-			"• x-g: it has no data where rTorrent says, so remove it without its data instead\n• x-h: rTorrent did not remove it: ",
+			"• x-g: it has no data where rTorrent says, so remove it without its data instead\n• x-h: rTorrent did not remove it: refused",
 	} {
 		if !strings.Contains(outcome, want) {
 			t.Errorf("outcome lacks %q:\n%s", want, outcome)
@@ -398,7 +398,7 @@ func TestBulkRemovalWithDataNeedsEveryTorrentsLocation(t *testing.T) {
 	press(app, master, list.messageID, "bk:deldata")
 	press(app, master, list.messageID, "bc")
 	app.wg.Wait()
-	if outcome := lastEdit(t, telegramFake).text; outcome != "Nothing was done: rTorrent did not report where unknown keeps its data, which it may share." ||
+	if outcome := lastEdit(t, telegramFake).text; outcome != "Nothing was done: rTorrent did not report where unknown keeps its data, and they may share it." ||
 		len(rtorrentFake.called("d.erase")) != 0 || !exists(t, filepath.Join(root, "a")) {
 		t.Fatalf("outcome = %q", outcome)
 	}
@@ -535,21 +535,23 @@ func TestBulkMessagesNameTenTorrents(t *testing.T) {
 
 func TestListsDescribeThemselves(t *testing.T) {
 	for spec, want := range map[listSpec]string{
-		{kind: "list"}:                         "all 2 torrents",
-		{kind: "list", query: "example"}:       `2 torrents whose tracker matches "example"`,
-		{kind: "down"}:                         "2 torrents downloading",
-		{kind: "seeding"}:                      "2 torrents seeding",
-		{kind: "checking"}:                     "2 torrents being checked",
-		{kind: "paused"}:                       "2 torrents stopped",
-		{kind: "errors"}:                       "2 torrents with errors",
-		{kind: "search", query: "x"}:           `2 torrents whose name contains "x"`,
-		{kind: "latest", count: 2}:             "the 2 torrents added last",
-		{kind: "label", query: "Movies"}:       "2 torrents labelled Movies",
-		{kind: "label"}:                        "2 torrents without a label",
-		{kind: "unregistered"}:                 "2 torrents their tracker no longer has",
-		{kind: "list", query: fmt.Sprint(1)}:   `2 torrents whose tracker matches "1"`,
-		{kind: "search", query: "two words"}:   `2 torrents whose name contains "two words"`,
-		{kind: "label", query: "Kids & Teens"}: "2 torrents labelled Kids & Teens",
+		{kind: "list"}:                           "all 2 torrents",
+		{kind: "list", query: "example"}:         `2 torrents whose tracker matches "example"`,
+		{kind: "down"}:                           "2 torrents downloading",
+		{kind: "seeding"}:                        "2 torrents seeding",
+		{kind: "checking"}:                       "2 torrents being checked",
+		{kind: "paused"}:                         "2 torrents stopped",
+		{kind: "errors"}:                         "2 torrents with errors",
+		{kind: "search", query: "x"}:             `2 torrents whose name contains "x"`,
+		{kind: "latest", count: 2}:               "the 2 torrents added last",
+		{kind: "label", query: "Movies"}:         "2 torrents labelled Movies",
+		{kind: "label"}:                          "2 torrents without a label",
+		{kind: "unregistered"}:                   "2 torrents their tracker no longer has",
+		{kind: "list", query: fmt.Sprint(1)}:     `2 torrents whose tracker matches "1"`,
+		{kind: "search", query: `two "or more"`}: `2 torrents whose name contains "two" and "or more"`,
+		{kind: "search", query: "x ratio>2"}:     "2 torrents matching x ratio>2",
+		{kind: "search", query: "x -y"}:          "2 torrents matching x -y",
+		{kind: "label", query: "Kids & Teens"}:   "2 torrents labelled Kids & Teens",
 	} {
 		if got := spec.describe(2); got != want {
 			t.Errorf("%+v = %q, want %q", spec, got, want)
@@ -557,5 +559,111 @@ func TestListsDescribeThemselves(t *testing.T) {
 	}
 	if got := (listSpec{kind: "down"}).describe(1); got != "1 torrent downloading" {
 		t.Errorf("one = %q", got)
+	}
+}
+
+// Names, searches, and reasons of any length leave a confirmation or an
+// outcome one message long, with its buttons.
+func TestBulkMessagesFit(t *testing.T) {
+	long := strings.Repeat("long ", 800)
+	var torrents rtapi.Torrents
+	why := make(map[*rtapi.Torrent]string)
+	for i := range 2 * maxBulkNames {
+		torrent := &rtapi.Torrent{Name: fmt.Sprint(i, " ", long), Hash: hashOf(fmt.Sprint(i))}
+		torrents, why[torrent] = append(torrents, torrent), "rTorrent did not remove it"
+	}
+	for name, text := range map[string]string{
+		"names": namesOf(torrents), "reasons": reasons(torrents, why), "a search": listSpec{kind: "search", query: long}.describe(3),
+		"a filter": listSpec{kind: "search", query: "-" + long}.describe(3), "a label": listSpec{kind: "label", query: long}.describe(3),
+	} {
+		if length := telegramLength(text); length > maxBulkNames*(maxCutName+50) {
+			t.Errorf("%s are %d units long", name, length)
+		}
+	}
+}
+
+// A torrent stays when one that shares its data does, and so does one that
+// shares with that one, whichever comes first, and whatever keeps them.
+func TestBulkRemovalWithDataKeepsAllThatHangTogether(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		keep  bool // whether a torrent that is not to go shares data with x-b
+		fault string
+		want  string
+	}{
+		{"one stays", true, "", "x-b: its data overlaps that of keep, which stays"},
+		{"the files of one cannot be listed", false, "f.multicall " + strings.Repeat("C", 40), "x-c: its files could not be listed: rTorrent refused: refused"},
+	} {
+		root := t.TempDir()
+		in := func(names ...string) string { return filepath.Join(append([]string{root}, names...)...) }
+		// x-a and the third are both inside x-b, and have nothing to do with
+		// each other: the third keeps x-b, and that keeps x-a.
+		torrents := rtapi.Torrents{
+			dataTorrent(t, "x-a", "A", in("b", "a"), false),
+			dataTorrent(t, "x-b", "B", in("b"), false),
+		}
+		third := map[bool]string{true: "keep", false: "x-c"}[test.keep]
+		torrents = append(torrents, dataTorrent(t, third, "C", in("b", "c"), false))
+		app, telegramFake, rtorrentFake := buttonApp(t, torrents)
+		app.dataRoot = root
+		rtorrentFake.set(func(f *fakeRtorrent) {
+			f.files = dataFiles(torrents)
+			f.faults = map[string]bool{test.fault: true}
+		})
+		command(app, "search x-")
+		list := nextSent(t, telegramFake)
+		press(app, master, list.messageID, "bk:deldata")
+		press(app, master, list.messageID, "bc")
+		app.wg.Wait()
+		outcome := lastEdit(t, telegramFake).text
+		if !strings.Contains(outcome, "x-a: its data overlaps that of x-b, which stays") || !strings.Contains(outcome, test.want) {
+			t.Errorf("%s: outcome = %q", test.name, outcome)
+		}
+		if erased := hashesCalled(rtorrentFake, "d.erase"); len(erased) != 0 || !exists(t, in("b", "a", "x-a.bin")) {
+			t.Errorf("%s: removed %q", test.name, erased)
+		}
+	}
+}
+
+// Each torrent rTorrent does not remove is told with its own reason.
+func TestBulkRemovalWithDataTellsEachReason(t *testing.T) {
+	root := t.TempDir()
+	torrents := rtapi.Torrents{dataTorrent(t, "x-a", "A", filepath.Join(root, "a"), false), dataTorrent(t, "x-b", "B", filepath.Join(root, "b"), false)}
+	app, telegramFake, rtorrentFake := buttonApp(t, torrents)
+	app.dataRoot = root
+	rtorrentFake.set(func(f *fakeRtorrent) {
+		f.files = dataFiles(torrents)
+		f.faults = map[string]bool{"d.erase " + torrents[0].Hash: true, "d.erase " + torrents[1].Hash: true}
+		f.reasons = map[string]string{"d.erase " + torrents[1].Hash: "busy"}
+	})
+	command(app, "search x-")
+	list := nextSent(t, telegramFake)
+	press(app, master, list.messageID, "bk:deldata")
+	press(app, master, list.messageID, "bc")
+	app.wg.Wait()
+	if outcome := lastEdit(t, telegramFake).text; !strings.Contains(outcome, "x-a: rTorrent did not remove it: refused") || !strings.Contains(outcome, "x-b: rTorrent did not remove it: busy") {
+		t.Errorf("outcome = %q", outcome)
+	}
+}
+
+// The file of a single-file torrent is where the torrent is, so rTorrent is
+// not asked for its files.
+func TestBulkRemovalWithDataAsksForTheFilesOfFolders(t *testing.T) {
+	root := t.TempDir()
+	writeFiles(t, root, map[string]int{"x-one.iso": 1})
+	torrents := rtapi.Torrents{fileTorrent("A", filepath.Join(root, "x-one.iso")), dataTorrent(t, "x-two", "B", filepath.Join(root, "two"), false)}
+	app, telegramFake, rtorrentFake := buttonApp(t, torrents)
+	app.dataRoot = root
+	rtorrentFake.set(func(f *fakeRtorrent) { f.files = dataFiles(torrents) })
+	command(app, "search x-")
+	list := nextSent(t, telegramFake)
+	press(app, master, list.messageID, "bk:deldata")
+	press(app, master, list.messageID, "bc")
+	app.wg.Wait()
+	if outcome := lastEdit(t, telegramFake).text; !strings.HasPrefix(outcome, "Removed 2 torrents and deleted their data") {
+		t.Errorf("outcome = %q", outcome)
+	}
+	if asked := strings.Join(hashesCalled(rtorrentFake, "f.multicall"), ""); asked != "B" {
+		t.Errorf("asked for the files of %q", asked)
 	}
 }

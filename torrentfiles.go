@@ -18,6 +18,9 @@ import (
 
 const (
 	filesPageSize = 10
+	// maxCutPath is how much of a path a list of files shows, so that a page
+	// of them always fits a message.
+	maxCutPath = 250
 	// filesPerRow is how many file buttons share a row.
 	filesPerRow = 5
 	// maxUploadSize is Telegram's limit on files a bot sends.
@@ -41,6 +44,16 @@ func filePercent(file rtapi.File) string {
 		return "100%"
 	}
 	return fmt.Sprintf("%.0f%%", float64(file.CompletedChunks)*100/float64(file.Chunks))
+}
+
+// cutStart is path without its start, when it is longer than limit as
+// telegramLength measures: the end tells files apart.
+func cutStart(path string, limit int) string {
+	extra := telegramLength(path) - limit
+	if extra <= 0 {
+		return path
+	}
+	return "…" + strings.TrimPrefix(path, telegramPrefix(path, extra+2))
 }
 
 // canSend reports whether /get could send a file of a torrent: finished,
@@ -76,7 +89,7 @@ func (a *application) renderFiles(torrent *rtapi.Torrent, files []rtapi.File, fi
 	matches := fileMatches(files, filter)
 	pages := max(1, (len(matches)+filesPageSize-1)/filesPageSize)
 	page = min(max(page, 0), pages-1)
-	fmt.Fprintf(&text, "%s\n", torrent.Name)
+	fmt.Fprintf(&text, "%s\n", cutText(torrent.Name, maxCutPath))
 	if len(files) == 0 {
 		text.WriteString("No files yet; rTorrent is still fetching the torrent's metadata.")
 	} else {
@@ -99,7 +112,7 @@ func (a *application) renderFiles(torrent *rtapi.Torrent, files []rtapi.File, fi
 	}
 	var row []models.InlineKeyboardButton
 	for _, file := range matches[page*filesPageSize : min(len(matches), (page+1)*filesPageSize)] {
-		fmt.Fprintf(&text, "\n%d. %s %s\n%s · %s", file.Index+1, priorityMarks[file.Priority], file.Path, formatBytes(file.Size), filePercent(file))
+		fmt.Fprintf(&text, "\n%d. %s %s\n%s · %s", file.Index+1, priorityMarks[file.Priority], cutStart(file.Path, maxCutPath), formatBytes(file.Size), filePercent(file))
 		if a.canSend(torrent, file) {
 			text.WriteString(" · 📥")
 		}
@@ -146,7 +159,7 @@ func (a *application) renderFiles(torrent *rtapi.Torrent, files []rtapi.File, fi
 func (a *application) renderFile(torrent *rtapi.Torrent, file rtapi.File, count int) (string, *models.InlineKeyboardMarkup) {
 	var text strings.Builder
 	fmt.Fprintf(&text, "%s\nFile %d of %d in %s\n%s · %s done\nPriority: %s %s",
-		file.Path, file.Index+1, count, torrent.Name, formatBytes(file.Size), filePercent(file), priorityMarks[file.Priority], priorityNames[file.Priority])
+		cutStart(file.Path, 4*maxCutPath), file.Index+1, count, cutText(torrent.Name, maxCutPath), formatBytes(file.Size), filePercent(file), priorityMarks[file.Priority], priorityNames[file.Priority])
 	var choices []models.InlineKeyboardButton
 	for _, choice := range priorityChoices {
 		label := choice.label
@@ -180,15 +193,15 @@ func (a *application) files(ctx context.Context, chatID int64, arguments []strin
 		a.send(ctx, chatID, "files: use files HASH [WORDS]")
 		return
 	}
-	torrents, err := a.selected(ctx, chatID, arguments[:1], false)
+	torrents, err := a.selected(ctx, arguments[:1], false)
 	if err != nil {
-		a.send(ctx, chatID, "files: "+err.Error())
+		a.send(ctx, chatID, "files: "+plainError(err))
 		return
 	}
 	torrent := torrents[0]
 	files, err := a.rtorrent.FilesContext(ctx, torrent.Hash)
 	if err != nil {
-		a.send(ctx, chatID, "files: "+err.Error())
+		a.send(ctx, chatID, "files: "+plainError(err))
 		return
 	}
 	filter := strings.Join(arguments[1:], " ")
@@ -201,11 +214,11 @@ func (a *application) files(ctx context.Context, chatID int64, arguments []strin
 func (a *application) redrawFiles(ctx context.Context, key screenKey, scr *screen, toast string) (string, bool) {
 	torrent, err := a.rtorrent.GetTorrentContext(ctx, scr.files)
 	if err != nil {
-		return err.Error(), true
+		return plainError(err), true
 	}
 	files, err := a.rtorrent.FilesContext(ctx, scr.files)
 	if err != nil {
-		return err.Error(), true
+		return plainError(err), true
 	}
 	next := *scr
 	var text string
@@ -217,9 +230,9 @@ func (a *application) redrawFiles(ctx context.Context, key screenKey, scr *scree
 		text, keyboard, next.page = a.renderFiles(torrent, files, scr.filter, scr.page, scr.parent != nil)
 	}
 	if err := a.editScreen(ctx, key, text, keyboard); err != nil {
-		return err.Error(), true
+		return plainError(err), true
 	}
-	a.screens.put(key, &next)
+	a.remember(key, &next)
 	return toast, false
 }
 
@@ -228,7 +241,7 @@ func (a *application) redrawFiles(ctx context.Context, key screenKey, scr *scree
 func (a *application) pressFilePriority(ctx context.Context, key screenKey, scr *screen, choice string) (string, bool) {
 	files, err := a.rtorrent.FilesContext(ctx, scr.files)
 	if err != nil {
-		return err.Error(), true
+		return plainError(err), true
 	}
 	priorities := make(map[int]rtapi.FilePriority)
 	var toast string
@@ -251,7 +264,7 @@ func (a *application) pressFilePriority(ctx context.Context, key screenKey, scr 
 		toast = path.Base(files[index].Path) + ": " + priorityNames[priorityChoices[chosen].priority]
 	}
 	if err := a.rtorrent.SetFilePrioritiesContext(ctx, scr.files, priorities); err != nil {
-		return err.Error(), true
+		return plainError(err), true
 	}
 	return a.redrawFiles(ctx, key, scr, toast)
 }
@@ -263,15 +276,15 @@ func (a *application) get(ctx context.Context, chatID int64, arguments []string)
 		a.send(ctx, chatID, "get: use get HASH [FILE NUMBER]")
 		return
 	}
-	torrents, err := a.selected(ctx, chatID, arguments[:1], false)
+	torrents, err := a.selected(ctx, arguments[:1], false)
 	if err != nil {
-		a.send(ctx, chatID, "get: "+err.Error())
+		a.send(ctx, chatID, "get: "+plainError(err))
 		return
 	}
 	torrent := torrents[0]
 	files, err := a.rtorrent.FilesContext(ctx, torrent.Hash)
 	if err != nil {
-		a.send(ctx, chatID, "get: "+err.Error())
+		a.send(ctx, chatID, "get: "+plainError(err))
 		return
 	}
 	index := 0
@@ -290,7 +303,7 @@ func (a *application) get(ctx context.Context, chatID int64, arguments []string)
 	}
 	file := files[index]
 	if _, err := a.checkUpload(torrent, file); err != nil {
-		a.send(ctx, chatID, "get: "+err.Error())
+		a.send(ctx, chatID, "get: "+plainError(err))
 		return
 	}
 	a.send(ctx, chatID, fmt.Sprintf("Sending %s (%s)…", path.Base(file.Path), formatBytes(file.Size)))
@@ -301,18 +314,18 @@ func (a *application) get(ctx context.Context, chatID int64, arguments []string)
 func (a *application) pressGet(ctx context.Context, key screenKey, scr *screen, choice string) (string, bool) {
 	torrent, err := a.rtorrent.GetTorrentContext(ctx, scr.files)
 	if err != nil {
-		return err.Error(), true
+		return plainError(err), true
 	}
 	files, err := a.rtorrent.FilesContext(ctx, scr.files)
 	if err != nil {
-		return err.Error(), true
+		return plainError(err), true
 	}
 	index, err := strconv.Atoi(choice)
 	if err != nil || index < 0 || index >= len(files) {
 		return "This button no longer applies.", true
 	}
 	if _, err := a.checkUpload(torrent, files[index]); err != nil {
-		return err.Error(), true
+		return plainError(err), true
 	}
 	a.uploadLater(ctx, key.chatID, torrent, files[index])
 	return "Sending " + path.Base(files[index].Path) + "…", false
@@ -326,15 +339,15 @@ func (a *application) uploadLater(ctx context.Context, chatID int64, torrent *rt
 		a.uploadMu.Lock()
 		defer a.uploadMu.Unlock()
 		if err := a.upload(uploadCtx, chatID, torrent, file); err != nil && uploadCtx.Err() == nil {
-			a.send(uploadCtx, chatID, "get: "+err.Error())
+			a.send(uploadCtx, chatID, "get: "+plainError(err))
 		}
 	})
 }
 
-// fileLocation returns where a torrent's file is on this machine, as
-// rTorrent reports it, or "" when it has not said.
-func fileLocation(torrent *rtapi.Torrent, file rtapi.File) string {
-	location := dataPath(torrent)
+// fileLocation returns where a torrent's file is on this machine, or "" when
+// that is not known.
+func (a *application) fileLocation(torrent *rtapi.Torrent, file rtapi.File) string {
+	location := a.dataPath(torrent)
 	if location != "" && torrent.MultiFile {
 		location = filepath.Join(location, filepath.FromSlash(file.Path))
 	}
@@ -354,9 +367,9 @@ func (a *application) checkUpload(torrent *rtapi.Torrent, file rtapi.File) (stri
 	if file.Size > maxUploadSize {
 		return "", fmt.Errorf("%s is %s, more than the 50 MB Telegram lets bots send", file.Path, formatBytes(file.Size))
 	}
-	location := fileLocation(torrent, file)
+	location := a.fileLocation(torrent, file)
 	if location == "" {
-		return "", errors.New("rTorrent has not reported where this torrent keeps its data")
+		return "", a.unlocated(torrent)
 	}
 	relative, err := containedRelative(a.dataRootPath(), location)
 	if err != nil {

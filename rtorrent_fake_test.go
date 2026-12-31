@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"strconv"
 	"strings"
 	"sync"
@@ -14,11 +15,12 @@ import (
 	"github.com/pyed/rtapi"
 )
 
-// fakeRtorrent is an rTorrent stand-in that speaks SCGI and XML-RPC, so
-// handlers run against a real *rtapi.Rtorrent. It decodes each call, answers
-// from its torrent list, and records the calls and request bodies it saw.
+// fakeRtorrent is an rTorrent stand-in that speaks XML-RPC, so handlers run
+// against a real *rtapi.Rtorrent. It decodes each call, answers from its
+// torrent list, and records the calls and request bodies it saw.
 type fakeRtorrent struct {
 	t         *testing.T
+	answering sync.WaitGroup // the requests being answered
 	mu        sync.Mutex
 	torrents  rtapi.Torrents
 	directory string // directory.default
@@ -38,9 +40,15 @@ type fakeRtorrent struct {
 	onCall func(method string)
 	// refuseLimits makes setting the global limits fail.
 	refuseLimits bool
+	// requestLimit is the largest request taken, in bytes, 0 for any, as
+	// network.xmlrpc.size_limit.set sets it, up to maxRequestLimit when that
+	// is not 0; a larger one gets a fault.
+	requestLimit, maxRequestLimit int
 	// faults are the calls answered with a fault: a method, or a method and
-	// a torrent's hash, as "d.erase HASH".
+	// a torrent's hash, as "d.erase HASH", and reasons what the latter say
+	// when that is not "refused".
 	faults   map[string]bool
+	reasons  map[string]string
 	requests []string
 	calls    []fakeCall
 }
@@ -52,37 +60,66 @@ type fakeCall struct {
 
 func newFakeRtorrent(t *testing.T, torrents ...*rtapi.Torrent) (*fakeRtorrent, *rtapi.Rtorrent) {
 	t.Helper()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	fake := &fakeRtorrent{t: t, torrents: torrents, directory: "/downloads", totals: [2]uint64{3 << 30, 5 << 30}, pid: 1234}
+	client, err := rtapi.NewClient("http://rtorrent.test/RPC2")
 	if err != nil {
 		t.Fatal(err)
 	}
-	fake := &fakeRtorrent{t: t, torrents: torrents, directory: "/downloads", totals: [2]uint64{3 << 30, 5 << 30}, pid: 1234}
+	client.HTTPClient = &http.Client{Transport: fake}
+	t.Cleanup(fake.answering.Wait)
+	return fake, client
+}
+
+// RoundTrip answers a request without a connection. A test run makes
+// thousands, and connections hold their local ports for minutes: with a few
+// runs side by side, Windows has none left.
+func (f *fakeRtorrent) RoundTrip(request *http.Request) (*http.Response, error) {
+	body, err := io.ReadAll(request.Body)
+	request.Body.Close()
+	if err != nil {
+		return nil, err
+	}
+	answers := make(chan string, 1)
+	f.answering.Go(func() { answers <- f.respond(string(body)) })
+	select {
+	case answer := <-answers:
+		_, answer, _ = strings.Cut(answer, "\r\n\r\n")
+		return response(http.StatusOK, answer), nil
+	case <-request.Context().Done():
+		return nil, request.Context().Err()
+	}
+}
+
+// listen has the fake answer SCGI requests on a port, as rTorrent does, and
+// returns a client that sends them there.
+func (f *fakeRtorrent) listen() *rtapi.Rtorrent {
+	f.t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		f.t.Fatal(err)
+	}
 	var connections sync.WaitGroup
-	connections.Add(1)
-	go func() {
-		defer connections.Done()
+	connections.Go(func() {
 		for {
 			conn, err := listener.Accept()
 			if err != nil {
 				return
 			}
-			connections.Add(1)
-			go func() {
-				defer connections.Done()
+			connections.Go(func() {
 				defer conn.Close()
-				fake.serve(conn)
-			}()
+				f.serve(conn)
+			})
 		}
-	}()
-	t.Cleanup(func() {
+	})
+	f.t.Cleanup(func() {
 		listener.Close()
 		connections.Wait()
 	})
 	client, err := rtapi.NewRtorrent(listener.Addr().String())
 	if err != nil {
-		t.Fatal(err)
+		f.t.Fatal(err)
 	}
-	return fake, client
+	return client
 }
 
 // onLoad sets the torrent the fake loads for each load request; without it,
@@ -198,6 +235,10 @@ func (f *fakeRtorrent) respond(body string) string {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.requestLimit > 0 && len(body) > f.requestLimit {
+		return "Status: 200 OK\r\n\r\n<methodResponse><fault><value>" + xmlrpcFault(-503, fmt.Sprintf(
+			"Call XML not a proper XML-RPC call.  XML-RPC request too large.  Max allowed is %d bytes", f.requestLimit)) + "</value></fault></methodResponse>"
+	}
 	f.requests = append(f.requests, body)
 	var request struct {
 		MethodName string            `xml:"methodName"`
@@ -284,6 +325,16 @@ func (f *fakeRtorrent) call(method string, args []string, body string) (string, 
 		return xmlrpcInt(int64(f.limits[0])), false
 	case "throttle.global_up.max_rate":
 		return xmlrpcInt(int64(f.limits[1])), false
+	case "network.xmlrpc.size_limit.set":
+		limit, err := strconv.Atoi(args[1])
+		if err != nil {
+			return xmlrpcFault(-503, "bad limit"), true
+		}
+		f.requestLimit = limit
+		if f.maxRequestLimit > 0 {
+			f.requestLimit = min(limit, f.maxRequestLimit)
+		}
+		return xmlrpcInt(0), false
 	case "throttle.global_down.max_rate.set", "throttle.global_up.max_rate.set":
 		limit, err := strconv.ParseUint(args[1], 10, 64)
 		if err != nil || f.refuseLimits {
@@ -312,7 +363,10 @@ func (f *fakeRtorrent) call(method string, args []string, body string) (string, 
 		return xmlrpcFault(-501, "Could not find info-hash."), true
 	}
 	torrent := f.torrents[index]
-	if f.faults[method+" "+torrent.Hash] {
+	if key := method + " " + torrent.Hash; f.faults[key] {
+		if reason := f.reasons[key]; reason != "" {
+			return xmlrpcFault(-503, reason), true
+		}
 		return xmlrpcFault(-503, "refused"), true
 	}
 	switch method {
@@ -321,7 +375,7 @@ func (f *fakeRtorrent) call(method string, args []string, body string) (string, 
 			return xmlrpcFault(-501, "Could not find tracker."), true
 		}
 		return xmlrpcString(torrent.Tracker.String()), false
-	case "d.start", "d.stop", "d.check_hash":
+	case "d.start", "d.stop", "d.check_hash", "d.tracker_announce":
 		return xmlrpcInt(0), false
 	case "d.erase":
 		f.torrents = append(f.torrents[:index:index], f.torrents[index+1:]...)
@@ -421,6 +475,22 @@ func (f *fakeRtorrent) field(torrent *rtapi.Torrent, name string) string {
 		return xmlrpcInt(int64(torrent.TrackerCount))
 	case "d.down.total":
 		return xmlrpcInt(int64(f.downTotal[torrent.Hash]))
+	case "d.chunk_size":
+		return xmlrpcInt(1)
+	case "d.wanted_chunks":
+		// With chunks of a byte, what is left: all that is missing, unless the
+		// torrent says that files are skipped.
+		switch {
+		case torrent.Partial || state == rtapi.Seeding || state == rtapi.Complete:
+			return xmlrpcInt(0)
+		case torrent.Left > 0:
+			return xmlrpcInt(int64(torrent.Left))
+		}
+		return xmlrpcInt(int64(max(torrent.Size-min(torrent.Completed, torrent.Size), 1)))
+	case "d.peers_connected":
+		return xmlrpcInt(int64(torrent.Peers))
+	case "d.peers_complete":
+		return xmlrpcInt(int64(torrent.Seeds))
 	case "p.multicall=,p.is_incoming":
 		peers := make([]string, len(f.peers[torrent.Hash]))
 		for i, incoming := range f.peers[torrent.Hash] {
