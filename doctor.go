@@ -140,6 +140,7 @@ func (a *application) examine(ctx context.Context) checkup {
 		a.examineTorrents(ctx, &found)
 		a.examineData(ctx, &found)
 	}
+	a.examineLinks(ctx, &found)
 	a.examineIndexer(ctx, &found)
 	a.examineWatches(&found)
 	a.examineSelf(&found)

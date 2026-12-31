@@ -136,6 +136,8 @@ what to do about it:
   across restarts; and whether its clock is right
 - whether peers can connect to rTorrent, or its port seems closed
 - free disk space, torrents whose data is missing, and other errors
+- whether [links to files](#links-to-files-of-any-size) lead to the bot, if they
+  are on
 - whether the data of a sample of the torrents is where the bot looks for it,
   and may be read and deleted by the bot
 - whether the indexer answers and takes the key
@@ -184,6 +186,11 @@ since command-line flags are visible to other users of the machine.
   (see [Paths](#paths)). `-data-root off` turns all of that off. The log says
   which applies at startup; when rTorrent is not answering yet, they stay off
   until it says where its download directory is.
+- **Links to files.** `-link-url` is the address at which your devices reach the
+  bot, such as `http://192.168.1.10:8750`; the bot then serves
+  [links to files](#links-to-files-of-any-size) there. Without it, there are no
+  links, and the bot listens nowhere. `-link-listen` is where to listen when that
+  is not simply the port of `-link-url`, as behind a proxy.
 - **Notifications.** `-watch-interval` is how often the bot checks rTorrent
   (default 30s), `-stall-after` how long a download may go without progress
   before it counts as stalled (default 30m; 0 turns it off), and `-low-disk`
@@ -313,6 +320,7 @@ watch - Add new releases automatically: watch add NAME [FEED] WORDS, or watch to
 rules - Act on torrents automatically: rules add NAME tell|stop|start|label=X|move=DIR|del|deldata FILTER
 files - Skip, prioritize, or send a torrent's files: files HASH [WORDS]
 get - Send a finished file: get HASH [N]
+link - Get a link to finished files of any size, to open or play on your network: link HASH [N or WORDS]
 start - Start torrents: start HASH... or start all
 stop - Stop torrents: stop HASH... or stop all
 check - Have rTorrent verify torrents' data: check HASH... or check all
@@ -447,6 +455,41 @@ be sent. `/get HASH N` sends file N directly; a single-file torrent
 needs no N. Files are read only from inside `-data-root`, and symbolic links
 cannot lead outside it. They go one at a time in the background, so the bot
 goes on answering, and each may take up to 15 minutes on a slow uplink.
+
+### Links to files of any size
+
+The bot can also give links to finished files, which open in a browser or play
+in VLC, Kodi, and the like straight from the NAS, however large they are. Turn
+that on by saying where your devices reach the bot:
+
+```
+link-url = http://192.168.1.10:8750
+```
+
+That is the address of the machine the bot runs on and a free port, on which it
+then listens. Use an IPv4 address, or a name with a dot in it such as
+`nas.local`: Telegram makes no link of others. A container has to publish the
+port, and a firewall to let it through; `/doctor` checks that links lead to the
+bot.
+
+`/link HASH`, or 🔗 Link on a torrent's card, answers with a link to a page of
+the torrent's finished files, and one to a playlist of its videos and music, in
+order. `/link HASH season 2` takes only the files whose paths have those words,
+as does 🔗 under a filtered `/files` list, and `/link HASH N`, or 🔗 Link on a
+file's card, links to file N alone. When a file is too large for `/get`, the
+answer has a link to it instead. Players can skip about in a video, and go on
+where they stopped.
+
+Links need `-data-root`, as `/get` does, and lead to nothing else than the
+finished files of the torrent they were made for. Each has a secret in it that
+cannot be guessed, but whoever has the link can use it, and `http://` crosses
+the network readably, so this is for your own network or a VPN such as WireGuard
+or Tailscale. A link works for a week from when it was last asked for, or until
+the bot restarts.
+
+To have links on the internet, put a proxy with `https://` in front, set
+`-link-url` to its address, and `-link-listen` to where the bot listens for it,
+such as `127.0.0.1:8750`.
 
 ## Labels
 
@@ -999,7 +1042,9 @@ and `-data-root` as security-sensitive configuration. Prefer environment
 variables or a config file to flags for secrets, since other users of the
 machine can see a program's flags. Anyone in `RT_MASTERS` can add torrents, move
 data inside the download root, and, with `-data-root`, delete data and read files
-beneath it.
+beneath it. With `-link-url`, whoever has one of the
+[links the bot gave out](#links-to-files-of-any-size) can read the finished files
+of its torrent for a week; the bot answers nothing else on that port.
 
 ## Development and release order
 

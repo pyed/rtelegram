@@ -240,6 +240,19 @@ func TestIntegrationAgainstRTorrent(t *testing.T) {
 		t.Errorf("/get of a file that rTorrent has not opened: %d files were sent", len(sent))
 	}
 
+	// Links lead to the same data, however rTorrent names it.
+	b.app.links = newLinks(linkBase, "")
+	links := linkIn(b.say("/link " + show.hash))
+	if len(links) != 2 {
+		t.Fatalf("the show has the links %q", links)
+	}
+	if page := visit(b.app, "GET", links[0]).Body.String(); strings.Count(page, "<li>") != len(show.files) {
+		t.Errorf("the page of the show's files is %s", page)
+	}
+	if got := visit(b.app, "GET", linkIn(b.say("/link " + film.hash))[0], "Range", "bytes=100-"); got.Code != 206 || !bytes.Equal(got.Body.Bytes(), film.data[0][100:]) {
+		t.Errorf("the link to the film gives %d with %d bytes", got.Code, got.Body.Len())
+	}
+
 	// The bot compares the data with the hashes in rTorrent's session, and has
 	// rTorrent repair what a disk lost.
 	b.scrubs("✅ Film é 2160p.mkv: all 43 pieces are right, 683.6 KiB in ", film)

@@ -79,6 +79,8 @@ type config struct {
 	feedInterval    time.Duration
 	dataRoot        string
 	downloadRoot    string
+	linkURL         string // without a slash at its end; "" for no links
+	linkListen      string
 	paths           pathMap // -path-map
 	location        *time.Location
 	statePath       string
@@ -123,6 +125,7 @@ type application struct {
 	lowDisk       uint64           // warn below this many free bytes; 0 disables
 	now           func() time.Time // the clock; nil means time.Now
 	indexer       *indexer         // nil without -indexer-url
+	links         *links           // nil without -link-url
 	feedInterval  time.Duration
 	// dataRoot is read through dataRootPath, since it may be set while the
 	// bot runs, and dataRootWhy says why it is that; dataRootMu guards them.
@@ -276,11 +279,13 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 	}
 
 	telegramClock := new(serverClock)
-	httpClient := telegramClient{client: &http.Client{}, clock: telegramClock, request: telegramTimeout, upload: uploadTimeout}
+	httpClient := boundedClient{client: &http.Client{}, request: telegramTimeout, upload: uploadTimeout}
+	forTelegram := httpClient
+	forTelegram.clock = telegramClock
 	var app *application
 	b, err := telegram.New(cfg.token,
 		telegram.WithSkipGetMe(),
-		telegram.WithHTTPClient(60*time.Second, fileSender{httpClient}),
+		telegram.WithHTTPClient(60*time.Second, fileSender{forTelegram}),
 		telegram.WithAllowedUpdates(telegram.AllowedUpdates{models.AllowedUpdateMessage, models.AllowedUpdateCallbackQuery, models.AllowedUpdateInlineQuery}),
 		telegram.WithNotAsyncHandlers(),
 		telegram.WithErrorsHandler(func(err error) { app.telegramFailed(err) }),
@@ -326,6 +331,9 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 	if cfg.indexerURL != "" {
 		app.indexer = newIndexer(cfg.indexerURL, cfg.indexerKey)
 	}
+	if cfg.linkURL != "" && !cfg.doctor { // only a bot that runs answers them
+		app.links = newLinks(cfg.linkURL, cfg.linkListen)
+	}
 	if cfg.doctor {
 		return app.runDoctor(ctx, cfg, stdout)
 	}
@@ -365,6 +373,9 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 	app.launch(ctx, app.watchFeeds)
 	app.launch(ctx, app.watchScrub)
 	app.launch(ctx, app.watchRepairs)
+	if app.links != nil {
+		app.launch(ctx, app.watchLinks)
+	}
 	if app.indexer != nil {
 		logger.Printf("[INFO] Indexer: %s", indexerName(cfg.indexerURL))
 	}
@@ -421,6 +432,8 @@ func parseConfig(args []string, getenv func(string) string, stderr io.Writer) (c
 	fs.StringVar(&cfg.dataRoot, "data-root", "", "Local directory beneath which /get, /scrub, and deldata may read and delete data "+
 		"(default: rTorrent's download directory, when rTorrent runs on this machine; off turns them off)")
 	fs.StringVar(&cfg.downloadRoot, "download-root", "", "Absolute rTorrent directory that upload captions may choose download directories under (default: rTorrent's default directory)")
+	fs.StringVar(&cfg.linkURL, "link-url", "", "Address at which your devices reach the bot for links to files, which it then serves, such as http://192.168.1.10:8750 (default: no links)")
+	fs.StringVar(&cfg.linkListen, "link-listen", "", "Where to listen for them, such as 127.0.0.1:8750 behind a proxy (default: everywhere, on the port of -link-url)")
 	pathRules := fs.String("path-map", "", "Where this machine has rTorrent's folders, when it sees them under other paths, as when rTorrent runs in a container: "+
 		"/downloads=/volume1/downloads, with commas between several")
 	timezone := fs.String("timezone", "", "Time zone of quiet hours, digests, and the log, such as Europe/Berlin (default: the system's)")
@@ -522,6 +535,9 @@ func parseConfig(args []string, getenv func(string) string, stderr io.Writer) (c
 		if parsed, err := url.Parse(cfg.indexerURL); err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
 			return config{}, errors.New("-indexer-url must be an http:// or https:// URL")
 		}
+	}
+	if cfg.linkURL, cfg.linkListen, err = parseLinkAddress(cfg.linkURL, cfg.linkListen); err != nil {
+		return config{}, err
 	}
 	if cfg.feedInterval < 5*time.Minute {
 		return config{}, errors.New("-feed-interval must be at least 5m")
@@ -747,6 +763,8 @@ func (a *application) handle(ctx context.Context, update *models.Update) {
 		a.files(ctx, chatID, args)
 	case "get":
 		a.get(ctx, chatID, args)
+	case "link":
+		a.link(ctx, chatID, args)
 	case "limit":
 		a.limit(ctx, chatID, args)
 	case "quiet":

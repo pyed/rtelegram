@@ -412,7 +412,8 @@ func (a *application) renderCard(torrent *rtapi.Torrent, scr *screen) (string, *
 	if a.dataRootPath() != "" {
 		removals = append(removals, button("💣 Remove + data", "a:deldata"))
 	}
-	last := []models.InlineKeyboardButton{button("📂 Files", "files"), button("🔄 Refresh", "a:refresh")}
+	files := []models.InlineKeyboardButton{button("📂 Files", "files")}
+	last := []models.InlineKeyboardButton{button("🔄 Refresh", "a:refresh")}
 	if scr.parent != nil && scr.parent.list != nil {
 		last = append(last, button("« Back", "back"))
 	}
@@ -424,7 +425,13 @@ func (a *application) renderCard(torrent *rtapi.Torrent, scr *screen) (string, *
 	if a.dataRootPath() != "" && hasAll(torrent) {
 		first = append(first, button("🧽 Scrub", "a:scrub"))
 	}
-	return formatTorrentInfo(torrent), &models.InlineKeyboardMarkup{InlineKeyboard: [][]models.InlineKeyboardButton{first, second, removals, last}}
+	rows := [][]models.InlineKeyboardButton{first, second, removals}
+	if a.links != nil && a.dataRootPath() != "" && torrent.Completed > 0 {
+		rows = append(rows, append(files, button("🔗 Link", "a:link")), last)
+	} else {
+		rows = append(rows, append(files, last...))
+	}
+	return formatTorrentInfo(torrent), &models.InlineKeyboardMarkup{InlineKeyboard: rows}
 }
 
 // sendScreen sends text with buttons and remembers what it shows. Text too
@@ -618,6 +625,11 @@ func (a *application) pressButton(ctx context.Context, query *models.CallbackQue
 			break
 		}
 		return a.pressGet(ctx, key, scr, arg)
+	case "fk":
+		if scr.files == "" {
+			break
+		}
+		return a.pressLink(ctx, key, scr, arg)
 	case "lm":
 		return a.pressLimit(ctx, key, arg)
 	case "fd":
@@ -742,6 +754,8 @@ func (a *application) cardAction(ctx context.Context, key screenKey, scr *screen
 		err, toast = a.rtorrent.AnnounceContext(ctx, torrent), "Announced"
 	case "scrub":
 		err, toast = a.readNow(ctx, key.chatID, rtapi.Torrents{torrent}), "Reading its data"
+	case "link":
+		err = a.sendLink(ctx, key.chatID, torrent, allFiles, "")
 	case "refresh":
 		toast = "Updated"
 	default:

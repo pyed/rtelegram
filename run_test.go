@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -15,7 +16,8 @@ import (
 )
 
 // A fakeNet is the network the whole bot runs on: requests to rtorrent.test go
-// to a fake rTorrent, and others to the fake Telegram of the token they have.
+// to a fake rTorrent, those to this machine to what listens here, and others to
+// the fake Telegram of the token they have.
 type fakeNet struct {
 	rtorrent *fakeRtorrent
 	telegram map[string]*fakeTelegram
@@ -24,6 +26,9 @@ type fakeNet struct {
 func (n fakeNet) RoundTrip(request *http.Request) (*http.Response, error) {
 	if request.URL.Host == "rtorrent.test" {
 		return n.rtorrent.RoundTrip(request)
+	}
+	if request.URL.Hostname() == "127.0.0.1" {
+		return (&http.Transport{DisableKeepAlives: true}).RoundTrip(request)
 	}
 	token, _, _ := strings.Cut(strings.TrimPrefix(request.URL.Path, "/bot"), "/")
 	telegramFake, ok := n.telegram[token]
@@ -111,7 +116,13 @@ func TestTheWholeBot(t *testing.T) {
 	// Another bot's token was revoked, which Telegram says once it is reached.
 	revokedFake := &fakeTelegram{getMe: []telegramReply{{}, {http.StatusUnauthorized, `{"ok":false,"error_code":401,"description":"Unauthorized"}`}}}
 	fakeNet{rtorrentFake, map[string]*fakeTelegram{"123:SECRET": telegramFake, "123:REVOKED": revokedFake}}.use(t)
-	bot := startBot(t, map[string]string{"RT_TOKEN": "123:SECRET", "RT_STATE": statePath})
+	free, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	links := "http://" + free.Addr().String() + "/files"
+	free.Close()
+	bot := startBot(t, map[string]string{"RT_TOKEN": "123:SECRET", "RT_STATE": statePath, "RT_DATA_ROOT": t.TempDir(), "RT_LINK_URL": links})
 	revoked := startBot(t, map[string]string{"RT_TOKEN": "123:REVOKED"})
 
 	if got := nextSent(t, telegramFake); got.chatID != 7 || got.text != "from before" {
@@ -150,7 +161,7 @@ func TestTheWholeBot(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	telegramFake.incoming <- privately(4, 7, "/doctor")
-	if got := nextSent(t, telegramFake); !strings.Contains(got.text, ", running for ") || strings.Contains(got.text, "clock") {
+	if got := nextSent(t, telegramFake); !strings.Contains(got.text, ", running for ") || strings.Contains(got.text, "clock") || !strings.Contains(got.text, "Links to files work, at "+links) {
 		t.Fatalf("answered /doctor with %+v", got)
 	}
 	bot.stop()

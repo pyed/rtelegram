@@ -18,7 +18,7 @@ func TestEverySettingCanComeFromTheEnvironment(t *testing.T) {
 		"RT_ADD_STOPPED": "true", "RT_LOGFILE": "rtelegram.log", "RT_WATCH_INTERVAL": "45s", "RT_STALL_AFTER": "2h",
 		"RT_LOW_DISK": "20G", "RT_INDEXER_URL": "http://prowlarr:9696/1/api", "RT_INDEXER_KEY": "key", "RT_FEED_INTERVAL": "20m",
 		"RT_DATA_ROOT": root, "RT_DOWNLOAD_ROOT": "/downloads", "RT_PATH_MAP": "/downloads=" + root, "RT_TIMEZONE": "Asia/Riyadh",
-		"RT_STATE": filepath.Join(root, "state.json"), "RT_NO_LIVE": "1",
+		"RT_STATE": filepath.Join(root, "state.json"), "RT_NO_LIVE": "1", "RT_LINK_URL": "http://10.0.0.2:8750", "RT_LINK_LISTEN": "10.0.0.2:8751",
 	}
 	cfg, err := parseConfig(nil, testEnv(values), io.Discard)
 	if err != nil {
@@ -28,7 +28,7 @@ func TestEverySettingCanComeFromTheEnvironment(t *testing.T) {
 		!cfg.addStopped || cfg.logFile != "rtelegram.log" || cfg.watchInterval.Seconds() != 45 || cfg.stallAfter.Hours() != 2 ||
 		cfg.lowDisk != 20<<30 || cfg.indexerURL != "http://prowlarr:9696/1/api" || cfg.indexerKey != "key" || cfg.feedInterval.Minutes() != 20 ||
 		cfg.dataRoot != root || cfg.downloadRoot != "/downloads" || len(cfg.paths) != 1 || cfg.location.String() != "Asia/Riyadh" ||
-		cfg.statePath != filepath.Join(root, "state.json") || !cfg.noLive {
+		cfg.statePath != filepath.Join(root, "state.json") || !cfg.noLive || cfg.linkURL != "http://10.0.0.2:8750" || cfg.linkListen != "10.0.0.2:8751" {
 		t.Fatalf("config = %+v", cfg)
 	}
 	// -install saves them, since a service does not get this environment.

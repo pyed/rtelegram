@@ -33,16 +33,16 @@ const (
 	uploadTimeout = 15 * time.Minute
 )
 
-// telegramClient gives each request to Telegram its own deadline, a longer
-// one for sending files: one timeout for the whole client cut uploads short
-// on slow uplinks.
-type telegramClient struct {
+// boundedClient gives each request its own deadline, a longer one for sending
+// files to Telegram: one timeout for the whole client cut uploads short on slow
+// uplinks.
+type boundedClient struct {
 	client          *http.Client
-	clock           *serverClock // Telegram's
+	clock           *serverClock // is told what the servers' clocks say; may be nil
 	request, upload time.Duration
 }
 
-func (c telegramClient) Do(request *http.Request) (*http.Response, error) {
+func (c boundedClient) Do(request *http.Request) (*http.Response, error) {
 	timeout := c.request
 	switch path.Base(request.URL.Path) {
 	case "sendDocument", "sendPhoto", "editMessageMedia":
@@ -54,7 +54,9 @@ func (c telegramClient) Do(request *http.Request) (*http.Response, error) {
 		cancel()
 		return nil, err
 	}
-	c.clock.read(response, time.Now())
+	if c.clock != nil {
+		c.clock.read(response, time.Now())
+	}
 	// The deadline holds until the body has been read and closed.
 	response.Body = cancelOnClose{response.Body, cancel}
 	return response, nil

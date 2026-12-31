@@ -289,7 +289,7 @@ func TestGetRefusesWithoutADataRootOrOutsideIt(t *testing.T) {
 	// What is on disk counts, whatever rTorrent reports.
 	files = append(files, rtapi.File{Index: 3, Path: "Extras", Size: 3, Chunks: 1, CompletedChunks: 1, Priority: rtapi.FileNormal})
 	app, telegramFake, _ = fileApp(t, root, torrent, files)
-	if got := lastSentText(t, telegramFake, app, "get aaaaaaa 4"); got != "get: Extras is not a regular file under 50 MB" {
+	if got := lastSentText(t, telegramFake, app, "get aaaaaaa 4"); got != "get: Extras is not the file that rTorrent downloaded" {
 		t.Fatalf("directory = %q", got)
 	}
 

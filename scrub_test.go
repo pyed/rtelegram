@@ -1281,15 +1281,30 @@ func TestProgressOfReading(t *testing.T) {
 
 	b := newDataBench(t)
 	b.films(1, 200)
-	b.app.noLive, b.app.interval = false, 20*time.Millisecond
+	b.app.noLive, b.app.interval = false, time.Millisecond
+	// Half of it is read once the message has said that some is.
+	shown := make(chan struct{})
+	var once sync.Once
+	b.telegram.onEdit = func(text string) {
+		if strings.HasPrefix(text, "🧽 Reading film0.mkv, ") {
+			once.Do(func() { close(shown) })
+		}
+	}
 	b.app.readAt = func(file *os.File, p []byte, off int64) (int, error) {
-		time.Sleep(10 * time.Millisecond)
+		if off >= 100 {
+			select {
+			case <-shown:
+			case <-time.After(10 * time.Second):
+				t.Error("the message does not say how far it is")
+			}
+		}
 		return file.ReadAt(p, off)
 	}
 	command(b.app, "scrub "+b.torrent("film0.mkv").Hash)
 	message := b.says()
 	edits := b.telegram.edits
-	if len(edits) < 3 || !strings.Contains(edits[1].text, "🧽 Reading film0.mkv, ") || !hasButton(edits[1].buttons, "✖ Stop") || edits[1].messageID != message.messageID ||
+	first := slices.IndexFunc(edits, func(edit sentMessage) bool { return strings.HasPrefix(edit.text, "🧽 Reading film0.mkv, ") })
+	if first < 0 || !hasButton(edits[first].buttons, "✖ Stop") || edits[first].messageID != message.messageID ||
 		!strings.HasPrefix(edits[len(edits)-1].text, "✅ film0.mkv: all 20 pieces are right") {
 		t.Errorf("%d edits: %+v", len(edits), edits)
 	}

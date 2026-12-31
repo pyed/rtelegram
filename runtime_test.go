@@ -205,7 +205,7 @@ func (f roundTripper) RoundTrip(request *http.Request) (*http.Response, error) {
 func TestTelegramClientGivesUploadsLongerDeadlines(t *testing.T) {
 	left := make(map[string]time.Duration)
 	var last context.Context
-	client := telegramClient{clock: new(serverClock), client: &http.Client{Transport: roundTripper(func(request *http.Request) (*http.Response, error) {
+	client := boundedClient{clock: new(serverClock), client: &http.Client{Transport: roundTripper(func(request *http.Request) (*http.Response, error) {
 		deadline, ok := request.Context().Deadline()
 		if !ok {
 			t.Errorf("%s has no deadline", request.URL.Path)
@@ -292,7 +292,7 @@ func TestFilesAreSentFromDisk(t *testing.T) {
 	defer server.Close()
 	app, _, _ := buttonApp(t, nil)
 	app.dataRoot, app.retryDelay = root, time.Millisecond
-	client := fileSender{telegramClient{client: &http.Client{}, clock: new(serverClock), request: time.Minute, upload: time.Minute}}
+	client := fileSender{boundedClient{client: &http.Client{}, clock: new(serverClock), request: time.Minute, upload: time.Minute}}
 	bot, err := telegram.New("123:SECRET", telegram.WithSkipGetMe(), telegram.WithServerURL(server.URL), telegram.WithHTTPClient(time.Minute, client))
 	if err != nil {
 		t.Fatal(err)

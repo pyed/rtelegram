@@ -156,6 +156,13 @@ func (a *application) renderFiles(torrent *rtapi.Torrent, files []rtapi.File, fi
 		}
 		rows = append(rows, []models.InlineKeyboardButton{button(skip, "fp:skip"), button(download, "fp:normal")})
 	}
+	if a.links != nil && a.dataRootPath() != "" && slices.ContainsFunc(matches, rtapi.File.Complete) {
+		label := "🔗 Link to all"
+		if filter != "" {
+			label = "🔗 Link to these"
+		}
+		rows = append(rows, []models.InlineKeyboardButton{button(label, "fk:all")})
+	}
 	if back {
 		rows = append(rows, []models.InlineKeyboardButton{button("« Back", "back")})
 	}
@@ -185,10 +192,15 @@ func (a *application) renderFile(torrent *rtapi.Torrent, file rtapi.File, count 
 		text.WriteString("\nSending files is off; see -data-root.")
 	case !file.Complete():
 		text.WriteString("\nIt can be sent once it has downloaded.")
-	case file.Size > maxUploadSize:
+	case file.Size > maxUploadSize && a.links == nil:
 		text.WriteString("\nIt is too large to send: Telegram lets bots send up to 50 MB.")
+	case file.Size > maxUploadSize:
+		text.WriteString("\nIt is too large to send, since Telegram lets bots send up to 50 MB, but a link leads to it.")
 	default:
 		text.WriteString("\nIt cannot be sent: " + unsendable.Error() + ".")
+	}
+	if a.links != nil && a.dataRootPath() != "" && file.Complete() {
+		rows = append(rows, []models.InlineKeyboardButton{button("🔗 Link", "fk:"+strconv.Itoa(file.Index))})
 	}
 	rows = append(rows, []models.InlineKeyboardButton{button("« Files", "fl")})
 	return text.String(), &models.InlineKeyboardMarkup{InlineKeyboard: rows}
@@ -311,6 +323,12 @@ func (a *application) get(ctx context.Context, chatID int64, arguments []string)
 	}
 	file := files[index]
 	if _, err := a.checkUpload(torrent, file); err != nil {
+		if errors.As(err, new(tooLargeToSend)) && a.links != nil {
+			if text, keyboard, linkErr := a.linkTo(torrent, files, index, ""); linkErr == nil {
+				a.sendScreen(ctx, chatID, err.Error()+", so here is a link to it instead.\n\n"+text, keyboard, nil)
+				return
+			}
+		}
 		a.send(ctx, chatID, "get: "+plainError(err))
 		return
 	}
@@ -363,17 +381,30 @@ func (a *application) fileLocation(torrent *rtapi.Torrent, file rtapi.File) stri
 }
 
 // checkUpload reports why a file cannot be sent, if it cannot, and returns
-// its path inside -data-root. It looks at the file through the data root,
-// so symbolic links cannot lead outside.
+// its path inside -data-root.
 func (a *application) checkUpload(torrent *rtapi.Torrent, file rtapi.File) (string, error) {
+	if file.Complete() && file.Size > maxUploadSize && a.dataRootPath() != "" {
+		return "", tooLargeToSend{file}
+	}
+	return a.finished(torrent, file)
+}
+
+// tooLargeToSend is why Telegram does not take a file.
+type tooLargeToSend struct{ file rtapi.File }
+
+func (e tooLargeToSend) Error() string {
+	return fmt.Sprintf("%s is %s, more than the 50 MB Telegram lets bots send", e.file.Path, formatBytes(e.file.Size))
+}
+
+// finished returns the path inside -data-root of a file that has downloaded, or
+// why it cannot be read there. It looks at the file through the data root, so
+// symbolic links cannot lead outside.
+func (a *application) finished(torrent *rtapi.Torrent, file rtapi.File) (string, error) {
 	if a.dataRootPath() == "" {
 		return "", errors.New("sending files is off; set -data-root to the directory on this machine where rTorrent keeps data")
 	}
 	if !file.Complete() {
 		return "", fmt.Errorf("%s has not finished downloading", file.Path)
-	}
-	if file.Size > maxUploadSize {
-		return "", fmt.Errorf("%s is %s, more than the 50 MB Telegram lets bots send", file.Path, formatBytes(file.Size))
 	}
 	location := a.fileLocation(torrent, file)
 	if location == "" {
@@ -392,8 +423,8 @@ func (a *application) checkUpload(torrent *rtapi.Torrent, file rtapi.File) (stri
 	if err != nil {
 		return "", fmt.Errorf("read %s: %w", file.Path, err)
 	}
-	if !info.Mode().IsRegular() || info.Size() > maxUploadSize {
-		return "", fmt.Errorf("%s is not a regular file under 50 MB", file.Path)
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("%s is not the file that rTorrent downloaded", file.Path)
 	}
 	return relative, nil
 }

@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -259,7 +260,17 @@ func securityWarnings(cfg config) []string {
 	if parsed, err := url.Parse(cfg.indexerURL); err == nil && strings.EqualFold(parsed.Scheme, "http") && !localAddress(cfg.indexerURL) {
 		warnings = append(warnings, "the indexer's API key crosses the network readably over http://; use https://")
 	}
+	if parsed, err := url.Parse(cfg.linkURL); err == nil && parsed.Scheme == "http" && publicAddress(parsed.Hostname()) {
+		warnings = append(warnings, "links to files, and what they lead to, cross the internet readably over http://; use a VPN, or a proxy with https://")
+	}
 	return warnings
+}
+
+// publicAddress reports whether host is an IP address on the internet, rather
+// than one on a home network or a VPN. Of a name, it cannot tell.
+func publicAddress(host string) bool {
+	address, err := netip.ParseAddr(host)
+	return err == nil && address.IsGlobalUnicast() && !address.IsPrivate() && !netip.MustParsePrefix("100.64.0.0/10").Contains(address)
 }
 
 // localAddress reports whether address reaches rTorrent on this machine: a

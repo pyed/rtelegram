@@ -39,6 +39,7 @@ var botCommands = []botCommand{
 	{"rules", "", "Act on torrents automatically: rules add NAME tell|stop|start|label=X|move=DIR|del|deldata FILTER"},
 	{"files", "fi", "Skip, prioritize, or send a torrent's files: files HASH [WORDS]"},
 	{"get", "", "Send a finished file: get HASH [N]"},
+	{"link", "", "Get a link to finished files of any size, to open or play on your network: link HASH [N or WORDS]"},
 	{"start", "st", "Start torrents: start HASH... or start all"},
 	{"stop", "sp", "Stop torrents: stop HASH... or stop all"},
 	{"check", "ck", "Have rTorrent verify torrents' data: check HASH... or check all"},
