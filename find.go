@@ -23,8 +23,9 @@ const (
 	maxFindResults = 8
 	// maxCutTitle is how much of a title a result shows, so that all of them
 	// fit a message.
-	maxCutTitle           = 300
-	maxIndexerResponse    = 4 << 20
+	maxCutTitle = 300
+	// maxSearchResponse is how much an indexer may answer to a search.
+	maxSearchResponse     = 4 << 20
 	indexerRequestTimeout = 60 * time.Second
 )
 
@@ -125,7 +126,7 @@ func (ix *indexer) search(ctx context.Context, query string) ([]searchResult, er
 	}
 	values.Set("apikey", ix.key)
 	endpoint.RawQuery = values.Encode()
-	body, err := ix.get(ctx, endpoint.String())
+	body, err := ix.get(ctx, endpoint.String(), maxSearchResponse)
 	if err != nil {
 		return nil, err
 	}
@@ -159,9 +160,9 @@ func (ix *indexer) search(ctx context.Context, query string) ([]searchResult, er
 	return results, nil
 }
 
-// get fetches a URL from the indexer. A redirect to a magnet link returns the
-// link itself, prefixed with "magnet:".
-func (ix *indexer) get(ctx context.Context, address string) ([]byte, error) {
+// get fetches a URL from the indexer, of at most limit bytes. A redirect to a
+// magnet link returns the link itself, prefixed with "magnet:".
+func (ix *indexer) get(ctx context.Context, address string, limit int) ([]byte, error) {
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, address, nil)
 	if err != nil {
 		return nil, errors.New("indexer: bad URL")
@@ -177,12 +178,12 @@ func (ix *indexer) get(ctx context.Context, address string) ([]byte, error) {
 	if response.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("indexer: HTTP %s", response.Status)
 	}
-	body, err := io.ReadAll(io.LimitReader(response.Body, maxIndexerResponse+1))
+	body, err := io.ReadAll(io.LimitReader(response.Body, int64(limit)+1))
 	if err != nil {
 		return nil, errors.New("indexer: " + redact(ix.key, err.Error()))
 	}
-	if len(body) > maxIndexerResponse {
-		return nil, errors.New("indexer: response is too large")
+	if len(body) > limit {
+		return nil, fmt.Errorf("indexer: its answer is larger than %s", formatBytes(uint64(limit)))
 	}
 	return body, nil
 }
@@ -195,7 +196,7 @@ func (a *application) grab(ctx context.Context, chatID int64, label string, resu
 	if strings.HasPrefix(result.Link, "magnet:") {
 		return a.addLink(ctx, chatID, label, result.Link, result.Title, options)
 	}
-	data, err := a.indexer.get(ctx, result.Link)
+	data, err := a.indexer.get(ctx, result.Link, maxTorrentFileSize)
 	if err != nil {
 		return err
 	}

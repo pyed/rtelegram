@@ -197,17 +197,15 @@ func (a *application) info(ctx context.Context, chatID int64, references []strin
 	}
 }
 
-// trackers answers /trackers with what each tracker's torrents add up to, the
-// trackers with the most torrents first, and buttons that list them.
-func (a *application) trackers(ctx context.Context, chatID int64) {
+// trackerGroups renders what each tracker's torrents add up to, the trackers
+// with the most torrents first, and buttons that list them.
+func (a *application) trackerGroups(ctx context.Context) (string, *models.InlineKeyboardMarkup, *screen, error) {
 	torrents, err := a.rtorrent.ListContext(ctx, rtapi.ListOptions{Trackers: true, Fields: rtapi.FieldState | rtapi.FieldSize | rtapi.FieldTotals})
 	if err != nil {
-		a.send(ctx, chatID, "trackers: "+plainError(err))
-		return
+		return "", nil, nil, err
 	}
 	if len(torrents) == 0 {
-		a.send(ctx, chatID, "trackers: No torrents")
-		return
+		return "trackers: No torrents", nil, nil, nil
 	}
 	totals := totalsBy(torrents, func(torrent *rtapi.Torrent) string { return trackerHost(torrent.Tracker) })
 	hosts := slices.SortedFunc(maps.Keys(totals), func(x, y string) int {
@@ -223,7 +221,7 @@ func (a *application) trackers(ctx context.Context, chatID int64) {
 		groups[i] = group{name: host, line: line, count: sum.count}
 	}
 	text, keyboard := renderGroups("Trackers", groups, "to", "Tap a tracker to list its torrents.")
-	a.sendScreen(ctx, chatID, text, keyboard, &screen{trackers: hosts})
+	return text, keyboard, &screen{trackers: hosts}, nil
 }
 
 // groupTotal is what the torrents of one tracker or label add up to.
@@ -258,6 +256,43 @@ type group struct {
 
 // maxGroupButtons is how many trackers or labels have buttons.
 const maxGroupButtons = 50
+
+// groups renders every label or tracker, by the kind of list each opens, with
+// what its message shows; without any, it says so, and has no buttons.
+func (a *application) groups(ctx context.Context, kind string) (string, *models.InlineKeyboardMarkup, *screen, error) {
+	if kind == "label" {
+		return a.labelGroups(ctx)
+	}
+	return a.trackerGroups(ctx)
+}
+
+// showGroups answers /labels and /trackers.
+func (a *application) showGroups(ctx context.Context, chatID int64, kind string) {
+	text, keyboard, scr, err := a.groups(ctx, kind)
+	if err != nil {
+		a.send(ctx, chatID, listKinds[kind].label+": "+plainError(err))
+		return
+	}
+	a.sendScreen(ctx, chatID, text, keyboard, scr)
+}
+
+// redrawGroups goes back from the torrents of one label or tracker to all
+// labels or trackers.
+func (a *application) redrawGroups(ctx context.Context, key screenKey, kind string) (string, bool) {
+	text, keyboard, scr, err := a.groups(ctx, kind)
+	if err != nil {
+		return plainError(err), true
+	}
+	if err := a.editScreen(ctx, key, text, keyboard); err != nil {
+		return plainError(err), true
+	}
+	if scr == nil {
+		a.forget(key)
+	} else {
+		a.remember(key, scr)
+	}
+	return "", false
+}
 
 // renderGroups renders a line for each of groups that a message has room for,
 // and buttons for the first maxGroupButtons, which send verb and the group's

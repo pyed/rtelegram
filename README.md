@@ -580,6 +580,9 @@ the port may be closed (⚠️), as when a router does not forward it. Free spac
 is where rTorrent saves data. During quiet hours the message says until when,
 and when rTorrent stops answering, it says so.
 
+Its buttons send the downloads, the active torrents, those with errors, and the
+speed limits, and bring it up to date at once.
+
 A chat has one status message: `/status` again replaces it, and `/status off`
 stops updating it and unpins it. In a group, the bot needs the right to pin
 messages; without it, the message still stays up to date. The bot remembers

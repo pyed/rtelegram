@@ -49,6 +49,10 @@ func newFakeIndexer(t *testing.T) *fakeIndexer {
 			http.Redirect(w, r, magnetFor("redirected"), http.StatusFound)
 		case r.URL.Path == "/dl/file":
 			io.WriteString(w, "d4:infod4:name4:testee")
+		case r.URL.Path == "/dl/large":
+			// As much as a .torrent file may have, and a byte more when asked.
+			w.Write(make([]byte, maxTorrentFileSize))
+			io.WriteString(w, r.URL.Query().Get("more"))
 		default:
 			http.NotFound(w, r)
 		}
@@ -107,6 +111,31 @@ func loadByName(rtorrentFake *fakeRtorrent, names ...string) {
 		}
 		return nil
 	})
+}
+
+// A .torrent file from an indexer may be as large as one sent to the bot; the
+// answer to a search is smaller.
+func TestIndexerDownloadsLargeTorrentFiles(t *testing.T) {
+	ix := newFakeIndexer(t)
+	client := newIndexer(ix.server.URL+"/api", indexerKey)
+	large := ix.server.URL + "/dl/large?apikey=" + indexerKey
+	if data, err := client.get(context.Background(), large, maxTorrentFileSize); err != nil || len(data) != maxTorrentFileSize {
+		t.Errorf("a file as large as may be = %d bytes, %v", len(data), err)
+	}
+	if _, err := client.get(context.Background(), large+"&more=1", maxTorrentFileSize); err == nil || err.Error() != "indexer: its answer is larger than 16.0 MiB" {
+		t.Errorf("a larger file = %v", err)
+	}
+	client.endpoint = ix.server.URL + "/dl/large"
+	if _, err := client.search(context.Background(), "x"); err == nil || err.Error() != "indexer: its answer is larger than 4.0 MiB" {
+		t.Errorf("a large answer to a search = %v", err)
+	}
+
+	app, telegramFake, _, _, _ := watchApp(t)
+	app.indexer = newIndexer(ix.server.URL+"/api", indexerKey)
+	err := app.grab(context.Background(), 111, "find", searchResult{Title: "large", Link: large}, rtapi.DotTorrentWithOptions{})
+	if err == nil || strings.Contains(err.Error(), "larger than") {
+		t.Errorf("adding 16 MiB of zeroes = %v %q", err, drain(telegramFake))
+	}
 }
 
 func TestIndexerSearchParsesTorznab(t *testing.T) {

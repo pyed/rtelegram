@@ -636,7 +636,7 @@ func (a *application) handle(ctx context.Context, update *models.Update) {
 	case "leftovers":
 		a.leftovers(ctx, chatID)
 	case "trackers", "tr":
-		a.trackers(ctx, chatID)
+		a.showGroups(ctx, chatID, "tracker")
 	case "traffic":
 		a.traffic(ctx, chatID, args)
 	case "add", "ad":

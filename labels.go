@@ -135,9 +135,8 @@ func unlabelledLast(x, y string) int {
 	return cmp.Or(cmp.Compare(strings.ToLower(x), strings.ToLower(y)), cmp.Compare(x, y))
 }
 
-// labels answers /labels with how many torrents have each label and how much
-// data, and a button for each that lists them; /labels NAME lists them
-// directly, and /labels - the torrents without a label.
+// labels answers /labels with every label, /labels NAME with the torrents that
+// have one, and /labels - with those that have none.
 func (a *application) labels(ctx context.Context, chatID int64, arguments []string) {
 	if len(arguments) > 0 {
 		label := strings.Join(arguments, " ")
@@ -147,15 +146,19 @@ func (a *application) labels(ctx context.Context, chatID int64, arguments []stri
 		a.showList(ctx, chatID, listSpec{kind: "label", query: label})
 		return
 	}
+	a.showGroups(ctx, chatID, "label")
+}
+
+// labelGroups renders how many torrents have each label and how much data,
+// and a button for each that lists them.
+func (a *application) labelGroups(ctx context.Context) (string, *models.InlineKeyboardMarkup, *screen, error) {
 	torrents, err := a.rtorrent.ListContext(ctx, rtapi.ListOptions{Fields: rtapi.FieldLabel | rtapi.FieldSize})
 	if err != nil {
-		a.send(ctx, chatID, "labels: "+plainError(err))
-		return
+		return "", nil, nil, err
 	}
 	totals := totalsBy(torrents, labelOf)
 	if totals[""].count == len(torrents) {
-		a.send(ctx, chatID, "No torrent has a label. Set one with /setlabel, or with l=LABEL in a .torrent file's caption.")
-		return
+		return "No torrent has a label. Set one with /setlabel, or with l=LABEL in a .torrent file's caption.", nil, nil, nil
 	}
 	labels := slices.SortedFunc(maps.Keys(totals), unlabelledLast)
 	groups := make([]group, len(labels))
@@ -164,7 +167,7 @@ func (a *application) labels(ctx context.Context, chatID int64, arguments []stri
 		groups[i] = group{name: name, line: fmt.Sprintf("%s: %s, %s", name, plural(sum.count, "torrent"), formatBytes(sum.size)), count: sum.count}
 	}
 	text, keyboard := renderGroups("Labels", groups, "lo", "Tap a label to list its torrents.")
-	a.sendScreen(ctx, chatID, text, keyboard, &screen{labels: labels})
+	return text, keyboard, &screen{labels: labels}, nil
 }
 
 // setLabel answers /setlabel HASH LABEL by labelling a torrent, /setlabel

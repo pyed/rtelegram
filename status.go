@@ -28,8 +28,31 @@ type statusMessage struct {
 	Message int `json:"message"`
 }
 
-func statusKeyboard() *models.InlineKeyboardMarkup {
-	return &models.InlineKeyboardMarkup{InlineKeyboard: [][]models.InlineKeyboardButton{{button("🔄 Refresh", "sr")}}}
+// statusViews are what the buttons of a status message send, each as its
+// command does.
+var statusViews = map[string]func(*application, context.Context, int64){
+	"down": func(a *application, ctx context.Context, chatID int64) {
+		a.showList(ctx, chatID, listSpec{kind: "down"})
+	},
+	"active": (*application).active,
+	"errors": func(a *application, ctx context.Context, chatID int64) {
+		a.showList(ctx, chatID, listSpec{kind: "errors"})
+	},
+	"limit": func(a *application, ctx context.Context, chatID int64) { a.limit(ctx, chatID, nil) },
+}
+
+// statusKeyboard has the buttons of a status message: one that brings it up
+// to date, and, while rTorrent answers, some that send more.
+func statusKeyboard(answers bool, errored int) *models.InlineKeyboardMarkup {
+	refresh := button("🔄 Refresh", "sr")
+	if !answers {
+		return &models.InlineKeyboardMarkup{InlineKeyboard: [][]models.InlineKeyboardButton{{refresh}}}
+	}
+	views := []models.InlineKeyboardButton{button("⬇ Downloads", "sv:down"), button("⚡ Active", "sv:active")}
+	if errored > 0 {
+		views = append(views, button(fmt.Sprintf("⚠️ Errors (%d)", errored), "sv:errors"))
+	}
+	return &models.InlineKeyboardMarkup{InlineKeyboard: [][]models.InlineKeyboardButton{views, {button("⏱ Limits", "sv:limit"), refresh}}}
 }
 
 // status answers /status with a status message, pinned, in place of the
@@ -51,7 +74,8 @@ func (a *application) status(ctx context.Context, chatID int64, arguments []stri
 	a.statusMu.Lock()
 	defer a.statusMu.Unlock()
 	a.stopStatusLocked(ctx, chatID, "📊 This status moved to a newer message.")
-	key, err := a.postScreen(ctx, chatID, a.renderStatus(ctx, a.clock()), statusKeyboard(), nil)
+	text, keyboard := a.renderStatus(ctx, a.clock())
+	key, err := a.postScreen(ctx, chatID, text, keyboard, nil)
 	if err != nil || key.messageID == 0 {
 		return
 	}
@@ -117,9 +141,9 @@ func (a *application) checkStatus(ctx context.Context, now time.Time) {
 	if len(chats) == 0 {
 		return
 	}
-	text := a.renderStatus(ctx, now)
+	text, keyboard := a.renderStatus(ctx, now)
 	for _, chatID := range slices.Sorted(maps.Keys(chats)) {
-		a.updateStatus(ctx, chatID, text)
+		a.updateStatus(ctx, chatID, text, keyboard)
 	}
 }
 
@@ -128,7 +152,7 @@ var errNoStatus = errors.New("This status is no longer updated. /status shows a 
 
 // updateStatus shows text in a chat's status message. When the message is
 // gone, or the bot can no longer post in the chat, the chat's status ends.
-func (a *application) updateStatus(ctx context.Context, chatID int64, text string) error {
+func (a *application) updateStatus(ctx context.Context, chatID int64, text string, keyboard *models.InlineKeyboardMarkup) error {
 	a.statusMu.Lock()
 	defer a.statusMu.Unlock()
 	var status statusMessage
@@ -139,7 +163,7 @@ func (a *application) updateStatus(ctx context.Context, chatID int64, text strin
 	}
 	err := a.retryTelegram(ctx, func() error {
 		_, err := a.bot.EditMessageText(ctx, &telegram.EditMessageTextParams{
-			ChatID: chatID, MessageID: status.Message, Text: text, ReplyMarkup: statusKeyboard(),
+			ChatID: chatID, MessageID: status.Message, Text: text, ReplyMarkup: keyboard,
 			LinkPreviewOptions: &models.LinkPreviewOptions{IsDisabled: telegram.True()},
 		})
 		return err
@@ -175,7 +199,8 @@ func (a *application) pressStatus(ctx context.Context, key screenKey) (string, b
 	if status.Message != key.messageID {
 		return errNoStatus.Error(), true
 	}
-	if err := a.updateStatus(ctx, key.chatID, a.renderStatus(ctx, a.clock())); err != nil {
+	text, keyboard := a.renderStatus(ctx, a.clock())
+	if err := a.updateStatus(ctx, key.chatID, text, keyboard); err != nil {
 		return plainError(err), true
 	}
 	return "Updated", false
@@ -184,7 +209,7 @@ func (a *application) pressStatus(ctx context.Context, key screenKey) (string, b
 // renderStatus describes rTorrent now. This comes round every minute, so it
 // lists only the torrents that do something, or have an error, and counts the
 // others.
-func (a *application) renderStatus(ctx context.Context, now time.Time) string {
+func (a *application) renderStatus(ctx context.Context, now time.Time) (string, *models.InlineKeyboardMarkup) {
 	var text strings.Builder
 	text.WriteString("📊 rTorrent status")
 	stats, err := a.rtorrent.StatsContext(ctx)
@@ -207,7 +232,7 @@ func (a *application) renderStatus(ctx context.Context, now time.Time) string {
 	}
 	if err != nil {
 		fmt.Fprintf(&text, "\n🔴 rTorrent is not answering: %s\nUpdated %s", outage(err), now.Format("15:04"))
-		return text.String()
+		return text.String(), statusKeyboard(false, 0)
 	}
 	limit := func(rate uint64) string {
 		if rate == 0 {
@@ -243,5 +268,5 @@ func (a *application) renderStatus(ctx context.Context, now time.Time) string {
 		fmt.Fprintf(&text, "\n🌙 Quiet hours until %s", quiet.End)
 	}
 	fmt.Fprintf(&text, "\nUpdated %s", now.Format("15:04"))
-	return text.String()
+	return text.String(), statusKeyboard(true, len(errored))
 }

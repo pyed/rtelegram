@@ -55,7 +55,7 @@ func TestStatusIsPinnedAndKeptUpToDate(t *testing.T) {
 		"Peers: 1 in, 2 out · port 6890 open ✅\n" +
 		"Free space: 1.0 TiB\n" +
 		"Updated 14:05"
-	if sent.text != want || strings.Join(buttonTexts(sent.buttons), ",") != "🔄 Refresh=sr" {
+	if sent.text != want || strings.Join(buttonTexts(sent.buttons), ",") != "⬇ Downloads=sv:down,⚡ Active=sv:active,⚠️ Errors (2)=sv:errors,⏱ Limits=sv:limit,🔄 Refresh=sr" {
 		t.Fatalf("status = %q %v, want %q", sent.text, buttonTexts(sent.buttons), want)
 	}
 	if strings.Join(telegramFake.pins, ",") != "pin 111 1 quietly" || statusOf(t, app) != (statusMessage{Message: sent.messageID}) {
@@ -112,8 +112,45 @@ func TestStatusShowsQuietHoursAndOutages(t *testing.T) {
 	rtorrentFake.set(func(f *fakeRtorrent) { f.faults = map[string]bool{"system.pid": true} })
 	app.checkStatus(context.Background(), time.Date(2026, 10, 5, 14, 6, 0, 0, time.Local))
 	if updated := lastEdit(t, telegramFake); !strings.HasPrefix(updated.text, "📊 rTorrent status\n🔴 rTorrent is not answering: ") ||
-		!strings.HasSuffix(updated.text, "\nUpdated 14:06") {
-		t.Fatalf("status while rTorrent is down = %q", updated.text)
+		!strings.HasSuffix(updated.text, "\nUpdated 14:06") || strings.Join(buttonTexts(updated.buttons), ",") != "🔄 Refresh=sr" {
+		t.Fatalf("status while rTorrent is down = %q %v", updated.text, buttonTexts(updated.buttons))
+	}
+}
+
+// The buttons of a status message send what its numbers count as messages of
+// their own, also after a restart, and leave the status as it is.
+func TestStatusOpensWhatItCounts(t *testing.T) {
+	app, telegramFake, rtorrentFake := statusApp(t)
+	app.noLive = true
+	command(app, "status")
+	sent := nextSent(t, telegramFake)
+	app.screens = screenStore{}
+	for data, want := range map[string]string{
+		"sv:down":   "<aaa> getting\n",
+		"sv:active": "<bbb> giving\n",
+		"sv:errors": "<eee> refused\nTracker: [Failure reason \"no\"]\n",
+		"sv:limit":  "Speed limits\n↓ 10.0 MiB/s ↑ unlimited",
+	} {
+		press(app, master, sent.messageID, data)
+		if got := nextSent(t, telegramFake); !strings.Contains(got.text, want) || got.messageID == sent.messageID {
+			t.Errorf("%s sent %q, want %q in it", data, got.text, want)
+		}
+		if answer := lastAnswer(t, telegramFake); answer.text != "" || answer.alert {
+			t.Errorf("%s was answered %+v", data, answer)
+		}
+	}
+	if len(telegramFake.edits) != 0 || statusOf(t, app).Message != sent.messageID {
+		t.Errorf("the status changed: %+v", telegramFake.edits)
+	}
+	press(app, master, sent.messageID, "sv:stats")
+	if answer := lastAnswer(t, telegramFake); !answer.alert || len(drain(telegramFake)) != 0 {
+		t.Errorf("an unknown view was answered %+v", answer)
+	}
+
+	rtorrentFake.set(func(f *fakeRtorrent) { f.torrents = f.torrents[:3] })
+	press(app, master, sent.messageID, "sr")
+	if got := strings.Join(buttonTexts(lastEdit(t, telegramFake).buttons), ","); strings.Contains(got, "Errors") {
+		t.Errorf("buttons without an error = %s", got)
 	}
 }
 
@@ -185,7 +222,7 @@ func TestStatusEndsWhenItsMessageIsGone(t *testing.T) {
 
 	// A chat whose status ended meanwhile is left alone.
 	edits = len(telegramFake.edits)
-	if err := app.updateStatus(context.Background(), 222, "text"); err != errNoStatus || len(telegramFake.edits) != edits {
+	if err := app.updateStatus(context.Background(), 222, "text", nil); err != errNoStatus || len(telegramFake.edits) != edits {
 		t.Fatalf("updating a chat without a status = %v", err)
 	}
 

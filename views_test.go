@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 
@@ -41,6 +42,13 @@ func TestTrackersAddUpAndListTheirTorrents(t *testing.T) {
 	if list.text != "<aaa> Alien\n<ccc> Cosmos\n" {
 		t.Fatalf("t.example = %q", list.text)
 	}
+	// There is a way back, also after a restart.
+	app.screens = screenStore{}
+	press(app, master, trackers.messageID, "gr")
+	if back := lastEdit(t, telegramFake); !slices.Contains(buttonTexts(list.buttons), "« All trackers=gr") || back.text != trackers.text || !slices.Equal(buttonTexts(back.buttons), buttonTexts(trackers.buttons)) {
+		t.Fatalf("back = %q %v", back.text, buttonTexts(back.buttons))
+	}
+	press(app, master, trackers.messageID, "to:0")
 	press(app, master, trackers.messageID, "bk")
 	press(app, master, trackers.messageID, "ba:stop")
 	if question := lastEdit(t, telegramFake).text; question != "Stop 2 torrents of the tracker t.example?\n• Alien\n• Cosmos" {
@@ -83,6 +91,54 @@ func TestTrackersOfNoTorrents(t *testing.T) {
 	app, telegramFake, _ := buttonApp(t, nil)
 	if got := lastSentText(t, telegramFake, app, "trackers"); got != "trackers: No torrents" {
 		t.Errorf("trackers = %q", got)
+	}
+}
+
+// Only lists of a label or a tracker lead back to all of them, and going back
+// says when none are left, or why it cannot.
+func TestBackToAllLabels(t *testing.T) {
+	torrents := rtapi.Torrents{
+		{Name: "Alien", Hash: strings.Repeat("A", 40), State: rtapi.Seeding, Label: "films"},
+		{Name: "Brazil", Hash: strings.Repeat("B", 40), State: rtapi.Seeding},
+	}
+	app, telegramFake, rtorrentFake := buttonApp(t, torrents)
+	command(app, "list")
+	list := nextSent(t, telegramFake)
+	press(app, master, list.messageID, "gr")
+	if answer := lastAnswer(t, telegramFake); !answer.alert || len(telegramFake.edits) != 0 {
+		t.Fatalf("back from every torrent = %+v", answer)
+	}
+	command(app, "info aaa")
+	press(app, master, nextSent(t, telegramFake).messageID, "gr")
+	if answer := lastAnswer(t, telegramFake); !answer.alert || len(telegramFake.edits) != 0 {
+		t.Fatalf("back from a card = %+v", answer)
+	}
+	command(app, "labels films")
+	films := nextSent(t, telegramFake)
+	if !slices.Contains(buttonTexts(films.buttons), "« All labels=gr") {
+		t.Fatalf("buttons = %v", buttonTexts(films.buttons))
+	}
+	rtorrentFake.set(func(f *fakeRtorrent) { f.faults = map[string]bool{"d.multicall2": true} })
+	press(app, master, films.messageID, "gr")
+	if answer := lastAnswer(t, telegramFake); !answer.alert || answer.text == "" || len(telegramFake.edits) != 0 {
+		t.Fatalf("back while rTorrent fails = %+v", answer)
+	}
+	rtorrentFake.set(func(f *fakeRtorrent) { f.faults = nil })
+	press(app, master, films.messageID, "gr")
+	if back := lastEdit(t, telegramFake); !strings.HasPrefix(back.text, "Labels\nfilms: 1 torrent") || lastAnswer(t, telegramFake).alert {
+		t.Fatalf("back = %q", back.text)
+	}
+	press(app, master, films.messageID, "lo:0")
+	if films := lastEdit(t, telegramFake); !strings.HasPrefix(films.text, "<aaa> Alien\n") || lastAnswer(t, telegramFake).alert {
+		t.Fatalf("a label after going back = %q", films.text)
+	}
+	rtorrentFake.set(func(f *fakeRtorrent) { f.torrents[0].Label = "" })
+	press(app, master, films.messageID, "gr")
+	if back := lastEdit(t, telegramFake); !strings.HasPrefix(back.text, "No torrent has a label.") || len(back.buttons) != 0 {
+		t.Fatalf("back without labels = %q %v", back.text, buttonTexts(back.buttons))
+	}
+	if app.screenAt(screenKey{111, films.messageID}) != nil {
+		t.Fatal("a message without buttons is remembered")
 	}
 }
 
