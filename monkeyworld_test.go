@@ -600,6 +600,7 @@ func (w *monkeyWorld) progress() string {
 			f.makeFiles(torrent)
 			return "is known now"
 		}
+		f.makeFiles(torrent) // to write what it gets
 		torrent.Completed = min(torrent.Size, torrent.Completed+w.random.Uint64N(torrent.Size+1))
 		torrent.Left, torrent.DownRate = torrent.Size-torrent.Completed, w.random.Uint64N(1<<20)
 		if torrent.Left > 0 {
