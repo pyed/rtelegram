@@ -1,0 +1,8 @@
+.git
+.github
+dist
+demo.gif
+*.exe
+*_test.go
+telegram-token.txt
+compose.yaml

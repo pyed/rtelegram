@@ -1,0 +1,37 @@
+# rtelegram next to rTorrent in Docker, as on a NAS. Copy this file to
+# compose.yaml in a checkout of rtelegram, change what is marked, put the bot's
+# token in telegram-token.txt, and run: docker compose up -d --build
+services:
+  rtelegram:
+    build: .
+    restart: unless-stopped
+    # CHANGE: the user and group rTorrent runs as. /get, /leftovers, and deldata
+    # need them to read and delete its files, and the token file must be
+    # readable to them.
+    user: "1000:1000"
+    environment:
+      RT_TOKEN_FILE: /run/secrets/telegram-token
+      # CHANGE: your numeric Telegram user ID. With 1, the bot tells you yours.
+      RT_MASTERS: "1"
+      # CHANGE: rTorrent's SCGI port, or its XML-RPC URL, as this container
+      # sees it. Both containers must share a network.
+      RT_URL: rtorrent:5000
+      # CHANGE: your time zone, for quiet hours, digests, and the log.
+      RT_TIMEZONE: Etc/UTC
+      # For /get, /leftovers, and deldata: where this container has the
+      # downloads. If rTorrent sees the same folder under another path, say so
+      # with RT_PATH_MAP, such as /data=/downloads.
+      RT_DATA_ROOT: /downloads
+    volumes:
+      - state:/state
+      # CHANGE: the folder rTorrent downloads to, on the NAS.
+      - /volume1/downloads:/downloads
+    secrets:
+      - telegram-token
+
+secrets:
+  telegram-token:
+    file: ./telegram-token.txt
+
+volumes:
+  state:
