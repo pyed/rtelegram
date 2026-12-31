@@ -122,6 +122,17 @@ func TestDoctorSaysWhatIsWrongFirst(t *testing.T) {
 	}
 }
 
+func TestVersionsThatCanCrash(t *testing.T) {
+	for version, want := range map[string]bool{
+		"0.16.0/0.16.0": true, "0.16.12/0.16.12": true, "0.16.18/0.16.18": true, "0.16.19/0.16.19": false, "0.16.33/0.16.33": false,
+		"0.9.8/0.13.8": false, "0.15.7/0.15.7": false, "0.17.1/0.17.1": false, "1.0.16/1.0.16": false, "0.16.5": false, "": false,
+	} {
+		if got := crashProne(version); got != want {
+			t.Errorf("crashProne(%q) = %v", version, got)
+		}
+	}
+}
+
 func TestDoctorFindsWhatIsWrong(t *testing.T) {
 	failing := func(name, message string) *rtapi.Torrent {
 		return &rtapi.Torrent{Name: name, Hash: hashOf(name), State: rtapi.Error, Size: 4, Completed: 4, Message: message}
@@ -143,6 +154,9 @@ func TestDoctorFindsWhatIsWrong(t *testing.T) {
 		{"rTorrent's clock is off by little", func(_ *application, f *fakeRtorrent, _ string) {
 			f.clock = func() time.Time { return time.Now().Add(-50 * time.Second) }
 		}, nil},
+		{"an rTorrent that can crash", func(_ *application, f *fakeRtorrent, _ string) { f.library = "0.16.18" },
+			[]string{"⚠️ This version of rTorrent can crash when a torrent is removed"}},
+		{"one that no longer does", func(_ *application, f *fakeRtorrent, _ string) { f.library = "0.16.19" }, nil},
 		{"a closed port", func(_ *application, f *fakeRtorrent, _ string) {
 			f.peers = map[string][]bool{hashOf("film"): make([]bool, 6), hashOf("show"): make([]bool, 4)}
 		}, []string{"⚠️ Port 6890 seems closed to peers: rTorrent connected to 10, and none to it. Forward it in the router"}},

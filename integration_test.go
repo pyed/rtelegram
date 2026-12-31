@@ -53,7 +53,7 @@ func TestIntegrationAgainstRTorrent(t *testing.T) {
 	b.has("/count", "Total: 0")
 	b.has("/status", "Torrents: 0 · 0 downloading · 0 uploading", "Peers: none · port 500")
 	b.has("/leftovers", "Nothing is left over")
-	b.has("/doctor", "🩺 Everything looks fine.", ", with 0 torrents loaded, answers in ", "It keeps its torrents across restarts, in ",
+	b.checkup(0, ", with 0 torrents loaded, answers in ", "It keeps its torrents across restarts, in ",
 		"Whether peers can reach rTorrent on port 500", "No torrent has an error", "/get, /scrub, and deldata work beneath "+b.root+". Whether the data is there")
 
 	// A single file in a folder of its own, private, from a tracker that lets
@@ -93,7 +93,7 @@ func TestIntegrationAgainstRTorrent(t *testing.T) {
 	b.wait("the film to be uploaded", func() bool { return b.torrent(film).UpTotal >= film.size() })
 	b.has("/status", "1 in, ", "port "+stats.Port+" open ✅")
 	b.has("/search ratio>=1", "> Film é 2160p.mkv")
-	b.has("/doctor", "🩺 Everything looks fine.", "Peers can reach rTorrent on port "+stats.Port+": 1 of ", " is free where rTorrent saves data",
+	b.checkup(0, "Peers can reach rTorrent on port "+stats.Port+": 1 of ", " is free where rTorrent saves data",
 		"The data of the 1 torrent looked at is there, beneath "+b.root)
 	b.counted("after the upload", film.size(), film.size())
 
@@ -155,7 +155,7 @@ func TestIntegrationAgainstRTorrent(t *testing.T) {
 	b.quiet("while the refusal stays")
 	b.has("/errors", "> deleted by its tracker\n", "not registered")
 	b.has("/unregistered", "> deleted by its tracker\n")
-	b.has("/doctor", "🩺 1 thing to look at:", "⚠️ Trackers deleted 1 torrent: see /unregistered")
+	b.checkup(1, "⚠️ Trackers deleted 1 torrent: see /unregistered")
 
 	// Labels, stopping, starting, checking, limits.
 	b.has("/setlabel "+hash+` 100% "TV" & more`, "Some Show")
@@ -282,8 +282,11 @@ func TestIntegrationAgainstRTorrent(t *testing.T) {
 	b.has("/scrub off", "Every 30 days: ")
 	b.has("/deldata "+asleep.hash+" confirm", "Deleted with data: asleep.mkv")
 
-	// Data goes with its torrent, and nothing else does.
+	// Data goes with its torrent, and nothing else does. The tracker hears of it,
+	// and so of all that was uploaded.
+	before := show.stopped()
 	b.has("/deldata "+hash+" confirm", "Deleted with data: Some Show")
+	b.wait("the tracker to hear that the show stopped", func() bool { return show.stopped() > before })
 	if left := b.onDisk("Some Show"); !slices.Equal(left, []string{"Some Show/extras/notes.txt"}) {
 		t.Errorf("deldata left %q of the show", left)
 	}
@@ -301,7 +304,9 @@ func TestIntegrationAgainstRTorrent(t *testing.T) {
 	if got := contentOf(t, filepath.Join(b.root, "both", film.name)); !bytes.Equal(got, film.data[0]) || !b.loaded(film) || !b.loaded(twin) {
 		t.Error("deldata of one of two torrents that share their data did not leave both as they were")
 	}
+	before = film.stopped()
 	b.has("/del "+strings.ToLower(film.hash), "Deleted: Film")
+	b.wait("the tracker to hear that the film stopped", func() bool { return film.stopped() > before })
 	b.has("/deldata "+strings.ToLower(twin.hash)+" confirm", "Deleted with data: Film é 2160p.mkv")
 	if _, err := os.Stat(filepath.Join(b.root, "both", film.name)); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("the film is still there: %v", err)
@@ -534,6 +539,25 @@ func (b *realBench) call(command, argument string) {
 	}
 }
 
+// checkup asks /doctor, which has to find so many things to look at, besides an
+// rTorrent that is known to crash, and to say what says has.
+func (b *realBench) checkup(things int, says ...string) {
+	b.t.Helper()
+	version, err := b.rt.GetVersion()
+	if err != nil {
+		b.t.Fatal(err)
+	}
+	if crashProne(version) {
+		things++
+		says = append(says, "⚠️ This version of rTorrent can crash ")
+	}
+	first := "🩺 Everything looks fine."
+	if things > 0 {
+		first = "🩺 " + plural(things, "thing") + " to look at:"
+	}
+	b.has("/doctor", append([]string{first}, says...)...)
+}
+
 func (b *realBench) loaded(torrent *swarmTorrent) bool {
 	b.t.Helper()
 	hashes, err := b.rt.Hashes()
@@ -753,6 +777,7 @@ type swarmTorrent struct {
 	mu       sync.Mutex
 	refusal  string        // what the tracker says, when it refuses the torrent
 	asked    bool          // whether rTorrent asked the peer for data
+	stops    int           // how often the tracker heard that it stopped
 	gate     chan struct{} // the peer sends data once this is closed
 	released sync.Once
 }
@@ -809,6 +834,9 @@ func (s *swarm) announce(w http.ResponseWriter, request *http.Request) {
 		request.URL.Query().Get("port"), request.URL.Query().Get("left"), request.RemoteAddr)
 	torrent.mu.Lock()
 	refusal := torrent.refusal
+	if request.URL.Query().Get("event") == "stopped" {
+		torrent.stops++
+	}
 	torrent.mu.Unlock()
 	if refusal != "" {
 		fmt.Fprintf(w, "d14:failure reason%d:%se", len(refusal), refusal)
@@ -950,6 +978,13 @@ func (s *swarmTorrent) requested() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.asked
+}
+
+// stopped is how often the tracker heard that the torrent stopped.
+func (s *swarmTorrent) stopped() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.stops
 }
 
 func (s *swarmTorrent) release() { s.released.Do(func() { close(s.gate) }) }

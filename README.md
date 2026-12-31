@@ -478,7 +478,8 @@ rTorrent moves the data itself, by renaming it. That takes a moment, however
 much there is, needs no checking of the data afterwards, and works wherever the
 bot runs. It never copies, so it refuses a folder on another file system, such as
 another volume of a container, and it never overwrites. Torrents that run stop
-for that moment. When something goes wrong, the data and the torrents stay as
+for that moment, and for up to 5 seconds before it, so that their trackers count
+what they uploaded. When something goes wrong, the data and the torrents stay as
 they were, and the bot says why.
 
 Torrents that have the same data, as cross-seeds do, move together. Data stays
@@ -940,6 +941,12 @@ the torrent from rTorrent, checks the list again,
 and only then deletes the torrent's own files, as removing a whole list does
 (see [Acting on whole lists](#acting-on-whole-lists)), and says what it kept
 and why.
+
+However a torrent is removed, the bot stops it first and gives rTorrent up to 5
+seconds to tell its trackers. They then count all that it uploaded, which
+rTorrent 0.16 otherwise does not tell them. Up to 0.16.18 it can even crash when
+a torrent is removed while it runs, and `/doctor` says so when yours is one of
+those.
 
 ## Upgrading
 

@@ -182,6 +182,10 @@ func (a *application) examineRTorrent(ctx context.Context, found *checkup) bool 
 		return false
 	}
 	*found = append(*found, answering(rtorrentVersion, loaded, took))
+	if crashProne(rtorrentVersion) {
+		found.note(doubtful, "This version of rTorrent can crash when a torrent is removed, or starts again, while its tracker is told that it stopped. "+
+			"The bot takes care, but other programs may not. rTorrent 0.16.19 fixed it")
+	}
 	if stats.Session == "" {
 		found.note(wrong, "rTorrent has no session directory, so it forgets its torrents when it stops. Give it one in rtorrent.rc: session.path.set = /path/to/a/folder")
 	} else {
@@ -210,6 +214,17 @@ func answering(rtorrentVersion string, loaded int, took time.Duration) finding {
 		rating, text = doubtful, "rTorrent %s, with %s loaded, took %s to answer. It is busy, as while it checks data, or waits for a slow disk"
 	}
 	return finding{rating, fmt.Sprintf(text, rtorrentVersion, plural(loaded, "torrent"), formatTook(took))}
+}
+
+// crashProne reports whether an rTorrent with this version, as GetVersion gives
+// it, can crash when it takes back an announcement that a torrent stopped just
+// as another thread sends it. libtorrent, whose version comes second, did from
+// 0.16.0 until 0.16.19.
+func crashProne(rtorrentVersion string) bool {
+	_, library, _ := strings.Cut(rtorrentVersion, "/")
+	var release int
+	_, err := fmt.Sscanf(library, "0.16.%d", &release)
+	return err == nil && release < 19
 }
 
 // reachable says whether peers can connect to rTorrent, which only a port that

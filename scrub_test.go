@@ -879,9 +879,19 @@ func TestScrubIsSavedAsItGoes(t *testing.T) {
 		}
 		return loaded.data.Scrub.Round.Torrents
 	}
+	// The clock moves while the command is answered.
+	var clock sync.Mutex
+	b.app.now = func() time.Time {
+		clock.Lock()
+		defer clock.Unlock()
+		return b.at
+	}
 	seen := make(map[string]int)
 	b.app.readAt = func(file *os.File, p []byte, off int64) (int, error) {
-		if b.at = b.at.Add(5 * time.Second); off == 0 { // 20 seconds for each
+		clock.Lock()
+		b.at = b.at.Add(5 * time.Second) // 20 seconds for each
+		clock.Unlock()
+		if off == 0 {
 			seen[filepath.Base(file.Name())] = saved()
 		}
 		return file.ReadAt(p, off)

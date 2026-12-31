@@ -153,6 +153,48 @@ func TestBulkActionsEachCallRTorrent(t *testing.T) {
 	}
 }
 
+// rTorrent 0.16 does not tell the tracker of a torrent that is removed while it
+// runs, and may crash, so whatever removes torrents stops them first.
+func TestRemovalsTellTrackersFirst(t *testing.T) {
+	hash := strings.Repeat("A", 40)
+	fromList := func(button string) func(*application, *fakeTelegram) {
+		return func(app *application, telegramFake *fakeTelegram) {
+			command(app, "seeding")
+			list := nextSent(t, telegramFake)
+			for _, data := range []string{"bk", button, "bc"} {
+				press(app, master, list.messageID, data)
+			}
+		}
+	}
+	for name, remove := range map[string]func(*application, *fakeTelegram){
+		"del":                    func(app *application, _ *fakeTelegram) { command(app, "del "+hash) },
+		"deldata":                func(app *application, _ *fakeTelegram) { command(app, "deldata "+hash+" confirm") },
+		"a list's 🗑 Remove":      fromList("ba:del"),
+		"a list's 💣 Remove+data": fromList("ba:deldata"),
+		"a card's 🗑 Remove": func(app *application, telegramFake *fakeTelegram) {
+			command(app, "info "+hash)
+			card := nextSent(t, telegramFake)
+			press(app, master, card.messageID, "a:del")
+			press(app, master, card.messageID, "y:del")
+		},
+	} {
+		root := t.TempDir()
+		torrents := rtapi.Torrents{dataTorrent(t, "alpha", "A", filepath.Join(root, "alpha"), false)}
+		app, telegramFake, rtorrentFake := buttonApp(t, torrents)
+		app.dataRoot = root
+		rtorrentFake.set(func(f *fakeRtorrent) {
+			f.files, f.tells, f.told = dataFiles(torrents), true, make(map[string]int)
+		})
+		remove(app, telegramFake)
+		app.wg.Wait()
+		rtorrentFake.set(func(f *fakeRtorrent) {
+			if len(f.torrents) != 0 || f.untold != nil {
+				t.Errorf("%s: %d torrents are left, and the trackers of %q were not told", name, len(f.torrents), f.untold)
+			}
+		})
+	}
+}
+
 // A failure says how many torrents rTorrent changed, and which it did not.
 func TestBulkActionFailuresWarnOfPartialChanges(t *testing.T) {
 	app, telegramFake, rtorrentFake := buttonApp(t, greekTorrents())

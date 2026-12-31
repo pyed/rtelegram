@@ -1,6 +1,6 @@
 github.com/go-telegram/bot v1.33.0 h1:SrBiDF4Nmutjo+b3W4/Q5k4HPmbfg8A2RJt6u7w2Q5I=
 github.com/go-telegram/bot v1.33.0/go.mod h1:i2TRs7fXWIeaceF3z7KzsMt/he0TwkVC680mvdTFYeM=
-github.com/pyed/rtapi v1.4.1-0.20261231115331-2cc26e031c6b h1:eP3vhEa3pAZ5dzMp1k5VaazOQk0InWju9RxU3DTeGcc=
-github.com/pyed/rtapi v1.4.1-0.20261231115331-2cc26e031c6b/go.mod h1:ZVaEEGwDASPd7XLFsLHeRa7Hqe2uGV2L2cLaRg9jqVg=
+github.com/pyed/rtapi v1.4.1-0.20261231155408-7e2062a0cb15 h1:A7ltrjPEef6X63PqoSkWvtaCxLZSelU5Uiq5N4Rmkes=
+github.com/pyed/rtapi v1.4.1-0.20261231155408-7e2062a0cb15/go.mod h1:ZVaEEGwDASPd7XLFsLHeRa7Hqe2uGV2L2cLaRg9jqVg=
 golang.org/x/sys v0.51.0 h1:GiQbI5SIsPK6ijvHbEJTccHfVpu1NeUOzk2I0ojkU/s=
 golang.org/x/sys v0.51.0/go.mod h1:hNLxWAXmnKAxqDtdwIYC4bM9oQPEecfsnNMuSxOs3og=

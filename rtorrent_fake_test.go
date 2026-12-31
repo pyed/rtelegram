@@ -38,6 +38,7 @@ type fakeRtorrent struct {
 	peers     map[string][]bool       // each torrent's peers, true for incoming
 	pid       int                     // system.pid, which a restart changes
 	session   string                  // session.path
+	library   string                  // system.library_version; "" is 0.13.8
 	clock     func() time.Time        // its clock; nil is this machine's
 	freeSpace uint64                  // d.free_diskspace for every active torrent
 	spaceOf   map[string]uint64       // d.free_diskspace for some, by hash
@@ -53,8 +54,15 @@ type fakeRtorrent struct {
 	immovable map[string]string
 	protected map[string]bool
 	moved     []string
-	load      func(body string) *rtapi.Torrent
-	stall     chan struct{} // when set, requests wait until it is closed
+	// tells has it tell trackers what rTorrent 0.16 does: that a torrent stops,
+	// a while after it is asked to stop it, and not when the torrent is gone by
+	// then. told counts, by hash, how often it was asked for the trackers of a
+	// torrent since that stopped, and untold names those that went too soon.
+	tells  bool
+	told   map[string]int
+	untold []string
+	load   func(body string) *rtapi.Torrent
+	stall  chan struct{} // when set, requests wait until it is closed
 	// onCall, when set, sees each call's method as the call arrives.
 	onCall func(method string)
 	// refuseLimits makes setting the global limits fail.
@@ -391,7 +399,7 @@ func (f *fakeRtorrent) call(method string, args []string, body string) (string, 
 	case "system.client_version":
 		return xmlrpcString("0.9.8"), false
 	case "system.library_version":
-		return xmlrpcString("0.13.8"), false
+		return xmlrpcString(cmp.Or(f.library, "0.13.8")), false
 	case "d.multicall2", "d.multicall.filtered":
 		if len(args) < 3 || args[1] != "main" {
 			f.t.Errorf("%s of %q, not of every torrent", method, args)
@@ -568,6 +576,9 @@ func (f *fakeRtorrent) call(method string, args []string, body string) (string, 
 	case "d.save_full_session":
 		return xmlrpcInt(0), false
 	case "d.stop":
+		if f.tells && f.active(torrent) {
+			f.told[torrent.Hash] = 0
+		}
 		f.stop(torrent)
 		return xmlrpcInt(0), false
 	case "d.close":
@@ -576,8 +587,23 @@ func (f *fakeRtorrent) call(method string, args []string, body string) (string, 
 	case "d.check_hash", "d.tracker_announce":
 		return xmlrpcInt(0), false
 	case "d.erase":
+		if told, stopped := f.told[torrent.Hash]; f.tells && (f.active(torrent) || stopped && told < 2) {
+			f.untold = append(f.untold, torrent.Name)
+		}
 		f.torrents = append(f.torrents[:index:index], f.torrents[index+1:]...)
 		return xmlrpcInt(0), false
+	case "t.multicall":
+		// Whether a tracker is enabled, its type, how often it answered, the
+		// latest event it was told of, and whether it is being told.
+		if !f.tells {
+			return xmlrpcArray(), false
+		}
+		event, busy := int64(2), false
+		if told, stopped := f.told[torrent.Hash]; stopped {
+			f.told[torrent.Hash] = told + 1
+			event, busy = 3, told == 0
+		}
+		return xmlrpcArray(xmlrpcArray(xmlrpcInt(1), xmlrpcInt(1), xmlrpcInt(5), xmlrpcInt(event), xmlrpcInt(bit(busy)))), false
 	case "d.free_diskspace":
 		// rTorrent knows where a torrent's data is only once it opens the
 		// torrent; those that run or are checked are open, and the rest here
