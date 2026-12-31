@@ -197,7 +197,7 @@ func (a *application) findEvents(ctx context.Context, w *watcher, wanted map[str
 	var downloads rtapi.Torrents
 	if wanted[eventCompleted] || wanted[eventStalled] || wanted[eventDisk] {
 		downloads, err = a.rtorrent.ListContext(ctx, rtapi.ListOptions{Where: rtapi.IsDownloading,
-			Fields: rtapi.FieldName | rtapi.FieldState | rtapi.FieldSize | rtapi.FieldFinished})
+			Fields: rtapi.FieldName | rtapi.FieldSize | rtapi.FieldFinished})
 		if err != nil {
 			return nil, err
 		}

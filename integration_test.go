@@ -36,9 +36,9 @@ import (
 // its author read that rTorrent does; this checks that it does.
 //
 // RTELEGRAM_TEST_RTORRENT is the SCGI socket of an rTorrent on this machine
-// with no torrents, whose download directory is empty, and
-// RTELEGRAM_TEST_CONTROL a script that stops and starts it when it is given
-// stop and start. CI has both.
+// with no torrents, whose download directory is empty, and which does not
+// encrypt connections, as the peer here cannot. RTELEGRAM_TEST_CONTROL is a
+// script that stops and starts it when it is given stop and start. CI has both.
 func TestIntegrationAgainstRTorrent(t *testing.T) {
 	address := os.Getenv("RTELEGRAM_TEST_RTORRENT")
 	if address == "" {
@@ -519,7 +519,9 @@ func newSwarm(t *testing.T) *swarm {
 		t.Fatal(err)
 	}
 	s := &swarm{torrents: make(map[string]*swarmTorrent), peer: peer}
-	s.tracker = httptest.NewServer(http.HandlerFunc(s.announce))
+	tracker := http.NewServeMux()
+	tracker.HandleFunc("/announce", s.announce)
+	s.tracker = httptest.NewServer(tracker)
 	go func() {
 		for {
 			conn, err := peer.Accept()
