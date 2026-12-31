@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -69,6 +70,96 @@ func TestStateRefusesDamagedOrNewerFiles(t *testing.T) {
 	}
 	if fresh, err := loadState(filepath.Join(dir, "missing.json")); err != nil || fresh == nil {
 		t.Fatalf("a missing file should start empty: %v", err)
+	}
+}
+
+// whenWritten returns what reports whether the file at path was written since.
+func whenWritten(t *testing.T, path string) func() bool {
+	t.Helper()
+	old := time.Unix(1e9, 0)
+	if err := os.Chtimes(path, old, old); err != nil {
+		t.Fatal(err)
+	}
+	return func() bool {
+		t.Helper()
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return !info.ModTime().Equal(old)
+	}
+}
+
+// While the disk is busy, the state can be read and changed. What changed
+// meanwhile is saved at once, and each change is reported when it is.
+func TestABusyDiskKeepsNobodyFromTheState(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	stored := &state{path: path}
+	stored.saving.Lock() // as while it is written
+	saved := make(chan error, 3)
+	for i := range 3 {
+		go func() {
+			saved <- stored.update(func(data *stateData) { data.Menu = append(slices.Clip(data.Menu), strconv.Itoa(i)) })
+		}()
+	}
+	changes := func(s *state) (count int) {
+		s.read(func(data *stateData) { count = len(data.Menu) })
+		return count
+	}
+	until(t, "three changes", func() bool { return changes(stored) == 3 })
+	stored.change(func(data *stateData) { data.CompletedWatermark = 7 })
+	if len(saved) > 0 {
+		t.Error("a change was reported before it was saved")
+	}
+	stored.saving.Unlock()
+	for range 3 {
+		if err := <-saved; err != nil {
+			t.Error(err)
+		}
+	}
+	reloaded, err := loadState(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if count := changes(reloaded); count != 3 || reloaded.data.CompletedWatermark != 7 {
+		t.Errorf("%d changes were saved, and %d", count, reloaded.data.CompletedWatermark)
+	}
+
+	// What the file has is not written again.
+	written := whenWritten(t, path)
+	if err := stored.save(3); err != nil || written() {
+		t.Errorf("the last change was written again, or not: %v", err)
+	}
+	if err := stored.update(func(*stateData) {}); err != nil || !written() {
+		t.Errorf("an update that only saves did not: %v", err)
+	}
+}
+
+// Changes that could not be saved go to the file, all at once, with the next that
+// can be.
+func TestAFailedSaveIsMadeUpFor(t *testing.T) {
+	folder := filepath.Join(t.TempDir(), "folder")
+	if err := os.WriteFile(folder, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stored := &state{path: filepath.Join(folder, "state.json")}
+	for at := range uint64(2) {
+		if err := stored.update(func(data *stateData) { data.CompletedWatermark = 7 + at }); err == nil {
+			t.Fatal("saved beneath a file")
+		}
+	}
+	if err := os.Remove(folder); err != nil {
+		t.Fatal(err)
+	}
+	if err := stored.save(1); err != nil { // as for one that waited meanwhile
+		t.Fatal(err)
+	}
+	if reloaded, err := loadState(stored.path); err != nil || reloaded.data.CompletedWatermark != 8 {
+		t.Errorf("reloaded %+v, %v", reloaded, err)
+	}
+	written := whenWritten(t, stored.path)
+	if err := stored.save(2); err != nil || written() {
+		t.Errorf("the second was written again, though it was saved with the first: %v", err)
 	}
 }
 

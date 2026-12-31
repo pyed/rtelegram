@@ -72,8 +72,14 @@ type notifySettings struct {
 // with no path keeps changes in memory only.
 type state struct {
 	path string
-	mu   sync.Mutex
+	mu   sync.Mutex // guards data and updates
 	data stateData
+	// updates counts the changes that are to be saved, and saved how many of
+	// them the file has. saving guards the file and saved. It is taken before
+	// mu, which nobody holds while the disk works.
+	updates uint64
+	saving  sync.Mutex
+	saved   uint64
 }
 
 // defaultStatePath is rtelegram/state.json in the user's config directory.
@@ -128,10 +134,13 @@ func (s *state) update(change func(*stateData)) error {
 	if s == nil {
 		return errors.New("no state store")
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	change(&s.data)
-	return s.save()
+	var update uint64
+	s.change(func(data *stateData) {
+		change(data)
+		s.updates++
+		update = s.updates
+	})
+	return s.save(update)
 }
 
 // change applies change in memory only, for frequent bookkeeping that the
@@ -145,16 +154,38 @@ func (s *state) change(change func(*stateData)) {
 	change(&s.data)
 }
 
-// save writes the state atomically: to a private temporary file in the same
-// directory, which then replaces the old file.
-func (s *state) save() error {
+// save writes the state, unless what is saved has the given update already, as
+// when several came while the disk was busy: the first to have its turn then
+// saves them all. A disk that rTorrent keeps busy can take seconds, for which
+// only those wait who changed something.
+func (s *state) save(update uint64) error {
 	if s.path == "" {
 		return nil
 	}
-	content, err := json.MarshalIndent(s.data, "", "  ")
+	s.saving.Lock()
+	defer s.saving.Unlock()
+	if s.saved >= update {
+		return nil
+	}
+	var content []byte
+	var err error
+	s.read(func(data *stateData) {
+		content, err = json.MarshalIndent(data, "", "  ")
+		update = s.updates
+	})
 	if err != nil {
 		return fmt.Errorf("encode state: %w", err)
 	}
+	if err := s.write(append(content, '\n')); err != nil {
+		return err
+	}
+	s.saved = update
+	return nil
+}
+
+// write replaces the state file atomically: by a private temporary file in the
+// same directory.
+func (s *state) write(content []byte) error {
 	dir := filepath.Dir(s.path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("create state directory: %w", err)
@@ -164,7 +195,7 @@ func (s *state) save() error {
 		return fmt.Errorf("save state: %w", err)
 	}
 	defer os.Remove(temp.Name()) // a no-op once renamed
-	if _, err := temp.Write(append(content, '\n')); err != nil {
+	if _, err := temp.Write(content); err != nil {
 		temp.Close()
 		return fmt.Errorf("save state: %w", err)
 	}
