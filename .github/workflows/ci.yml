@@ -77,9 +77,82 @@ jobs:
           test "$(docker run --rm rtelegram -version)" = ci-version
           docker compose -f compose.example.yaml config --quiet
 
+  rtorrent:
+    name: With rTorrent from ${{ matrix.from }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        # Ubuntu has 0.9.8, as most long-lived systems do. Alpine follows
+        # rTorrent's releases, which since 0.15 write XML-RPC themselves.
+        from: [ubuntu, alpine]
+    env:
+      FROM: ${{ matrix.from }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: "1.26.12"
+          cache: true
+      - name: Start rTorrent
+        run: |
+          if [ "$FROM" = alpine ]; then
+            printf 'FROM alpine:edge\nRUN apk add --no-cache rtorrent\n' | docker build -q -t rtorrent -
+          else
+            sudo apt-get update
+            sudo apt-get install -y rtorrent
+          fi
+          rt="$RUNNER_TEMP/rtorrent"
+          mkdir -p "$rt/session" "$rt/downloads"
+          cat > "$rt/rtorrent.rc" <<RC
+          directory.default.set = $rt/downloads
+          session.path.set = $rt/session
+          session.use_lock.set = no
+          network.scgi.open_local = $rt/rpc.socket
+          network.port_range.set = 50000-50010
+          dht.mode.set = disable
+          protocol.pex.set = no
+          trackers.use_udp.set = no
+          system.daemon.set = true
+          RC
+          cat > "$rt/control.sh" <<'CONTROL'
+          rt="$RUNNER_TEMP/rtorrent"
+          if [ "$1" = stop ]; then
+            # libtorrent names rTorrent's main thread, which renames the
+            # process, so stop it by its PID.
+            pid=$(cat "$rt/rtorrent.pid")
+            kill -TERM "$pid"
+            for _ in $(seq 200); do kill -0 "$pid" 2> /dev/null || exit 0; sleep 0.1; done
+            echo "rTorrent did not stop"
+            exit 1
+          fi
+          rm -f "$rt/rpc.socket"
+          run=()
+          if [ "$FROM" = alpine ]; then
+            # docker passes on the signal that stops rTorrent.
+            run=(docker run --rm --network host --user "$(id -u):$(id -g)" -e "HOME=$rt"
+              -v "$RUNNER_TEMP:$RUNNER_TEMP" -v /tmp:/tmp rtorrent)
+          fi
+          "${run[@]}" rtorrent -n -o import="$rt/rtorrent.rc" >> "$rt/output.log" 2>&1 < /dev/null &
+          echo $! > "$rt/rtorrent.pid"
+          for _ in $(seq 100); do [ -S "$rt/rpc.socket" ] && exit 0; sleep 0.1; done
+          cat "$rt/output.log"
+          exit 1
+          CONTROL
+          bash "$rt/control.sh" start
+      - name: Control rTorrent from Telegram
+        env:
+          RTELEGRAM_TEST_RTORRENT: ${{ runner.temp }}/rtorrent/rpc.socket
+          RTELEGRAM_TEST_CONTROL: ${{ runner.temp }}/rtorrent/control.sh
+        run: go test -count=1 -run Integration -v .
+      - name: What rTorrent said
+        if: failure()
+        run: tail -50 "$RUNNER_TEMP/rtorrent/output.log"
+
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [verify, container]
+    needs: [verify, container, rtorrent]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
