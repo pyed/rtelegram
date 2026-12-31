@@ -45,11 +45,17 @@ type fakeRtorrent struct {
 	files     map[string][]rtapi.File // by torrent hash
 	metainfo  map[string][]byte       // the .torrent files it keeps, by hash
 	runs      map[string]*fakeRun     // by torrent hash
+	// trackers are the trackers of torrents, by hash, once they are not just
+	// the Tracker of each. tracker, when set, answers for one, by its host,
+	// when a torrent is announced to it: with why it refuses the torrent, or
+	// "", or not at all. In brackets, it is why the announcement failed instead.
+	trackers map[string][]rtapi.Tracker
+	tracker  func(host string, torrent *rtapi.Torrent) (refusal string, answers bool)
 	// missing are the folders that are not there, nor the one they go in, so
 	// that rTorrent cannot make them when it starts a torrent in one.
 	missing map[string]bool
 	// immovable says why data cannot move, by where it is or where it would
-	// go, protected are the directories no torrent may be in, and moved lists
+	// go, or why a file of its session cannot change, by its name; protected are the directories no torrent may be in, and moved lists
 	// what was moved, as "FROM -> TO".
 	immovable map[string]string
 	protected map[string]bool
@@ -268,6 +274,10 @@ func (f *fakeRtorrent) countCalls(method string) int {
 	return len(f.called(method))
 }
 
+// trackerCalls returns the arguments of every call that asked for the trackers
+// of one torrent.
+func (f *fakeRtorrent) trackerCalls() [][]string { return f.called("t.url", "t.multicall") }
+
 // lists returns the arguments of every call that listed torrents.
 func (f *fakeRtorrent) lists() [][]string {
 	return f.called("d.multicall2", "d.multicall.filtered")
@@ -426,6 +436,9 @@ func (f *fakeRtorrent) call(method string, args []string, body string) (string, 
 		// The scripts of rtapi's MakeDirectory, with a folder and one to make
 		// in it, and of its MoveData, which looks before it moves anything, with
 		// the data, two folders, and where the data goes.
+		if strings.Contains(args[3], "replace()") || strings.Contains(args[3], `head -c "$size"`) {
+			return xmlrpcString(f.changeTorrentFiles(args[5:])), false
+		}
 		if strings.Contains(args[3], "base64") { // of its Metainfo, with a file to read
 			data, ok := f.metainfo[strings.TrimSuffix(path.Base(args[5]), ".torrent")]
 			if !ok {
@@ -518,7 +531,7 @@ func (f *fakeRtorrent) call(method string, args []string, body string) (string, 
 		return xmlrpcFault(-500, "unexpected call"), true
 	}
 	// The remaining calls target one torrent, as HASH or HASH:t0.
-	hash, _, _ := strings.Cut(args[0], ":")
+	hash, place, _ := strings.Cut(args[0], ":")
 	index := -1
 	for i, torrent := range f.torrents {
 		if strings.EqualFold(torrent.Hash, hash) {
@@ -536,11 +549,27 @@ func (f *fakeRtorrent) call(method string, args []string, body string) (string, 
 		return xmlrpcFault(-503, "refused"), true
 	}
 	switch method {
-	case "t.url":
-		if torrent.Tracker == nil {
+	case "t.url", "t.is_enabled.set":
+		trackers := slices.Clone(f.trackersOf(torrent))
+		index, err := strconv.Atoi(strings.TrimPrefix(place, "t"))
+		if err != nil || index >= len(trackers) {
 			return xmlrpcFault(-501, "Invalid index."), true
 		}
-		return xmlrpcString(torrent.Tracker.String()), false
+		if method == "t.url" {
+			return xmlrpcString(trackers[index].Address), false
+		}
+		trackers[index].Enabled = args[1] == "1"
+		f.setTrackers(torrent, trackers)
+		return xmlrpcInt(0), false
+	case "d.tracker.insert":
+		group, _ := strconv.Atoi(args[1])
+		trackers := slices.Clone(f.trackersOf(torrent))
+		at := len(trackers)
+		for at > 0 && trackers[at-1].Group > group {
+			at--
+		}
+		f.setTrackers(torrent, slices.Insert(trackers, at, rtapi.Tracker{Address: args[2], Enabled: true, Group: group}))
+		return xmlrpcInt(0), false
 	case "branch":
 		if directory, ok := strings.CutPrefix(args[1], "d.directory_base.set="); ok {
 			return f.move(torrent, f.words(torrent, directory)[0], args)
@@ -573,7 +602,7 @@ func (f *fakeRtorrent) call(method string, args []string, body string) (string, 
 	case "d.open":
 		f.opened(torrent)
 		return xmlrpcInt(0), false
-	case "d.save_full_session":
+	case "d.save_resume":
 		return xmlrpcInt(0), false
 	case "d.stop":
 		if f.tells && f.active(torrent) {
@@ -584,7 +613,12 @@ func (f *fakeRtorrent) call(method string, args []string, body string) (string, 
 	case "d.close":
 		f.runOf(torrent).broken = false
 		return xmlrpcInt(0), false
-	case "d.check_hash", "d.tracker_announce":
+	case "d.check_hash":
+		return xmlrpcInt(0), false
+	case "d.tracker_announce":
+		if f.tracker != nil && f.active(torrent) {
+			f.announce(torrent)
+		}
 		return xmlrpcInt(0), false
 	case "d.erase":
 		if told, stopped := f.told[torrent.Hash]; f.tells && (f.active(torrent) || stopped && told < 2) {
@@ -593,17 +627,18 @@ func (f *fakeRtorrent) call(method string, args []string, body string) (string, 
 		f.torrents = append(f.torrents[:index:index], f.torrents[index+1:]...)
 		return xmlrpcInt(0), false
 	case "t.multicall":
-		// Whether a tracker is enabled, its type, how often it answered, the
-		// latest event it was told of, and whether it is being told.
-		if !f.tells {
-			return xmlrpcArray(), false
+		// The latest event a tracker was told of is that the torrent started, or
+		// that it stopped, which takes a while.
+		event, trackers := int64(2), f.trackersOf(torrent)
+		if f.tells {
+			told, stopped := f.told[torrent.Hash]
+			if stopped {
+				f.told[torrent.Hash] = told + 1
+				event = 3
+			}
+			trackers = []rtapi.Tracker{{Enabled: true, Answers: 5, Busy: stopped && told == 0}}
 		}
-		event, busy := int64(2), false
-		if told, stopped := f.told[torrent.Hash]; stopped {
-			f.told[torrent.Hash] = told + 1
-			event, busy = 3, told == 0
-		}
-		return xmlrpcArray(xmlrpcArray(xmlrpcInt(1), xmlrpcInt(1), xmlrpcInt(5), xmlrpcInt(event), xmlrpcInt(bit(busy)))), false
+		return trackerTable(args[2:], trackers, event), false
 	case "d.free_diskspace":
 		// rTorrent knows where a torrent's data is only once it opens the
 		// torrent; those that run or are checked are open, and the rest here
@@ -638,6 +673,150 @@ func (f *fakeRtorrent) call(method string, args []string, body string) (string, 
 		return xmlrpcInt(0), false
 	}
 	return f.field(torrent, method), false
+}
+
+// trackersOf are a torrent's trackers: its Tracker, and more when it has more.
+func (f *fakeRtorrent) trackersOf(torrent *rtapi.Torrent) []rtapi.Tracker {
+	if trackers, ok := f.trackers[torrent.Hash]; ok || torrent.Tracker == nil {
+		return trackers
+	}
+	trackers := []rtapi.Tracker{{Address: torrent.Tracker.String(), Enabled: true}}
+	for i := 1; i < torrent.TrackerCount; i++ {
+		trackers = append(trackers, rtapi.Tracker{Address: fmt.Sprintf("udp://another%d.invalid:80", i), Enabled: true, Group: i})
+	}
+	return trackers
+}
+
+func (f *fakeRtorrent) setTrackers(torrent *rtapi.Torrent, trackers []rtapi.Tracker) {
+	if f.trackers == nil {
+		f.trackers = make(map[string][]rtapi.Tracker)
+	}
+	f.trackers[torrent.Hash] = trackers
+}
+
+// usesTrackers are the addresses of a torrent's trackers that are enabled.
+func (f *fakeRtorrent) usesTrackers(torrent *rtapi.Torrent) string {
+	var used []string
+	for _, tracker := range f.trackersOf(torrent) {
+		if tracker.Enabled {
+			used = append(used, tracker.Address)
+		}
+	}
+	return strings.Join(used, " ")
+}
+
+// announce has the first tracker of a torrent that is enabled answer it.
+func (f *fakeRtorrent) announce(torrent *rtapi.Torrent) {
+	trackers := slices.Clone(f.trackersOf(torrent))
+	i := slices.IndexFunc(trackers, func(tracker rtapi.Tracker) bool { return tracker.Enabled })
+	if i < 0 {
+		return
+	}
+	now := time.Now
+	if f.clock != nil {
+		now = f.clock
+	}
+	refusal, answers := f.tracker(trackerHost(trackers[i].URL()), torrent)
+	switch seconds := uint64(now().Unix()); {
+	case !answers:
+		return // rtapi waits a while for one that is busy, which its own tests see to
+	case refusal != "":
+		trackers[i].Failures++
+		trackers[i].Failed = seconds
+		torrent.State, torrent.Message = rtapi.Error, `Tracker: [Failure reason "`+refusal+`"]`
+		if strings.HasPrefix(refusal, "[") {
+			torrent.Message = "Tracker: " + refusal
+		}
+	default:
+		trackers[i].Answers++
+		trackers[i].Failures, trackers[i].Answered = 0, seconds
+		if torrent.State == rtapi.Error {
+			torrent.State, torrent.Message = rtapi.Leeching, ""
+			if torrent.Size > 0 && torrent.Completed >= torrent.Size {
+				torrent.State = rtapi.Seeding
+			}
+		}
+	}
+	f.setTrackers(torrent, trackers)
+}
+
+// trackerTable answers a t.multicall, each getter by its name.
+func trackerTable(getters []string, trackers []rtapi.Tracker, event int64) string {
+	rows := make([]string, len(trackers))
+	for i, tracker := range trackers {
+		kind := int64(1)
+		if strings.HasPrefix(tracker.Address, "dht://") {
+			kind = 3
+		}
+		values := map[string]int64{
+			"t.is_enabled": bit(tracker.Enabled), "t.type": kind, "t.group": int64(tracker.Group), "t.is_busy": bit(tracker.Busy), "t.latest_event": event,
+			"t.success_counter": int64(tracker.Answers), "t.failed_counter": int64(tracker.Failures), "t.success_time_last": int64(tracker.Answered),
+			"t.failed_time_last": int64(tracker.Failed), "t.activity_time_next": int64(tracker.Next), "t.latest_sum_peers": int64(tracker.Peers),
+			"t.scrape_time_last": int64(tracker.Scraped), "t.scrape_complete": int64(tracker.Seeders), "t.scrape_incomplete": int64(tracker.Leechers),
+		}
+		row := make([]string, len(getters))
+		for j, getter := range getters {
+			if getter = strings.TrimSuffix(getter, "="); getter == "t.url" {
+				row[j] = xmlrpcString(tracker.Address)
+			} else if value, ok := values[getter]; ok {
+				row[j] = xmlrpcInt(value)
+			} else {
+				row[j] = xmlrpcString("there is no " + getter)
+			}
+		}
+		rows[i] = xmlrpcArray(row...)
+	}
+	return xmlrpcArray(rows...)
+}
+
+// torrentFile is the .torrent file that rTorrent keeps of a torrent, in which it
+// has the trackers as they were at first.
+func (f *fakeRtorrent) torrentFile(name string) []byte {
+	hash := strings.TrimSuffix(name, ".torrent")
+	if data, ok := f.metainfo[hash]; ok {
+		return data
+	}
+	for _, torrent := range f.torrents {
+		if torrent.Hash == hash && torrent.Tracker != nil {
+			address := torrent.Tracker.String()
+			return fmt.Appendf(nil, "d8:announce%d:%s4:infod4:name%d:%see", len(address), address, len(torrent.Name), torrent.Name)
+		}
+	}
+	return nil
+}
+
+// changeTorrentFiles does what the two scripts of rtapi's ReplaceTrackers do, of
+// which one reads what files begin with, and the other changes that. Both take
+// the folder first.
+func (f *fakeRtorrent) changeTorrentFiles(arguments []string) string {
+	var lines strings.Builder
+	if arguments[0] != f.session {
+		f.t.Errorf("the session is not in %s", arguments[0])
+	}
+	if size, err := strconv.Atoi(arguments[1]); err == nil {
+		for _, name := range arguments[2:] {
+			data := f.torrentFile(name)
+			lines.WriteString(base64.StdEncoding.EncodeToString(data[:min(size, len(data))]) + "\n")
+		}
+		return lines.String()
+	}
+	for change := range slices.Chunk(arguments[1:], 4) {
+		length, err := strconv.Atoi(change[1])
+		head, decodeErr := base64.StdEncoding.DecodeString(change[2])
+		data := f.torrentFile(change[0])
+		if err != nil || decodeErr != nil || !strings.HasPrefix(string(data[length:]), "4:info") || change[3] != strconv.Itoa(len(head)) {
+			f.t.Errorf("a .torrent file changes by %q", change)
+			continue
+		}
+		if f.metainfo == nil {
+			f.metainfo = make(map[string][]byte)
+		}
+		if f.immovable[change[0]] == "" {
+			f.metainfo[strings.TrimSuffix(change[0], ".torrent")] = slices.Concat(head, data[length:])
+		}
+		lines.WriteString(f.immovable[change[0]] + "\n")
+	}
+	return lines.String()
 }
 
 // opened notes where a torrent's data is as rTorrent does when it opens the
@@ -688,11 +867,9 @@ func (f *fakeRtorrent) field(torrent *rtapi.Torrent, name string) string {
 			peers[i] = xmlrpcArray(xmlrpcValue(bit(incoming)))
 		}
 		return xmlrpcArray(peers...)
-	case "t.multicall=,t.url":
-		if torrent.Tracker == nil {
-			return xmlrpcArray()
-		}
-		return xmlrpcArray(xmlrpcArray(xmlrpcString(torrent.Tracker.String())))
+	}
+	if getters, ok := strings.CutPrefix(name, "t.multicall=,"); ok {
+		return trackerTable(strings.Split(getters, ","), f.trackersOf(torrent), 0)
 	}
 	value, ok := f.value(torrent, name)
 	if !ok {
@@ -759,6 +936,9 @@ func (f *fakeRtorrent) value(torrent *rtapi.Torrent, name string) (value any, ok
 		value = bit(torrent.Private)
 	case "d.tracker_size":
 		value = int64(torrent.TrackerCount)
+		if trackers, ok := f.trackers[torrent.Hash]; ok {
+			value = int64(len(trackers))
+		}
 	case "d.down.total":
 		value = int64(f.downTotal[torrent.Hash])
 	case "d.chunk_size":

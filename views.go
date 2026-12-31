@@ -220,7 +220,7 @@ func (a *application) trackerGroups(ctx context.Context) (string, *models.Inline
 		}
 		groups[i] = group{name: host, line: line, count: sum.count}
 	}
-	text, keyboard := renderGroups("Trackers", groups, "to", "Tap a tracker to list its torrents.")
+	text, keyboard := renderGroups("Trackers", groups, "to", "Tap a tracker to list its torrents. When one has moved: /retrack")
 	return text, keyboard, &screen{trackers: hosts}, nil
 }
 

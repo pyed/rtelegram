@@ -58,6 +58,7 @@ var botCommands = []botCommand{
 	{"traffic", "", "Show what was uploaded and downloaded each day and month: traffic [DAYS]"},
 	{"graph", "", "Draw each day's uploads and downloads, and the free space: graph [DAYS]"},
 	{"trackers", "tr", "List trackers, and what each one's torrents add up to"},
+	{"retrack", "", "Give torrents their tracker's new address or passkey: retrack OLD NEW"},
 	{"leftovers", "", "Find data on disk that no torrent uses"},
 	{"sort", "so", "Sort lists: sort [rev] name|downrate|uprate|size|ratio|age|upload"},
 	{"notify", "", "Choose this chat's notifications: notify [on|off]"},

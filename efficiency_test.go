@@ -25,14 +25,14 @@ func TestOnlyTrackerRepliesFetchTrackers(t *testing.T) {
 	app.checkDigest(context.Background(), time.Now())
 	app.checkStatus(context.Background(), time.Now())
 	app.wg.Wait()
-	if calls := rtorrentFake.called("t.url"); len(calls) != 0 {
+	if calls := rtorrentFake.trackerCalls(); len(calls) != 0 {
 		t.Fatalf("lists without trackers fetched %d trackers", len(calls))
 	}
 
 	// A digest names the trackers of torrents with errors, and only those.
 	command(app, "digest now")
 	drain(telegramFake)
-	if calls := rtorrentFake.called("t.url"); len(calls) != 1 || calls[0][0] != strings.Repeat("E", 40)+":t0" {
+	if calls := rtorrentFake.trackerCalls(); len(calls) != 1 || calls[0][0] != strings.Repeat("E", 40) {
 		t.Fatalf("digest fetched trackers %v, want only the errored torrent's", calls)
 	}
 
@@ -40,7 +40,7 @@ func TestOnlyTrackerRepliesFetchTrackers(t *testing.T) {
 	if text := nextSent(t, telegramFake).text; !strings.Contains(text, "tracker.example.org: 2 torrents") {
 		t.Fatalf("trackers = %q", text)
 	}
-	if calls := rtorrentFake.called("t.url"); len(calls) != 1+len(handlerTorrents()) {
+	if calls := rtorrentFake.trackerCalls(); len(calls) != 1+len(handlerTorrents()) {
 		t.Fatalf("trackers fetched %d trackers, want one per torrent", len(calls))
 	}
 
@@ -49,12 +49,12 @@ func TestOnlyTrackerRepliesFetchTrackers(t *testing.T) {
 		t.Fatalf("list other.net = %q", text)
 	}
 
-	before := len(rtorrentFake.called("t.url"))
+	before := len(rtorrentFake.trackerCalls())
 	command(app, "info bbbbbbb")
 	if text := nextSent(t, telegramFake).text; !strings.Contains(text, "tracker.other.net") {
 		t.Fatalf("info card = %q, want its tracker", text)
 	}
-	if fetched := len(rtorrentFake.called("t.url")) - before; fetched != 1 {
+	if fetched := len(rtorrentFake.trackerCalls()) - before; fetched != 1 {
 		t.Fatalf("info fetched %d trackers, want only its torrent's", fetched)
 	}
 }
@@ -77,13 +77,13 @@ func TestTheChecksDescribeFewTorrents(t *testing.T) {
 	app.checkEvents(ctx, w, day(1, 10, 0))
 
 	cost := func(check func()) (values int, trackers int) {
-		calls := rtorrentFake.countCalls("t.url")
+		calls := len(rtorrentFake.trackerCalls())
 		rtorrentFake.takeListed()
 		check()
 		for _, count := range rtorrentFake.takeListed() {
 			values += count
 		}
-		return values, rtorrentFake.countCalls("t.url") - calls
+		return values, len(rtorrentFake.trackerCalls()) - calls
 	}
 	// Three torrents that lack something, one that finished last, and two
 	// errors.

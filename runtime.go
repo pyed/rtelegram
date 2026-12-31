@@ -228,23 +228,27 @@ func telegramPrefix(text string, limit int) string {
 }
 
 // hashText is how messages write info-hashes: in angle brackets where lists
-// name a torrent by the start of its hash, and in full on its card.
-var hashText = regexp.MustCompile(`<([0-9A-Fa-f]{1,40})>|\b[0-9A-Fa-f]{40}\b`)
+// name a torrent by the start of its hash, and in full on its card. It is also
+// how they write the command that undoes what was done.
+var hashText = regexp.MustCompile(`<([0-9A-Fa-f]{1,40})>|\b[0-9A-Fa-f]{40}\b|(?m:^To go back: (.+)$)`)
 
 // maxMarks is how many parts of a message Telegram marks.
 const maxMarks = 100
 
 // copyable marks the hashes in a message as code, which a tap copies, so that
-// they can be pasted after a command. All else stays plain text.
+// they can be pasted after a command, and a command to go back with. All else
+// stays plain text.
 func copyable(text string) (marks []models.MessageEntity) {
 	offset, measured := 0, 0
 	for _, at := range hashText.FindAllStringSubmatchIndex(text, maxMarks) {
 		start, end := at[0], at[1]
 		if at[2] >= 0 {
 			start, end = at[2], at[3] // without the brackets
+		} else if at[4] >= 0 {
+			start, end = at[4], at[5]
 		}
 		offset, measured = offset+telegramLength(text[measured:start]), start
-		marks = append(marks, models.MessageEntity{Type: models.MessageEntityTypeCode, Offset: offset, Length: end - start})
+		marks = append(marks, models.MessageEntity{Type: models.MessageEntityTypeCode, Offset: offset, Length: telegramLength(text[start:end])})
 	}
 	return marks
 }
@@ -583,7 +587,7 @@ func (a *application) torrents(ctx context.Context, chatID int64, options rtapi.
 	var sorting rtapi.Sorting
 	a.state.read(func(data *stateData) { sorting = addedSorting(data.Sorts[chatID]) })
 	options.Fields |= sortFields(sorting)
-	torrents, err := a.rtorrent.ListContext(ctx, options)
+	torrents, err := a.listed(ctx, options)
 	if err != nil {
 		return nil, err
 	}

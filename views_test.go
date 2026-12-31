@@ -31,7 +31,7 @@ func TestTrackersAddUpAndListTheirTorrents(t *testing.T) {
 
 	command(app, "trackers")
 	trackers := nextSent(t, telegramFake)
-	if trackers.text != "Trackers\nt.example: 2 torrents, 5.5 GiB, ↑ 3.0 GiB, 1 with errors\nnot.t.example: 1 torrent, 3.0 MiB, ↑ 1.0 MiB\nunknown: 1 torrent, 0 B, ↑ 0 B\n\nTap a tracker to list its torrents." {
+	if trackers.text != "Trackers\nt.example: 2 torrents, 5.5 GiB, ↑ 3.0 GiB, 1 with errors\nnot.t.example: 1 torrent, 3.0 MiB, ↑ 1.0 MiB\nunknown: 1 torrent, 0 B, ↑ 0 B\n\nTap a tracker to list its torrents. When one has moved: /retrack" {
 		t.Fatalf("trackers = %q", trackers.text)
 	}
 	if got := strings.Join(buttonTexts(trackers.buttons), ","); got != "t.example (2)=to:0,not.t.example (1)=to:1,unknown (1)=to:2" {

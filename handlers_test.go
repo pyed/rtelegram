@@ -74,7 +74,7 @@ func TestCommandHandlers(t *testing.T) {
 		{"latest", []string{"la 2"}, []reply{{is: "<bbb> Ubuntu\n<ccc> Arch\n"}}, nil},
 		{"latest rejects words", []string{"latest two"}, []reply{{is: "latest: argument must be a positive number"}}, nil},
 		{"head rejects zero", []string{"head 0"}, []reply{{is: "head: argument must be a positive number"}}, nil},
-		{"trackers", []string{"tr"}, []reply{{is: "Trackers\ntracker.example.org: 2 torrents, 1.5 KiB, ↑ 512 B\nunknown: 2 torrents, 0 B, ↑ 0 B, 1 with errors\ntracker.other.net: 1 torrent, 2.0 KiB, ↑ 3.0 KiB\n\nTap a tracker to list its torrents."}}, nil},
+		{"trackers", []string{"tr"}, []reply{{is: "Trackers\ntracker.example.org: 2 torrents, 1.5 KiB, ↑ 512 B\nunknown: 2 torrents, 0 B, ↑ 0 B, 1 with errors\ntracker.other.net: 1 torrent, 2.0 KiB, ↑ 3.0 KiB\n\nTap a tracker to list its torrents. When one has moved: /retrack"}}, nil},
 		{"count", []string{"co"}, []reply{{is: "Leeching: 1\nSeeding: 1\nComplete: 0\nStopped: 1\nHashing: 1\nError: 1\n\nTotal: 5"}}, nil},
 		{"head", []string{"he 2"}, []reply{{has: []string{"<aaa> Debian\nLeeching", "<bbb> Ubuntu\nSeeding"}, lacks: []string{"Arch"}}}, nil},
 		{"tail", []string{"ta 1"}, []reply{{has: []string{"<eee> Gentoo\nError"}, lacks: []string{"Fedora"}}}, nil},

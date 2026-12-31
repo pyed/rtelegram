@@ -243,11 +243,12 @@ func TestHashesCanBeCopied(t *testing.T) {
 		"nothing to copy":                   nil,
 		"Show 20261231 deadbeef [1a2b3c4d]": nil,
 		"<1c6> Debian\n<A0f> 🎬 Émile\n1.0 GiB\n\n<c3d> 日本 <3": {"1c6", "A0f", "c3d"},
-		"Added: <b> 🎬":                           {"b"},
-		"<x1> <> <1c6 1c6> <1 c6> abc 1c6":       nil,
-		"Hash: " + hash + "\n<" + hash + ">":     {hash, hash},
-		"<" + hash + "0> " + hash + "0 x" + hash: nil,
-		strings.Repeat("<abc>\n", maxMarks+20):   slices.Repeat([]string{"abc"}, maxMarks),
+		"Added: <b> 🎬":                                          {"b"},
+		"<x1> <> <1c6 1c6> <1 c6> abc 1c6":                      nil,
+		"Hash: " + hash + "\n<" + hash + ">":                    {hash, hash},
+		"<" + hash + "0> " + hash + "0 x" + hash:                nil,
+		"🎬\nTo go back: /retrack ö.org é🎬\n<abc> To go back: x": {"/retrack ö.org é🎬", "abc"},
+		strings.Repeat("<abc>\n", maxMarks+20):                  slices.Repeat([]string{"abc"}, maxMarks),
 	} {
 		app.send(context.Background(), 111, text)
 		if sent := nextSent(t, telegramFake); !slices.Equal(sent.code, want) {

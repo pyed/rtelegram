@@ -679,19 +679,7 @@ func (a *application) readNow(ctx context.Context, chatID int64, torrents rtapi.
 // showReading reads the data of a job's torrents, and has the message key say
 // how far that is until it is done.
 func (a *application) showReading(ctx context.Context, key screenKey, job *readJob, keyboard *models.InlineKeyboardMarkup) (string, [][]models.InlineKeyboardButton) {
-	reading, done := context.WithCancel(ctx)
-	shown := make(chan struct{})
-	a.launch(ctx, func(ctx context.Context) {
-		defer close(shown)
-		// The longer it takes, the less often it is said.
-		for wait := a.interval; !a.noLive && waitFor(reading, wait); wait += wait / 50 {
-			a.editScreen(ctx, key, job.progress(a.clock()), keyboard)
-		}
-	})
-	defer func() {
-		done()
-		<-shown // or it could come after what is said next
-	}()
+	defer a.keepTelling(ctx, key, keyboard, func() string { return job.progress(a.clock()) })()
 	return a.readEach(ctx, job)
 }
 

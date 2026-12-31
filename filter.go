@@ -111,7 +111,7 @@ func (a *application) torrentsIn(ctx context.Context, name string, fields rtapi.
 	if state.where != nil {
 		options.Where = *state.where
 	}
-	torrents, err := a.rtorrent.ListContext(ctx, options)
+	torrents, err := a.listed(ctx, options)
 	return filterTorrents(torrents, state.holds), err
 }
 

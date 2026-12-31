@@ -298,11 +298,27 @@ func (scr *screen) bulkDone() *screen {
 	return &screen{bulk: &bulkAction{spec: scr.bulk.spec, page: scr.bulk.page, action: bulkDone}}
 }
 
-// inBackground does what a message asked about in the background, since it can
-// take minutes, one at a time, and then shows the outcome in the message, with a
-// button back to the list or card of back, if any. The message loses its
-// buttons first, so a second tap does nothing.
+// inBackground is background for what ends with a text, under which a button
+// goes back to the list or card of back, if any.
 func (a *application) inBackground(ctx context.Context, key screenKey, back *screen, do func(context.Context) string) (string, bool) {
+	return a.background(ctx, key, func(ctx context.Context) (string, *models.InlineKeyboardMarkup, *screen) {
+		outcome := do(ctx)
+		if back == nil {
+			return outcome, nil, nil
+		}
+		leave := button("« Back to the list", "back")
+		if back.hash != "" {
+			leave = button("« Back to the torrent", "n")
+		}
+		return outcome, &models.InlineKeyboardMarkup{InlineKeyboard: [][]models.InlineKeyboardButton{{leave}}}, back
+	})
+}
+
+// background does what a message asked about in the background, since it can
+// take minutes, one at a time, and then shows what came of it in the message:
+// the text, buttons, and screen that do returns. The message loses its buttons
+// first, so a second tap does nothing.
+func (a *application) background(ctx context.Context, key screenKey, do func(context.Context) (string, *models.InlineKeyboardMarkup, *screen)) (string, bool) {
 	a.forget(key)
 	const working = "Working on it…"
 	if err := a.editScreen(ctx, key, working, nil); err != nil {
@@ -311,24 +327,34 @@ func (a *application) inBackground(ctx context.Context, key screenKey, back *scr
 	a.launch(ctx, func(ctx context.Context) {
 		a.bulkMu.Lock()
 		defer a.bulkMu.Unlock()
-		outcome := do(ctx)
-		var keyboard *models.InlineKeyboardMarkup
-		if back != nil {
-			leave := button("« Back to the list", "back")
-			if back.hash != "" {
-				leave = button("« Back to the torrent", "n")
-			}
-			keyboard = &models.InlineKeyboardMarkup{InlineKeyboard: [][]models.InlineKeyboardButton{{leave}}}
-		}
+		outcome, keyboard, scr := do(ctx)
 		if err := a.editScreen(ctx, key, outcome, keyboard); err != nil {
 			a.send(ctx, key.chatID, outcome)
 			return
 		}
-		if back != nil {
-			a.remember(key, back)
+		if scr != nil {
+			a.remember(key, scr)
 		}
 	})
 	return working, false
+}
+
+// keepTelling has a message say how far something is, until the function it
+// returns is called.
+func (a *application) keepTelling(ctx context.Context, key screenKey, keyboard *models.InlineKeyboardMarkup, progress func() string) (stop func()) {
+	telling, done := context.WithCancel(ctx)
+	ended := make(chan struct{})
+	a.launch(ctx, func(ctx context.Context) {
+		defer close(ended)
+		// The longer it takes, the less often it is said.
+		for wait := a.interval; !a.noLive && waitFor(telling, wait); wait += wait / 50 {
+			a.editScreen(ctx, key, progress(), keyboard)
+		}
+	})
+	return func() {
+		done()
+		<-ended // or it could come after what is said next
+	}
 }
 
 // runBulk does a bulk action on those of the torrents noted that the list

@@ -148,6 +148,36 @@ func TestCardsSayAllThereIsToSay(t *testing.T) {
 	}
 }
 
+// A card says how the tracker answers, as far as that is known.
+func TestCardsSayHowTheTrackerAnswers(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	at := func(ago time.Duration) uint64 { return uint64(now.Add(-ago).Unix()) }
+	for _, test := range []struct {
+		tracker rtapi.Tracker
+		stopped bool
+		want    string
+	}{
+		{rtapi.Tracker{Enabled: true}, false, ""},
+		{rtapi.Tracker{Answered: at(time.Hour), Scraped: 1}, false, ", which is disabled"},
+		{rtapi.Tracker{Enabled: true, Answered: at(12 * time.Minute), Next: at(-18 * time.Minute), Scraped: 1, Seeders: 34, Leechers: 1}, false,
+			"\nAnnounced: 12m ago, next in 18m\nSwarm: 34 seeds, 1 leecher"},
+		{rtapi.Tracker{Enabled: true, Answered: at(3 * time.Hour), Failures: 4, Next: at(-5 * time.Minute)}, false, "\nAnnounced: 3h ago, 4 failures since, next in 5m"},
+		{rtapi.Tracker{Enabled: true, Failures: 1, Busy: true, Next: at(-time.Minute)}, false, "\nAnnounced: 1 failure, again now"},
+		// When it is next due says nothing about a torrent that does not run, nor
+		// when that has passed.
+		{rtapi.Tracker{Enabled: true, Answered: at(oneDay), Next: at(-time.Minute)}, true, "\nAnnounced: 1d ago"},
+		{rtapi.Tracker{Enabled: true, Answered: at(oneDay), Next: at(time.Minute)}, false, "\nAnnounced: 1d ago"},
+	} {
+		if got := announcedText(&rtapi.Torrent{Active: !test.stopped, MainTracker: &test.tracker}, now); got != test.want {
+			t.Errorf("with %+v: %q, want %q", test.tracker, got, test.want)
+		}
+	}
+	card := formatTorrentInfo(&rtapi.Torrent{Active: true, MainTracker: &rtapi.Tracker{Enabled: true, Scraped: 1}, TrackerCount: 2})
+	if !strings.Contains(card, "\nTracker: unknown, the first of 2\nSwarm: 0 seeds, 0 leechers\n") {
+		t.Errorf("card = %q", card)
+	}
+}
+
 // The lines of /head and the like say how long a download takes, also while
 // its tracker reports an error.
 func TestLinesSayHowLongIsLeft(t *testing.T) {

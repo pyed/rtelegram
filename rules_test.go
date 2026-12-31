@@ -955,7 +955,7 @@ func TestRulesShareOneList(t *testing.T) {
 		bench.rtorrent.set(func(f *fakeRtorrent) { f.calls, f.requests = nil, nil })
 		bench.check()
 		return fmt.Sprintf("%d lists, %d with labels, %d trackers", len(bench.rtorrent.lists()),
-			len(bench.rtorrent.requestsContaining("d.custom1=")), bench.rtorrent.countCalls("t.url"))
+			len(bench.rtorrent.requestsContaining("d.custom1=")), len(bench.rtorrent.trackerCalls()))
 	}
 	if got := costs(); got != "1 lists, 0 with labels, 0 trackers" {
 		t.Errorf("two rules cost %s", got)

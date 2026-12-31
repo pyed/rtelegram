@@ -150,6 +150,9 @@ type application struct {
 	// addTimeout bounds how long an add waits for rTorrent to load the torrent.
 	addTimeout      time.Duration
 	addPollInterval time.Duration
+	// trackerPatience is how long a tracker has to answer the torrent that tries
+	// its new address; 0 is a minute.
+	trackerPatience time.Duration
 
 	// telegramErrors are the failures to receive messages logged lately,
 	// watchErrors those of the indexer's searches for watch rules, ruleErrors
@@ -720,6 +723,8 @@ func (a *application) handle(ctx context.Context, update *models.Update) {
 		a.leftovers(ctx, chatID)
 	case "trackers", "tr":
 		a.showGroups(ctx, chatID, "tracker")
+	case "retrack":
+		a.retrackTorrents(ctx, chatID, args)
 	case "traffic":
 		a.traffic(ctx, chatID, args)
 	case "graph":

@@ -117,7 +117,7 @@ func (a *application) typedTorrents(ctx context.Context, filter *filter) (rtapi.
 	list.mu.Lock()
 	defer list.mu.Unlock()
 	if now.Sub(list.at) >= typedAge || list.fields&fields != fields || filter.trackers && !list.trackers {
-		torrents, err := a.rtorrent.ListContext(ctx, rtapi.ListOptions{Fields: fields, Trackers: filter.trackers})
+		torrents, err := a.listed(ctx, rtapi.ListOptions{Fields: fields, Trackers: filter.trackers})
 		if err != nil {
 			return nil, nil, err
 		}

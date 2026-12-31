@@ -292,7 +292,7 @@ func (a *application) ruleTorrents(ctx context.Context, rules []torrentRule) (rt
 			options.Trackers = options.Trackers || filter.trackers
 		}
 	}
-	return a.rtorrent.ListContext(ctx, options)
+	return a.listed(ctx, options)
 }
 
 // watchRules checks the rules every rulesInterval until ctx ends.

@@ -265,6 +265,7 @@ func formatTorrentInfo(torrent *rtapi.Torrent) string {
 	if torrent.TrackerCount > 1 {
 		fmt.Fprintf(&info, ", the first of %d", torrent.TrackerCount)
 	}
+	info.WriteString(announcedText(torrent, time.Now()))
 	if folder := torrentFolder(torrent); folder != "" {
 		info.WriteString("\nFolder: " + folder)
 	}
@@ -279,6 +280,39 @@ func formatTorrentInfo(torrent *rtapi.Torrent) string {
 		info.WriteString("\nIts tracker no longer has it.")
 	}
 	return info.String()
+}
+
+// announcedText says when a torrent was last announced to the tracker it goes by,
+// and is next, and what that tracker knows of its peers.
+func announcedText(torrent *rtapi.Torrent, now time.Time) string {
+	tracker := torrent.MainTracker
+	if tracker == nil {
+		return ""
+	}
+	if !tracker.Enabled {
+		return ", which is disabled"
+	}
+	var parts []string
+	since := ""
+	if tracker.Answered > 0 {
+		parts, since = append(parts, formatSpan(now.Sub(time.Unix(int64(tracker.Answered), 0)))+" ago"), " since"
+	}
+	if tracker.Failures > 0 {
+		parts = append(parts, plural(tracker.Failures, "failure")+since)
+	}
+	if wait := time.Unix(int64(tracker.Next), 0).Sub(now); tracker.Busy {
+		parts = append(parts, "again now")
+	} else if torrent.Active && wait > 0 {
+		parts = append(parts, "next in "+formatSpan(wait))
+	}
+	var text string
+	if len(parts) > 0 {
+		text = "\nAnnounced: " + strings.Join(parts, ", ")
+	}
+	if tracker.Scraped > 0 {
+		text += fmt.Sprintf("\nSwarm: %s, %s", plural(tracker.Seeders, "seed"), plural(tracker.Leechers, "leecher"))
+	}
+	return text
 }
 
 // torrentFolder is the folder a torrent was added to, as rTorrent sees it,

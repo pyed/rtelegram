@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -14,6 +15,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -143,7 +145,7 @@ func (a *application) examine(ctx context.Context) checkup {
 	a.examineLinks(ctx, &found)
 	a.examineIndexer(ctx, &found)
 	a.examineWatches(&found)
-	a.examineSelf(&found)
+	a.examineSelf(ctx, &found)
 	for _, warning := range a.warnings {
 		found.note(doubtful, "%s", sentence(warning))
 	}
@@ -478,7 +480,7 @@ func (ix *indexer) check(ctx context.Context) error {
 
 // examineSelf looks at the bot itself: whether its settings last, and what
 // time it takes it to be.
-func (a *application) examineSelf(found *checkup) {
+func (a *application) examineSelf(ctx context.Context, found *checkup) {
 	if err := a.state.check(); err != nil {
 		found.note(wrong, "The bot cannot save its settings, so a restart loses what changes: %s", err)
 	} else {
@@ -501,8 +503,55 @@ func (a *application) examineSelf(found *checkup) {
 		running = ", running for " + formatSpan(now.Sub(a.startedAt))
 	}
 	found.note(neutral, "rtelegram %s for %s/%s%s", version, runtime.GOOS, runtime.GOARCH, running)
+	if newer := a.newerRelease(ctx); newer != "" {
+		found.note(neutral, "rtelegram %s is out: https://github.com/pyed/rtelegram/releases", newer)
+	}
 	zone, hint := zoneName(now)
 	found.note(neutral, "It is %s here (%s), which digests and quiet hours go by%s", now.Format("15:04 on Mon 2 Jan"), zone, hint)
+}
+
+// latestRelease describes the newest release.
+const latestRelease = "https://api.github.com/repos/pyed/rtelegram/releases/latest"
+
+// newerRelease asks GitHub for the version of the newest release, and returns it
+// if this one is older. One that was built from source has no version to compare.
+func (a *application) newerRelease(ctx context.Context) string {
+	own := releaseNumbers(version)
+	if own == nil {
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(ctx, examineTimeout)
+	defer cancel()
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, latestRelease, nil)
+	if err != nil {
+		return ""
+	}
+	response, err := a.httpClient.Do(request)
+	if err != nil {
+		return "" // a machine that reaches Telegram need not reach GitHub
+	}
+	defer response.Body.Close()
+	var release struct {
+		Tag string `json:"tag_name"`
+	}
+	if err := json.NewDecoder(io.LimitReader(response.Body, 1<<20)).Decode(&release); err != nil || slices.Compare(releaseNumbers(release.Tag), own) <= 0 {
+		return ""
+	}
+	return strings.TrimPrefix(release.Tag, "v")
+}
+
+// releaseNumbers reads the version of a release, as 3.3.0 or v3.3.0, or returns
+// nil if it is none.
+func releaseNumbers(version string) []int {
+	var numbers []int
+	for part := range strings.SplitSeq(strings.TrimPrefix(version, "v"), ".") {
+		number, err := strconv.ParseUint(part, 10, 16)
+		if err != nil {
+			return nil
+		}
+		numbers = append(numbers, int(number))
+	}
+	return numbers
 }
 
 // zoneName is a time's zone, as "CET, UTC+01:00", with a hint for UTC, which

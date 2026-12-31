@@ -16,7 +16,8 @@ import (
 // torrents often list trackers that refuse every torrent they were not told
 // about, and find peers elsewhere anyway; and only those with one tracker,
 // since a torrent's message is what the last tracker to answer said, and one
-// tracker's refusal says nothing about the others.
+// tracker's refusal says nothing about the others. Trackers that are disabled,
+// as /retrack leaves the old one until rTorrent restarts, are none (listed).
 
 // unregisteredReasons are what trackers answer for a torrent they no longer
 // have: Gazelle and Ocelot say "Unregistered torrent", XBT "Torrent not
@@ -58,11 +59,38 @@ func trackerRefusal(message string) (string, bool) {
 	return "", false
 }
 
+// disowns reports whether a tracker's refusal says that it does not have the
+// torrent.
+func disowns(reason string) bool {
+	return unregisteredReasons.MatchString(reason) && !accountReasons.MatchString(reason)
+}
+
+// disowned reports whether a tracker of a private torrent said it no longer has
+// the torrent.
+func disowned(torrent *rtapi.Torrent) bool {
+	reason, ok := trackerRefusal(torrent.Message)
+	return ok && torrent.Private && disowns(reason)
+}
+
 // unregistered reports whether a private torrent's one tracker said it no
 // longer has the torrent.
 func unregistered(torrent *rtapi.Torrent) bool {
-	reason, ok := trackerRefusal(torrent.Message)
-	return ok && torrent.Private && torrent.TrackerCount <= 1 && unregisteredReasons.MatchString(reason) && !accountReasons.MatchString(reason)
+	return torrent.TrackerCount <= 1 && disowned(torrent)
+}
+
+// listed lists torrents as options say. rTorrent counts trackers that are
+// disabled as well, so it asks for those of torrents that this makes a difference
+// to. There are few, if any.
+func (a *application) listed(ctx context.Context, options rtapi.ListOptions) (rtapi.Torrents, error) {
+	torrents, err := a.rtorrent.ListContext(ctx, options)
+	if err != nil {
+		return nil, err
+	}
+	several := filterTorrents(torrents, func(torrent *rtapi.Torrent) bool { return torrent.TrackerCount > 1 && disowned(torrent) })
+	if len(several) > 0 && !options.Trackers {
+		err = a.rtorrent.TrackersContext(ctx, several)
+	}
+	return torrents, err
 }
 
 // countUnregistered counts the unregistered torrents among torrents.

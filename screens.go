@@ -61,6 +61,7 @@ type screen struct {
 	watch    string       // the watch rule whose card is shown, by name
 	dropped  *watchRule   // a watch rule that was deleted, which can be undone
 	stop     *atomic.Bool // stops the reading of torrents' data that is shown
+	retrack  *retracking  // the question whether to change torrents' trackers
 }
 
 // A savedScreen is a list, or a torrent's card, as the state file keeps it.
@@ -646,6 +647,8 @@ func (a *application) pressButton(ctx context.Context, query *models.CallbackQue
 		return a.redrawCard(ctx, key, &next, "")
 	case "mv":
 		return a.pressMove(ctx, key, scr, arg)
+	case "rt":
+		return a.pressRetrack(ctx, key, scr, arg)
 	case "bk":
 		return a.pressBulk(ctx, key, scr, arg)
 	case "ba":

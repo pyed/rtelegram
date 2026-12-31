@@ -319,7 +319,7 @@ func TestSearchTakesFilters(t *testing.T) {
 	app, telegramFake, rtorrentFake := buttonApp(t, libraryToFilter())
 	app.now = func() time.Time { return filterNow }
 	labels := func() int { return len(rtorrentFake.requestsContaining("d.custom1=")) }
-	trackers := func() int { return rtorrentFake.countCalls("t.url") }
+	trackers := func() int { return len(rtorrentFake.trackerCalls()) }
 
 	if got := lastSentText(t, telegramFake, app, "search BIG ratio>2"); got != "<aaa> Big.Bunny 1080p\n" {
 		t.Errorf("search BIG ratio>2 = %q", got)

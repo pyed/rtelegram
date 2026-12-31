@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net"
 	"net/http"
@@ -55,6 +56,64 @@ func problems(found checkup) []string {
 		}
 	}
 	return lines
+}
+
+type httpDoerFunc func(*http.Request) (*http.Response, error)
+
+func (f httpDoerFunc) Do(request *http.Request) (*http.Response, error) { return f(request) }
+
+// /doctor tells of a newer release, and nothing when there is none, or when
+// GitHub cannot be asked.
+func TestDoctorTellsOfANewerRelease(t *testing.T) {
+	app, _, _, _ := healthy(t)
+	defer func(before string) { version = before }(version)
+	asked := 0
+	for _, test := range []struct{ version, answer, newer string }{
+		{"3.3.0", `{"tag_name": "v3.4.0", "name": "x"}`, "3.4.0"},
+		{"3.3.0", `{"tag_name": "v3.10.0"}`, "3.10.0"},
+		{"v3.9.9", `{"tag_name": "v4.0.0"}`, "4.0.0"},
+		{"3.3.0", `{"tag_name": "v3.3.0"}`, ""},
+		{"3.10.0", `{"tag_name": "v3.9.0"}`, ""},
+		{"3.3.0", `{"tag_name": "nightly"}`, ""},
+		{"3.3.0", `{"message": "API rate limit exceeded"}`, ""},
+		{"3.3.0", `<html>`, ""},
+		{"3.3.0", "", ""},
+		{"dev", "not asked for", ""},
+		{"3.3.0-SNAPSHOT-abc", "not asked for", ""},
+	} {
+		version = test.version
+		app.httpClient = httpDoerFunc(func(request *http.Request) (*http.Response, error) {
+			asked++
+			if deadline, ok := request.Context().Deadline(); !ok || time.Until(deadline) > examineTimeout {
+				t.Error("GitHub has all the time in the world")
+			}
+			if request.URL.String() != latestRelease || test.answer == "not asked for" {
+				t.Errorf("%s: it asked %s", test.version, request.URL)
+			}
+			if test.answer == "" {
+				return nil, errors.New("no route to host")
+			}
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(test.answer))}, nil
+		})
+		var found checkup
+		app.examineSelf(t.Context(), &found)
+		want := ""
+		if test.newer != "" {
+			want = "rtelegram " + test.newer + " is out: https://github.com/pyed/rtelegram/releases"
+		}
+		var got string
+		for _, one := range found {
+			if strings.Contains(one.text, " is out") {
+				got = one.text
+			}
+		}
+		if got != want || len(problems(found)) > 0 {
+			t.Errorf("%s, with %q: %q, want %q, and the problems %q", test.version, test.answer, got, want, problems(found))
+		}
+	}
+	if asked != 9 {
+		t.Errorf("it asked GitHub %d times", asked)
+	}
 }
 
 func TestDoctorFindsNothingWrong(t *testing.T) {

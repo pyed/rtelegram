@@ -142,6 +142,7 @@ what to do about it:
   and may be read and deleted by the bot
 - whether the indexer answers and takes the key
 - whether the bot can save its settings, and what time it takes it to be
+- whether a newer release is out, for which it asks GitHub
 
 It changes nothing. When the bot does not get as far as answering, add
 `-doctor` to the command that runs it. That prints the same, and whether
@@ -262,6 +263,7 @@ three, a hundred four, and a few thousand six or seven.
 | `labels [NAME\|-]` | | Show how many torrents each label has, and how much data, with a button for each; or list one label's torrents, or those without a label |
 | `sort [rev] name\|downrate\|uprate\|size\|ratio\|age\|upload` | `so` | Set this chat's sort order |
 | `trackers` | `tr` | Show how many torrents each tracker has, their data and upload, and how many have errors, with a button for each |
+| `retrack OLD NEW` | | Give torrents their tracker's new address, or your new passkey (see [When a tracker moves](#when-a-tracker-moves)) |
 | `search FILTER` | `se` | List the torrents that match words of their name, or terms such as `label:tv ratio>2` (see [Searching](#searching)) |
 | `latest [n]` | `la` | List the n most recently added torrents |
 | `add LINK... [l=LABEL] [d=DIR]` | `ad` | Add torrents from URLs, magnet links, or info-hashes. The bot confirms that rTorrent loaded and started them, and warns when one needs more space than is free |
@@ -339,6 +341,7 @@ count - Count torrents in each state
 traffic - Show what was uploaded and downloaded each day and month: traffic [DAYS]
 graph - Draw each day's uploads and downloads, and the free space: graph [DAYS]
 trackers - List trackers, and what each one's torrents add up to
+retrack - Give torrents their tracker's new address or passkey: retrack OLD NEW
 leftovers - Find data on disk that no torrent uses
 sort - Sort lists: sort [rev] name|downrate|uprate|size|ratio|age|upload
 notify - Choose this chat's notifications: notify [on|off]
@@ -663,6 +666,37 @@ torrent's error is what its last tracker to answer said, and one tracker's
 refusal says nothing about the others. The errors list and error notifications
 have a 🧹 button that lists unregistered torrents, digests count them, and
 their cards say so. A [rule](#rules) can remove them for you.
+
+## When a tracker moves
+
+When a tracker moves to another domain, or gives you another passkey, torrents go
+on asking at the old address. `/retrack OLD NEW` gives them the new one:
+
+```text
+/retrack tracker.old.org tracker.new.org
+/retrack tracker.old.org https://tracker.new.org:8443
+/retrack tracker.old.org https://tracker.new.org/NEW-PASSKEY/announce
+```
+
+`OLD` is the tracker's host, as `/trackers` shows it. `NEW` is its new host, and
+all that follows the host in a torrent's address, such as the passkey, stays as
+it is. With `https://` or the like before the host, that changes too. A whole
+address takes the place of each torrent's address.
+
+The bot says which torrents that is about, and asks first. Then one of them that
+runs tries the new address. If the tracker there takes it, the others follow. If
+not, that one gets its old address back, and the bot says what the tracker has
+against it. Torrents are not added again, so they keep running, and keep their
+upload totals and dates. Rules that name the old tracker, as in
+`-tracker:tracker.old.org`, name the new one as well from then on.
+
+rTorrent has no command for this. The bot has it add the new address, disable the
+old one, and change the torrent's file in its session, so that the change outlasts
+restarts, wherever the bot runs.
+
+Since a passkey is a secret, the bot's messages and its log show no more of an
+address than the host. Your own message with a new passkey stays in the chat until
+you delete it.
 
 ## Leftovers
 

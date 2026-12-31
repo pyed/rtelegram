@@ -244,7 +244,53 @@ func TestIntegrationAgainstRTorrent(t *testing.T) {
 	b.has("/limit down 5M up 2M for 1h", "↓ 5.0 MiB/s ↑ 2.0 MiB/s", "⏳ ↓ 5.0 MiB/s until ", "then unlimited", "then 3.0 MiB/s")
 	limits("for a while", 5<<20, 2<<20)
 
-	b.restart(film, show, gone, asleep)
+	// The tracker moves. Its torrents follow once it takes one of them at its new
+	// address, and stay there however often rTorrent restarts.
+	old, moved := swarm.tracker.URL, swarm.second.URL
+	retrack := func(outcome string) {
+		t.Helper()
+		b.has("/retrack "+old+" "+moved, "Have 4 torrents use the tracker at "+moved+" instead of "+old+"?")
+		b.press("rt:go")
+		b.app.wg.Wait()
+		if got := lastEdit(t, b.telegram).text; !strings.Contains(got, outcome) {
+			t.Errorf("/retrack: got %q\nwant %q in it", got, outcome)
+		}
+	}
+	addresses := func(when, want string, torrents ...*swarmTorrent) {
+		t.Helper()
+		for _, torrent := range torrents {
+			trackers, err := b.rt.GetTrackers(torrent.hash)
+			trackers = slices.DeleteFunc(trackers, func(tracker rtapi.Tracker) bool { return !tracker.Enabled || tracker.Address == "dht://" })
+			if err != nil || len(trackers) != 1 || trackers[0].Address != want+"/announce" {
+				t.Errorf("%s, %s announces to %+v, %v, want %s", when, torrent.name, trackers, err, want)
+			}
+		}
+	}
+	swarm.shut(moved, "Invalid passkey")
+	retrack(moved + " does not take it:\n• Film é 2160p.mkv: Invalid passkey\n\nSo no tracker was changed.")
+	addresses("after a refusal", old, film, show, gone, asleep)
+	b.wait("the old tracker to answer again", func() bool { return b.torrent(film).State == rtapi.Seeding })
+	swarm.shut(moved, "")
+	swarm.shut(old, "This tracker has moved")
+	swarm.home = moved
+	retrack("Changed the tracker of 4 torrents to " + moved + ".\n")
+	if got := lastEdit(t, b.telegram).text; !strings.Contains(got, "\n\nThe tracker takes Film é 2160p.mkv. ") {
+		t.Errorf("/retrack: got %q", got)
+	}
+	addresses("after changing trackers", moved, film, show, gone, asleep)
+	b.has("/trackers", "127.0.0.2: 4 torrents")
+	b.has("/info "+film.hash, "\nTracker: 127.0.0.2", "\nAnnounced: ")
+	for _, when := range []string{"after a restart", "after another restart"} {
+		b.restart(film, show, gone, asleep)
+		addresses(when, moved, film, show, gone, asleep)
+		b.announced(film)
+		b.announced(show)
+		b.wait("the tracker to refuse the deleted torrent", func() bool { return b.torrent(gone).State == rtapi.Error })
+		if state := b.torrent(film).State; state != rtapi.Seeding {
+			t.Errorf("%s, the film is in the state %s", when, state)
+		}
+		b.drainEvents()
+	}
 
 	limits("after a restart", 5<<20, 2<<20)
 	b.has("/limit back", "↓ unlimited ↑ 3.0 MiB/s")
@@ -795,8 +841,19 @@ type swarm struct {
 	torrents map[string]*swarmTorrent // by info-hash, as bytes
 	feed     []*swarmTorrent          // what the tracker's feed lists
 	events   []string                 // what rTorrent did, for when the test fails
+	closed   map[string]string        // what the tracker says to all at an address, instead of an answer
 	tracker  *httptest.Server
+	second   *httptest.Server // the same tracker at another address
+	home     string           // the tracker's address in new torrents
 	peer     net.Listener
+}
+
+// shut has the tracker refuse every torrent at one of its addresses, or none any
+// more, without a reason.
+func (s *swarm) shut(address, reason string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.closed[strings.TrimPrefix(address, "http://")] = reason
 }
 
 // note keeps what rTorrent did.
@@ -838,12 +895,18 @@ func newSwarm(t *testing.T) *swarm {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := &swarm{torrents: make(map[string]*swarmTorrent), peer: peer}
+	s := &swarm{torrents: make(map[string]*swarmTorrent), closed: make(map[string]string), peer: peer}
 	tracker := http.NewServeMux()
 	tracker.HandleFunc("/announce", s.announce)
 	tracker.HandleFunc("/rss", s.list)
 	tracker.HandleFunc("/get/{hash}", s.give)
-	s.tracker = httptest.NewServer(tracker)
+	s.tracker, s.second = httptest.NewServer(tracker), httptest.NewUnstartedServer(tracker)
+	s.home = s.tracker.URL
+	s.second.Listener.Close()
+	if s.second.Listener, err = net.Listen("tcp4", "127.0.0.2:0"); err != nil {
+		t.Fatal(err)
+	}
+	s.second.Start()
 	go func() {
 		for {
 			conn, err := peer.Accept()
@@ -864,6 +927,7 @@ func newSwarm(t *testing.T) *swarm {
 		}
 		s.mu.Unlock()
 		s.tracker.Close()
+		s.second.Close()
 	})
 	return s
 }
@@ -871,17 +935,17 @@ func newSwarm(t *testing.T) *swarm {
 // announce answers rTorrent's announces, as a tracker does.
 func (s *swarm) announce(w http.ResponseWriter, request *http.Request) {
 	s.mu.Lock()
-	torrent := s.torrents[request.URL.Query().Get("info_hash")]
+	torrent, closed := s.torrents[request.URL.Query().Get("info_hash")], s.closed[request.Host]
 	s.mu.Unlock()
 	if torrent == nil {
 		s.note("announce of an unknown torrent: %s", request.URL)
 		http.Error(w, "no such torrent", http.StatusNotFound)
 		return
 	}
-	s.note("announce of %s: %s, port %s, left %s, from %s", torrent.name, cmp.Or(request.URL.Query().Get("event"), "an update"),
+	s.note("announce of %s at %s: %s, port %s, left %s, from %s", torrent.name, request.Host, cmp.Or(request.URL.Query().Get("event"), "an update"),
 		request.URL.Query().Get("port"), request.URL.Query().Get("left"), request.RemoteAddr)
 	torrent.mu.Lock()
-	refusal := torrent.refusal
+	refusal := cmp.Or(closed, torrent.refusal)
 	if request.URL.Query().Get("event") == "stopped" {
 		torrent.stops++
 	}
@@ -943,7 +1007,7 @@ func (s *swarm) torrent(t *testing.T, name string, private bool, files ...testFi
 
 func (s *swarm) torrentOf(t *testing.T, name string, private bool, files []testFile, data [][]byte) *swarmTorrent {
 	t.Helper()
-	metainfo, sum := describe(s.tracker.URL+"/announce", name, private, testPieceLength, files, data)
+	metainfo, sum := describe(s.home+"/announce", name, private, testPieceLength, files, data)
 	torrent := &swarmTorrent{
 		name: name, files: files, data: data, info: sum, hash: strings.ToUpper(hex.EncodeToString(sum[:])),
 		metainfo: metainfo, gate: make(chan struct{}),

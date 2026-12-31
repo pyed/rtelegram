@@ -304,7 +304,7 @@ func TestWatcherAsksOnlyForWhatChatsWant(t *testing.T) {
 		f.torrents[0].State, f.torrents[0].Message = rtapi.Error, "Unregistered torrent"
 	})
 	app.checkEvents(ctx, w, time.Now())
-	if calls := rtorrentFake.called("d.free_diskspace", "t.url"); len(calls) != 0 {
+	if calls := rtorrentFake.called("d.free_diskspace", "t.url", "t.multicall"); len(calls) != 0 {
 		t.Fatalf("calls for events nobody wants: %v", calls)
 	}
 
@@ -575,7 +575,7 @@ func TestErrorsFromAFailingTrackerAreHeldTogether(t *testing.T) {
 	if sent := at(1); len(sent) != 2 || sent[0].text != "⚠️ Error: seed 1\n"+timeout || !hasButton(sent[1].buttons, "ℹ Details") {
 		t.Fatalf("the first errors = %+v", sent)
 	}
-	if calls := rtorrentFake.called("t.url"); len(calls) != 2 {
+	if calls := rtorrentFake.trackerCalls(); len(calls) != 2 {
 		t.Fatalf("fetched %d trackers, want those of the 2 torrents with new errors", len(calls))
 	}
 
