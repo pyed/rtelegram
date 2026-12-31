@@ -175,6 +175,51 @@ func TestListsPageWithButtons(t *testing.T) {
 	}
 }
 
+// A list that rTorrent filtered shows hashes as long as every other list, by
+// all the torrents there are, and one that is empty asks for no hashes.
+func TestFilteredListsTellAllTorrentsApart(t *testing.T) {
+	torrents := rtapi.Torrents{
+		{Name: "twin", Hash: "ABCDE1" + strings.Repeat("0", 34), State: rtapi.Seeding},
+		{Name: "failing", Hash: "ABCDE2" + strings.Repeat("0", 34), State: rtapi.Error, Message: "Tracker: [Timeout was reached]"},
+	}
+	app, telegramFake, rtorrentFake := buttonApp(t, torrents)
+	for _, text := range []string{"errors", "search is:error", "search failing"} {
+		if got := lastSentText(t, telegramFake, app, text); !strings.HasPrefix(got, "<abcde2> failing\n") {
+			t.Errorf("%s = %q", text, got)
+		}
+	}
+	rtorrentFake.takeListed()
+	if got := lastSentText(t, telegramFake, app, "checking"); got != "No torrents checking" {
+		t.Errorf("checking = %q", got)
+	}
+	if listed := rtorrentFake.takeListed(); len(listed) != 0 {
+		t.Errorf("an empty list took %v", listed)
+	}
+}
+
+// 📄 All sends the whole list, and says so when there is nothing left of it.
+func TestAllOfAListThatEmptied(t *testing.T) {
+	torrents := seedingTorrents(30)
+	app, telegramFake, rtorrentFake := buttonApp(t, torrents)
+	command(app, "seeding")
+	list := nextSent(t, telegramFake)
+	if !hasButton(list.buttons, "📄 All") {
+		t.Fatalf("buttons = %v", buttonTexts(list.buttons))
+	}
+	press(app, master, list.messageID, "all")
+	if all := nextSent(t, telegramFake); strings.Count(all.text, "\n") != 30 {
+		t.Fatalf("all = %q", all.text)
+	}
+	rtorrentFake.set(func(f *fakeRtorrent) { f.torrents = nil })
+	press(app, master, list.messageID, "all")
+	if edit := lastEdit(t, telegramFake); edit.messageID != list.messageID || edit.text != "No torrents seeding" || len(edit.buttons) != 0 {
+		t.Fatalf("the list = %q %v", edit.text, buttonTexts(edit.buttons))
+	}
+	if sent, answer := drain(telegramFake), lastAnswer(t, telegramFake); len(sent) != 0 || answer.alert {
+		t.Fatalf("sent %q, answered %+v", sent, answer)
+	}
+}
+
 func TestTorrentCardActsAndGoesBack(t *testing.T) {
 	app, telegramFake, rtorrentFake := buttonApp(t, handlerTorrents())
 	command(app, "list")

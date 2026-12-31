@@ -18,6 +18,7 @@ func statusTorrents() rtapi.Torrents {
 		// It has all of the files it is to have.
 		{Name: "resting", Hash: hash("C"), State: rtapi.Leeching, Partial: true},
 		{Name: "broken", Hash: hash("D"), State: rtapi.Error, Message: "Tracker: [Timeout was reached]"},
+		{Name: "refused", Hash: hash("E"), State: rtapi.Error, Message: "Tracker: [Failure reason \"no\"]"},
 	}
 }
 
@@ -50,17 +51,12 @@ func TestStatusIsPinnedAndKeptUpToDate(t *testing.T) {
 	want := "📊 rTorrent status\n" +
 		"↓ 2.0 MiB/s · limit 10.0 MiB/s · 5.0 GiB this session\n" +
 		"↑ 1.0 MiB/s · no limit · 3.0 GiB this session\n" +
-		"Torrents: 4 · 1 downloading · 1 uploading · 1 with errors\n" +
+		"Torrents: 5 · 1 downloading · 1 uploading · 2 with errors\n" +
 		"Peers: 1 in, 2 out · port 6890 open ✅\n" +
 		"Free space: 1.0 TiB\n" +
 		"Updated 14:05"
 	if sent.text != want || strings.Join(buttonTexts(sent.buttons), ",") != "🔄 Refresh=sr" {
 		t.Fatalf("status = %q %v, want %q", sent.text, buttonTexts(sent.buttons), want)
-	}
-	for _, fields := range rtorrentFake.called("d.multicall2") {
-		if text := strings.Join(fields, " "); strings.Contains(text, "d.directory=") {
-			t.Errorf("listed %s, want a brief list", text)
-		}
 	}
 	if strings.Join(telegramFake.pins, ",") != "pin 111 1 quietly" || statusOf(t, app) != (statusMessage{Message: sent.messageID}) {
 		t.Fatalf("pins = %q, status %+v", telegramFake.pins, statusOf(t, app))
@@ -150,9 +146,9 @@ func TestStatusReplacesAndStops(t *testing.T) {
 		t.Fatalf("after status off: status %+v, pins %q", statusOf(t, app), telegramFake.pins)
 	}
 	// With no status message, the check asks rTorrent nothing.
-	before := len(rtorrentFake.called("d.multicall2"))
+	before := len(rtorrentFake.requestsContaining(""))
 	app.checkStatus(context.Background(), time.Now())
-	if len(rtorrentFake.called("d.multicall2")) != before {
+	if len(rtorrentFake.requestsContaining("")) != before {
 		t.Fatal("checked rTorrent with no status message")
 	}
 	for text, want := range map[string]string{"status off": "status: this chat has no status message", "status now": "status: use status, or status off"} {

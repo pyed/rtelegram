@@ -21,9 +21,10 @@ type stateData struct {
 	Sorts   map[int64]rtapi.Sorting `json:"sorts,omitempty"`
 	// Notify holds each chat's event subscriptions.
 	Notify map[int64]notifySettings `json:"notify,omitempty"`
-	// CompletedWatermark is the newest finish time already announced, and
-	// CompletedAt the torrents announced at exactly that second. Zero means
-	// the watcher has not looked yet, so existing torrents are not announced.
+	// CompletedWatermark is a finish time by which all that finished was
+	// announced, and CompletedAt the torrents announced that finished then or
+	// later. Zero means the watcher has not looked yet, so existing torrents
+	// are not announced.
 	CompletedWatermark uint64   `json:"completedWatermark,omitempty"`
 	CompletedAt        []string `json:"completedAt,omitempty"`
 	// Quiet holds the quiet hours schedule, if any.

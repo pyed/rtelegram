@@ -104,8 +104,9 @@ func TestLeftoversFindsDataWithoutATorrent(t *testing.T) {
 func TestLeftoversSaysWhatItDoesNotKnow(t *testing.T) {
 	root, elsewhere := t.TempDir(), t.TempDir()
 	in := func(name string) string { return filepath.Join(root, filepath.FromSlash(name)) }
-	writeFiles(t, root, map[string]int{"tv/a/1": 1, "tv/b.mkv": 1, "tv/maybe a file of the torrent": 1, "left": 1, "x/x": 1})
+	writeFiles(t, root, map[string]int{"tv/a/1": 1, "tv/b.mkv": 1, "tv/maybe a file of the torrent": 1, "left": 1, "x/x": 1, "not opened yet.iso": 1})
 	torrents := rtapi.Torrents{
+		{Name: "not opened yet.iso", Hash: strings.Repeat("F", 40), State: rtapi.Stopped, Directory: root},
 		folderTorrent("A", in("tv")), fileTorrent("B", in("tv/b.mkv")), folderTorrent("C", in("x")),
 		fileTorrent("D", filepath.Join(elsewhere, "d.mkv")),
 		{Name: "magnet", Hash: strings.Repeat("E", 40), State: rtapi.Leeching},

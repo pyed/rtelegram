@@ -51,6 +51,9 @@ type fakeRtorrent struct {
 	reasons  map[string]string
 	requests []string
 	calls    []fakeCall
+	// listed counts the values lists were answered with, by getter: what
+	// writing them costs rTorrent.
+	listed map[string]int
 }
 
 type fakeCall struct {
@@ -60,7 +63,7 @@ type fakeCall struct {
 
 func newFakeRtorrent(t *testing.T, torrents ...*rtapi.Torrent) (*fakeRtorrent, *rtapi.Rtorrent) {
 	t.Helper()
-	fake := &fakeRtorrent{t: t, torrents: torrents, directory: "/downloads", totals: [2]uint64{3 << 30, 5 << 30}, pid: 1234}
+	fake := &fakeRtorrent{t: t, torrents: torrents, directory: "/downloads", totals: [2]uint64{3 << 30, 5 << 30}, pid: 1234, listed: make(map[string]int)}
 	client, err := rtapi.NewClient("http://rtorrent.test/RPC2")
 	if err != nil {
 		t.Fatal(err)
@@ -167,6 +170,21 @@ func (f *fakeRtorrent) called(methods ...string) [][]string {
 
 func (f *fakeRtorrent) countCalls(method string) int {
 	return len(f.called(method))
+}
+
+// lists returns the arguments of every call that listed torrents.
+func (f *fakeRtorrent) lists() [][]string {
+	return f.called("d.multicall2", "d.multicall.filtered")
+}
+
+// takeListed returns how many values lists were answered with since the last
+// call, by getter.
+func (f *fakeRtorrent) takeListed() map[string]int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	listed := f.listed
+	f.listed = make(map[string]int)
+	return listed
 }
 
 func (f *fakeRtorrent) loadCalls() [][]string {
@@ -284,16 +302,30 @@ func (f *fakeRtorrent) call(method string, args []string, body string) (string, 
 		return xmlrpcString("0.9.8"), false
 	case "system.library_version":
 		return xmlrpcString("0.13.8"), false
-	case "d.multicall2":
-		rows := make([]string, len(f.torrents))
-		for i, torrent := range f.torrents {
-			fields := make([]string, 0, len(args))
-			for _, field := range args[min(2, len(args)):] {
-				fields = append(fields, f.field(torrent, strings.TrimSuffix(field, "=")))
+	case "d.multicall2", "d.multicall.filtered":
+		if len(args) < 3 || args[1] != "main" {
+			f.t.Errorf("%s of %q, not of every torrent", method, args)
+			return xmlrpcFault(-503, "bad call"), true
+		}
+		condition, getters := "", args[2:]
+		if method == "d.multicall.filtered" {
+			condition, getters = getters[0], getters[1:]
+		}
+		var rows []string
+		for _, torrent := range f.torrents {
+			if condition != "" && !f.holds(torrent, condition) {
+				continue
 			}
-			rows[i] = xmlrpcArray(fields...)
+			fields := make([]string, len(getters))
+			for i, getter := range getters {
+				fields[i] = f.field(torrent, strings.TrimSuffix(getter, "="))
+				f.listed[getter]++
+			}
+			rows = append(rows, xmlrpcArray(fields...))
 		}
 		return xmlrpcArray(rows...), false
+	case "view.size":
+		return xmlrpcInt(int64(len(f.torrents))), false
 	case "load.start", "load.start_verbose", "load.normal", "load.verbose",
 		"load.raw", "load.raw_start", "load.raw_verbose", "load.raw_start_verbose":
 		if f.load != nil {
@@ -372,7 +404,7 @@ func (f *fakeRtorrent) call(method string, args []string, body string) (string, 
 	switch method {
 	case "t.url":
 		if torrent.Tracker == nil {
-			return xmlrpcFault(-501, "Could not find tracker."), true
+			return xmlrpcFault(-501, "Invalid index."), true
 		}
 		return xmlrpcString(torrent.Tracker.String()), false
 	case "d.start", "d.stop", "d.check_hash", "d.tracker_announce":
@@ -415,91 +447,191 @@ func (f *fakeRtorrent) call(method string, args []string, body string) (string, 
 	return f.field(torrent, method), false
 }
 
-// field renders the d.* getter rtapi uses for each Torrent field. States are
-// rendered as the flags rtapi derives them from.
+// field renders what a d.* getter, or a multicall nested in a list, returns
+// for a torrent.
 func (f *fakeRtorrent) field(torrent *rtapi.Torrent, name string) string {
-	flag := func(on bool) string {
-		if on {
-			return xmlrpcInt(1)
+	switch name {
+	case "p.multicall=,p.is_incoming":
+		peers := make([]string, len(f.peers[torrent.Hash]))
+		for i, incoming := range f.peers[torrent.Hash] {
+			peers[i] = xmlrpcArray(xmlrpcValue(bit(incoming)))
 		}
-		return xmlrpcInt(0)
+		return xmlrpcArray(peers...)
+	case "t.multicall=,t.url":
+		if torrent.Tracker == nil {
+			return xmlrpcArray()
+		}
+		return xmlrpcArray(xmlrpcArray(xmlrpcString(torrent.Tracker.String())))
 	}
+	value, ok := f.value(torrent, name)
+	if !ok {
+		f.t.Errorf("unexpected torrent field %s", name)
+	}
+	return xmlrpcValue(value)
+}
+
+func bit(on bool) int64 {
+	if on {
+		return 1
+	}
+	return 0
+}
+
+// value is what a d.* getter returns for a torrent, an int64 or a string.
+// States are the flags rtapi derives them from.
+func (f *fakeRtorrent) value(torrent *rtapi.Torrent, name string) (value any, ok bool) {
 	state := torrent.State
 	switch name {
 	case "d.name":
-		return xmlrpcString(torrent.Name)
+		value = torrent.Name
 	case "d.hash":
-		return xmlrpcString(torrent.Hash)
+		value = torrent.Hash
 	case "d.down.rate":
-		return xmlrpcInt(int64(torrent.DownRate))
+		value = int64(torrent.DownRate)
 	case "d.up.rate":
-		return xmlrpcInt(int64(torrent.UpRate))
+		value = int64(torrent.UpRate)
 	case "d.size_bytes":
-		return xmlrpcInt(int64(torrent.Size))
+		value = int64(torrent.Size)
 	case "d.completed_bytes":
-		return xmlrpcInt(int64(torrent.Completed))
+		value = int64(torrent.Completed)
 	case "d.ratio":
-		return xmlrpcInt(int64(torrent.Ratio * 1000))
+		value = int64(torrent.Ratio * 1000)
 	case "d.up.total":
-		return xmlrpcInt(int64(torrent.UpTotal))
+		value = int64(torrent.UpTotal)
 	case "d.load_date":
-		return xmlrpcInt(int64(torrent.Age))
+		value = int64(torrent.Age)
 	case "d.message":
-		return xmlrpcString(torrent.Message)
+		value = torrent.Message
 	case "d.base_path":
-		return xmlrpcString(torrent.Path)
+		value = torrent.Path
 	case "d.is_active":
-		return flag(state == rtapi.Leeching || state == rtapi.Seeding || state == rtapi.Error)
+		value = bit(state == rtapi.Leeching || state == rtapi.Seeding || state == rtapi.Error)
 	case "d.connection_current":
-		if state == rtapi.Seeding {
-			return xmlrpcString("seed")
-		}
-		return xmlrpcString("leech")
+		value = map[bool]string{true: "seed", false: "leech"}[state == rtapi.Seeding]
 	case "d.complete":
-		return flag(state == rtapi.Seeding || state == rtapi.Complete)
+		value = bit(state == rtapi.Seeding || state == rtapi.Complete)
 	case "d.hashing":
-		return flag(state == rtapi.Hashing)
+		value = bit(state == rtapi.Hashing)
 	case "d.custom1":
-		return xmlrpcString(torrent.Label)
+		value = torrent.Label
 	case "d.directory":
-		return xmlrpcString(torrent.Directory)
+		value = torrent.Directory
 	case "d.is_multi_file":
-		return flag(torrent.MultiFile)
+		value = bit(torrent.MultiFile)
 	case "d.timestamp.finished":
-		return xmlrpcInt(int64(torrent.Finished))
+		value = int64(torrent.Finished)
 	case "d.timestamp.started":
-		return xmlrpcInt(int64(torrent.Started))
+		value = int64(torrent.Started)
 	case "d.is_private":
-		return flag(torrent.Private)
+		value = bit(torrent.Private)
 	case "d.tracker_size":
-		return xmlrpcInt(int64(torrent.TrackerCount))
+		value = int64(torrent.TrackerCount)
 	case "d.down.total":
-		return xmlrpcInt(int64(f.downTotal[torrent.Hash]))
+		value = int64(f.downTotal[torrent.Hash])
 	case "d.chunk_size":
-		return xmlrpcInt(1)
+		value = int64(1)
 	case "d.wanted_chunks":
 		// With chunks of a byte, what is left: all that is missing, unless the
 		// torrent says that files are skipped.
 		switch {
 		case torrent.Partial || state == rtapi.Seeding || state == rtapi.Complete:
-			return xmlrpcInt(0)
+			value = int64(0)
 		case torrent.Left > 0:
-			return xmlrpcInt(int64(torrent.Left))
+			value = int64(torrent.Left)
+		default:
+			value = int64(max(torrent.Size-min(torrent.Completed, torrent.Size), 1))
 		}
-		return xmlrpcInt(int64(max(torrent.Size-min(torrent.Completed, torrent.Size), 1)))
 	case "d.peers_connected":
-		return xmlrpcInt(int64(torrent.Peers))
+		value = int64(max(torrent.Peers, len(f.peers[torrent.Hash])))
 	case "d.peers_complete":
-		return xmlrpcInt(int64(torrent.Seeds))
-	case "p.multicall=,p.is_incoming":
-		peers := make([]string, len(f.peers[torrent.Hash]))
-		for i, incoming := range f.peers[torrent.Hash] {
-			peers[i] = xmlrpcArray(flag(incoming))
-		}
-		return xmlrpcArray(peers...)
+		value = int64(torrent.Seeds)
+	default:
+		return "", false
 	}
-	f.t.Errorf("unexpected torrent field %s", name)
-	return xmlrpcString("")
+	return value, true
+}
+
+// holds evaluates a condition for a torrent as rTorrent does for
+// d.multicall.filtered: a command, which holds when it gives a number other
+// than 0, or any text.
+func (f *fakeRtorrent) holds(torrent *rtapi.Torrent, condition string) bool {
+	return truth(f.run(torrent, condition))
+}
+
+func truth(value any) bool {
+	if text, ok := value.(string); ok {
+		return text != ""
+	}
+	return value != int64(0)
+}
+
+// run evaluates a command for a torrent: a getter, or one of the commands that
+// conditions are made of.
+func (f *fakeRtorrent) run(torrent *rtapi.Torrent, command string) any {
+	name, text, _ := strings.Cut(command, "=")
+	if value, ok := f.value(torrent, name); ok && text == "" {
+		return value
+	}
+	arguments := f.arguments(torrent, text)
+	evaluate := func(i int) any {
+		if text, ok := arguments[i].(string); ok {
+			return f.run(torrent, text)
+		}
+		return arguments[i]
+	}
+	switch {
+	case name == "and" || name == "or":
+		for i := range arguments {
+			if truth(evaluate(i)) == (name == "or") {
+				return bit(name == "or")
+			}
+		}
+		return bit(name == "and")
+	case name == "not" && len(arguments) == 1:
+		return bit(!truth(arguments[0])) // evaluated already if it began with $
+	case name == "greater" && len(arguments) == 2:
+		return bit(evaluate(0).(int64) > evaluate(1).(int64))
+	case name == "value" && len(arguments) == 1:
+		if number, err := strconv.ParseInt(arguments[0].(string), 10, 64); err == nil {
+			return number
+		}
+	}
+	f.t.Errorf("unexpected condition %q", command)
+	return int64(0)
+}
+
+// arguments splits what follows a command's = at commas, except in quotes and
+// after a backslash, as rTorrent does, and evaluates those that begin with $.
+func (f *fakeRtorrent) arguments(torrent *rtapi.Torrent, text string) []any {
+	if inner, ok := strings.CutPrefix(text, "{"); ok {
+		text = strings.TrimSuffix(inner, "}")
+	}
+	var arguments []any
+	var argument strings.Builder
+	flush := func() {
+		if command, ok := strings.CutPrefix(argument.String(), "$"); ok {
+			arguments = append(arguments, f.run(torrent, command))
+		} else {
+			arguments = append(arguments, argument.String())
+		}
+		argument.Reset()
+	}
+	quoted := false
+	for i := 0; i < len(text); i++ {
+		switch c := text[i]; {
+		case c == '\\' && quoted && i+1 < len(text):
+			i++
+			argument.WriteByte(text[i])
+		case c == '"':
+			quoted = !quoted
+		case c == ',' && !quoted:
+			flush()
+		default:
+			argument.WriteByte(c)
+		}
+	}
+	flush()
+	return arguments
 }
 
 func readSCGIBody(r io.Reader) (string, error) {
@@ -559,3 +691,11 @@ func xmlrpcString(text string) string {
 }
 
 func xmlrpcInt(n int64) string { return fmt.Sprintf("<i8>%d</i8>", n) }
+
+// xmlrpcValue renders an int64 or a string.
+func xmlrpcValue(value any) string {
+	if text, ok := value.(string); ok {
+		return xmlrpcString(text)
+	}
+	return xmlrpcInt(value.(int64))
+}

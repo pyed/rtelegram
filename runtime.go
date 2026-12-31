@@ -477,15 +477,12 @@ func (a *application) getVersion(ctx context.Context, chatID int64) {
 	a.send(ctx, chatID, fmt.Sprintf("rTorrent/libtorrent: %s\nrtelegram: %s", rtorrentVersion, version))
 }
 
-// torrents lists every torrent in chatID's sort order, without trackers:
-// fetching them is a call per torrent, which large libraries feel. Unless
-// full is set the list is brief, without labels, paths, and when torrents
-// were added, which are a third of it.
-func (a *application) torrents(ctx context.Context, chatID int64, full bool) (rtapi.Torrents, error) {
+// torrents lists the torrents that options choose, in chatID's sort order.
+func (a *application) torrents(ctx context.Context, chatID int64, options rtapi.ListOptions) (rtapi.Torrents, error) {
 	var sorting rtapi.Sorting
 	a.state.read(func(data *stateData) { sorting = addedSorting(data.Sorts[chatID]) })
-	full = full || sorting == rtapi.ByAdded || sorting == rtapi.ByAddedRev
-	torrents, err := a.rtorrent.ListContext(ctx, rtapi.ListOptions{Brief: !full})
+	options.Fields |= sortFields(sorting)
+	torrents, err := a.rtorrent.ListContext(ctx, options)
 	if err != nil {
 		return nil, err
 	}

@@ -202,17 +202,23 @@ func (r torrentRule) targets(filter *filter, torrents rtapi.Torrents, now time.T
 	})
 }
 
-// ruleTorrents lists the torrents with what filters and the rules' actions
-// need.
+// ruleTorrents lists the torrents with what the rules' filters and actions
+// read, and what they are told with.
 func (a *application) ruleTorrents(ctx context.Context, rules []torrentRule) (rtapi.Torrents, error) {
-	full, trackers := false, false
+	options := rtapi.ListOptions{Fields: rtapi.FieldName | rtapi.FieldState}
 	for _, rule := range rules {
-		full = full || rule.Action == bulkLabel
+		switch rule.Action {
+		case bulkLabel:
+			options.Fields |= rtapi.FieldLabel
+		case bulkDelData:
+			options.Fields |= rtapi.FieldSize
+		}
 		if filter, err := rule.parseFilter(); err == nil {
-			full, trackers = full || filter.full, trackers || filter.trackers
+			options.Fields |= filter.fields
+			options.Trackers = options.Trackers || filter.trackers
 		}
 	}
-	return a.rtorrent.ListContext(ctx, rtapi.ListOptions{Brief: !full, Trackers: trackers})
+	return a.rtorrent.ListContext(ctx, options)
 }
 
 // watchRules checks the rules every rulesInterval until ctx ends.

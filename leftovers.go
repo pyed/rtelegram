@@ -76,7 +76,7 @@ func (a *application) leftovers(ctx context.Context, chatID int64) {
 // rootPath, that no torrent uses.
 func (a *application) findLeftovers(ctx context.Context, rootPath string) (leftovers, error) {
 	var left leftovers
-	torrents, err := a.rtorrent.ListContext(ctx, rtapi.ListOptions{})
+	torrents, err := a.rtorrent.ListContext(ctx, rtapi.ListOptions{Fields: dataPathFields})
 	if err != nil {
 		return left, err
 	}
@@ -126,7 +126,7 @@ func (a *application) findLeftovers(ctx context.Context, rootPath string) (lefto
 
 	// Torrents that came in the meantime may use some of it.
 	if len(left.found) > 0 {
-		if torrents, err = a.rtorrent.ListContext(ctx, rtapi.ListOptions{}); err != nil {
+		if torrents, err = a.rtorrent.ListContext(ctx, rtapi.ListOptions{Fields: dataPathFields}); err != nil {
 			return left, err
 		}
 		data = a.locate(torrents)

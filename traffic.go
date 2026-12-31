@@ -6,7 +6,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
-	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -19,9 +18,9 @@ const (
 	// trafficSaveInterval is how often the traffic count is saved between
 	// digests; a restart of rtelegram loses at most this much counting.
 	trafficSaveInterval = 10 * time.Minute
-	// trafficInterval is how often traffic is counted when no digest wants
-	// it counted each minute, and no recent list has it at hand.
-	trafficInterval = 10 * time.Minute
+	// trafficInterval is how often traffic is counted. Digests and /traffic
+	// count it once more, so that they are up to date.
+	trafficInterval = 5 * time.Minute
 	// maxTrafficDays is how many days the bot remembers the traffic of, and
 	// maxTrafficMonths how many months /traffic adds up.
 	maxTrafficDays   = 400
@@ -43,6 +42,10 @@ type traffic struct {
 	SeenUp   uint64 `json:"seenUp"`
 	SeenDown uint64 `json:"seenDown"`
 	Seen     string `json:"seen,omitempty"`
+	// Newest is when the torrent started last was started, by any look: one
+	// started since is new, and all it transferred counts. Zero is before the
+	// first look, or a count from before rtelegram 3.3.
+	Newest uint64 `json:"newest,omitempty"`
 	// Since is when counting began, in Unix seconds.
 	Since int64 `json:"since"`
 }
@@ -80,17 +83,11 @@ func (a *application) countTraffic(ctx context.Context, now time.Time) (traffic,
 	// One look at a time, so that each is newer than the one before it.
 	a.trafficMu.Lock()
 	defer a.trafficMu.Unlock()
-	transfers, err := a.lookAtTransfers(ctx)
+	transfers, err := a.rtorrent.TransfersContext(ctx)
 	if err != nil {
 		return traffic{}, err
 	}
-	looked := make(map[string]rtapi.Transfer, len(transfers))
-	var up, down uint64
-	for _, transfer := range transfers {
-		looked[strings.ToUpper(transfer.Hash)] = transfer
-		up, down = up+transfer.Up, down+transfer.Down
-	}
-	seen := fingerprint(slices.Collect(maps.Keys(looked)))
+	latest := uint64(max(now.Add(clockSlack).Unix(), 0))
 
 	var counted traffic
 	a.state.change(func(data *stateData) {
@@ -99,29 +96,45 @@ func (a *application) countTraffic(ctx context.Context, now time.Time) (traffic,
 		}
 		count := data.Traffic
 		before := *count
-		switch {
-		case a.transfers != nil:
-			// A torrent's totals count from the second look at it, so that
-			// neither a new torrent nor one that rTorrent is still loading
-			// after a restart brings in all it ever transferred.
-			for hash, transfer := range looked {
-				if before, ok := a.transfers[hash]; ok {
-					count.Up += growth(before.Up, transfer.Up)
-					count.Down += growth(before.Down, transfer.Down)
+		looked := make(map[string]rtapi.Transfer, len(transfers))
+		var all, old seenTorrents
+		for _, transfer := range transfers {
+			looked[transfer.Hash] = transfer
+			all.add(transfer)
+			last, known := a.transfers[transfer.Hash]
+			// Of a torrent started since the last look, all counts. Another
+			// that was not there then is one rTorrent had not loaded yet, as
+			// after a restart, whose totals say what it ever transferred.
+			if transfer.Started > before.Newest && before.Newest > 0 {
+				if transfer.Up < last.Up || transfer.Down < last.Down {
+					last = rtapi.Transfer{} // it was removed, and added again
 				}
+				known = true
+			} else {
+				old.add(transfer)
 			}
-		case count.Seen == seen:
-			// rtelegram restarted, and rTorrent has the same torrents as at
-			// the last look, so what they transferred meanwhile counts.
-			count.Up += growth(count.SeenUp, up)
-			count.Down += growth(count.SeenDown, down)
+			if known {
+				count.Up += growth(last.Up, transfer.Up)
+				count.Down += growth(last.Down, transfer.Down)
+			}
+			if transfer.Started <= latest {
+				count.Newest = max(count.Newest, transfer.Started)
+			}
 		}
-		count.SeenUp, count.SeenDown, count.Seen = up, down, seen
+		if a.transfers == nil && before.Seen == old.fingerprint() {
+			// rtelegram restarted, and rTorrent has the torrents it had at the
+			// last look, so what they transferred meanwhile counts.
+			count.Up += growth(before.SeenUp, old.up)
+			count.Down += growth(before.SeenDown, old.down)
+		}
+		count.SeenUp, count.SeenDown, count.Seen = all.up, all.down, all.fingerprint()
+		count.Newest = max(count.Newest, 1)
 		data.Days = addTraffic(data.Days, now.Format(time.DateOnly), count.Up-before.Up, count.Down-before.Down)
 		counted = *count
 		a.trafficUnsaved = a.trafficUnsaved || counted != before
+		a.transfers = looked
 	})
-	a.transfers, a.trafficCounted = looked, now
+	a.trafficCounted = now
 	// Saving when nothing changed would only keep a NAS's disks awake.
 	if a.trafficUnsaved && now.Sub(a.trafficSaved).Abs() >= trafficSaveInterval {
 		if err := a.state.update(func(*stateData) {}); err != nil {
@@ -133,40 +146,30 @@ func (a *application) countTraffic(ctx context.Context, now time.Time) (traffic,
 	return counted, nil
 }
 
-// lookAtTransfers returns each torrent's totals: those of the watcher's list
-// when it is recent, which rTorrent has written already, or else asks for
-// them. A list from before the last look is no use: going back to its totals
-// would count what came between the two again.
-func (a *application) lookAtTransfers(ctx context.Context) ([]rtapi.Transfer, error) {
-	if list, ok := a.recentList(); ok && list.at.After(a.transfersAt) {
-		transfers := make([]rtapi.Transfer, len(list.torrents))
-		for i, torrent := range list.torrents {
-			transfers[i] = rtapi.Transfer{Hash: torrent.Hash, Up: torrent.UpTotal, Down: torrent.DownTotal}
-		}
-		a.transfersAt = list.at
-		return transfers, nil
-	}
-	transfers, err := a.rtorrent.TransfersContext(ctx)
-	a.transfersAt = time.Now()
-	return transfers, err
-}
-
-// trafficDue reports whether traffic is to be counted now for its history
-// alone: whenever the watcher has a new list to count it from, and otherwise
-// every trafficInterval.
+// trafficDue reports whether it is time to count traffic again.
 func (a *application) trafficDue(now time.Time) bool {
 	a.trafficMu.Lock()
 	defer a.trafficMu.Unlock()
-	if list, ok := a.recentList(); ok && list.at.After(a.transfersAt) {
-		return true
-	}
 	return now.Sub(a.trafficCounted).Abs() >= trafficInterval
 }
 
-// fingerprint names a set of hashes in a few characters.
-func fingerprint(hashes []string) string {
-	slices.Sort(hashes)
-	sum := sha256.Sum256([]byte(strings.Join(hashes, ",")))
+// seenTorrents adds up torrents' totals, and notes which torrents they are.
+type seenTorrents struct {
+	up, down uint64
+	hashes   []string
+}
+
+func (s *seenTorrents) add(transfer rtapi.Transfer) {
+	if transfer == (rtapi.Transfer{Hash: transfer.Hash}) {
+		return // never started, so it counts as new once it is
+	}
+	s.up, s.down, s.hashes = s.up+transfer.Up, s.down+transfer.Down, append(s.hashes, transfer.Hash)
+}
+
+// fingerprint names the set of torrents in a few characters.
+func (s *seenTorrents) fingerprint() string {
+	slices.Sort(s.hashes)
+	sum := sha256.Sum256([]byte(strings.Join(s.hashes, ",")))
 	return hex.EncodeToString(sum[:16])
 }
 

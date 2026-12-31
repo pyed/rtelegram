@@ -1,8 +1,11 @@
 package main
 
 import (
+	"context"
+	"fmt"
 	"math"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -43,6 +46,8 @@ func shortNames(torrents rtapi.Torrents) string {
 }
 
 func TestFiltersChooseTorrents(t *testing.T) {
+	app, _, _ := buttonApp(t, libraryToFilter())
+	app.now = func() time.Time { return filterNow }
 	for query, want := range map[string]string{
 		// Words of the name, whatever their case, all of which must be there.
 		"bunny":             "Big.Bunny",
@@ -125,6 +130,108 @@ func TestFiltersChooseTorrents(t *testing.T) {
 		if got := shortNames(filter.apply(libraryToFilter(), filterNow)); got != want {
 			t.Errorf("%s chose %q, want %q", query, got, want)
 		}
+		// So it does of torrents listed with no more than it asks for, and so
+		// does a search.
+		options := rtapi.ListOptions{Trackers: filter.trackers, Fields: filter.fields}
+		if filter.where != nil {
+			options.Where = *filter.where
+		}
+		few, err := app.rtorrent.List(options)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, want := hashesOf(filter.apply(few, filterNow)), hashesOf(filter.apply(libraryToFilter(), filterNow)); !slices.Equal(got, want) {
+			t.Errorf("%s chose %q of torrents listed with what it asks for, want %q", query, got, want)
+		}
+		found, _, err := app.listTorrents(context.Background(), 111, listSpec{kind: "search", query: query}, 0)
+		if got := shortNames(found); err != nil || got != want {
+			t.Errorf("a search for %s found %q, %v, want %q", query, got, err, want)
+		}
+	}
+}
+
+// Of the terms that rTorrent can judge, one that every torrent chosen meets
+// is left to it.
+func TestFiltersHaveRTorrentChoose(t *testing.T) {
+	for query, want := range map[string]*rtapi.Condition{
+		"is:error":               &rtapi.HasMessage,
+		"is:downloading":         &rtapi.IsDownloading,
+		"is:checking":            &rtapi.IsChecking,
+		"is:active":              &rtapi.IsTransferring,
+		"is:stopped":             &rtapi.IsInactive,
+		"is:complete":            &rtapi.IsInactive,
+		"is:unregistered":        &rtapi.HasMessage,
+		"message:timeout":        &rtapi.HasMessage,
+		"is:stopped|complete":    &rtapi.IsInactive,
+		"is:error|unregistered":  &rtapi.HasMessage,
+		"bunny size>1G is:error": &rtapi.HasMessage,
+		"is:error is:active":     &rtapi.HasMessage,
+		// These hold for torrents that rTorrent would leave out.
+		"is:error|active":      nil,
+		"is:seeding|error":     nil,
+		"is:error|seeding":     nil,
+		"-is:error":            nil,
+		"-message:timeout":     nil,
+		"message:timeout|":     nil,
+		"is:seeding":           nil,
+		"is:finished":          nil,
+		"bunny label:x":        nil,
+		"bunny -is:error":      nil,
+		"-is:error is:active":  &rtapi.IsTransferring,
+		"sort:name limit:3":    nil,
+		"tracker:x is:active":  &rtapi.IsTransferring,
+		"ratio>1 is:checking":  &rtapi.IsChecking,
+		"is:private is:active": &rtapi.IsTransferring,
+	} {
+		filter, err := parseFilter(query)
+		if err != nil {
+			t.Errorf("%s: %v", query, err)
+			continue
+		}
+		if filter.where != want {
+			t.Errorf("%s leaves %+v to rTorrent, want %+v", query, filter.where, want)
+		}
+	}
+}
+
+// Lists ask rTorrent for all that they show, whichever way they ask.
+func TestListsAskForAllTheyShow(t *testing.T) {
+	app, telegramFake, _ := buttonApp(t, libraryToFilter())
+	app.now = func() time.Time { return filterNow }
+	all, err := app.rtorrent.List(rtapi.ListOptions{Trackers: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, kind := range listKinds {
+		spec := listSpec{kind: name, count: 3, query: map[string]string{"search": "size>1", "label": "movies", "tracker": "other.net"}[name]}
+		filter, err := kind.filter(spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		torrents, prefixes, err := app.listTorrents(context.Background(), 111, spec, 0)
+		if err != nil || len(torrents) == 0 {
+			t.Errorf("%s lists %d torrents, %v", name, len(torrents), err)
+			continue
+		}
+		got, gotButtons, _ := app.renderList(spec, torrents, prefixes, 0)
+		want, wantButtons, _ := app.renderList(spec, filter.apply(all, filterNow), hashPrefixes(all), 0)
+		if got != want || fmt.Sprint(gotButtons) != fmt.Sprint(wantButtons) {
+			t.Errorf("%s shows %q %v\nwant %q %v", name, got, gotButtons, want, wantButtons)
+		}
+	}
+
+	// Of a few torrents head and tail ask one by one, and of many in a list.
+	for sorting := range sortings {
+		lastSentText(t, telegramFake, app, "sort "+sorting)
+		for _, command := range []string{"head", "tail"} {
+			few, many := lastSentText(t, telegramFake, app, command+" 7"), lastSentText(t, telegramFake, app, command+" 100")
+			if few != many || strings.Count(few, "<") != len(all) {
+				t.Errorf("by %s, %s 7 = %q\n%s 100 = %q", sorting, command, few, command, many)
+			}
+		}
+	}
+	if got := lastSentText(t, telegramFake, app, "head 2"); !strings.HasPrefix(got, "<") || strings.Count(got, "<") != 2 {
+		t.Errorf("head 2 = %q", got)
 	}
 }
 

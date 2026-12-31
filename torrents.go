@@ -1,7 +1,6 @@
 package main
 
 import (
-	"cmp"
 	"errors"
 	"fmt"
 	"net/url"
@@ -159,6 +158,38 @@ func stateOf(torrent *rtapi.Torrent) string {
 	return torrent.State
 }
 
+// What the ways the bot shows torrents read of them. Lists ask rTorrent for
+// that alone: the longer it writes, the longer it keeps its peers waiting,
+// which thousands of torrents make felt.
+const (
+	// detailFields are what formatTorrent shows.
+	detailFields = rtapi.FieldName | rtapi.FieldState | rtapi.FieldSize | rtapi.FieldSpeed | rtapi.FieldTotals
+	// downloadFields are what formatDownload shows, and the name.
+	downloadFields = rtapi.FieldName | rtapi.FieldSize | rtapi.FieldSpeed
+	// errorFields are what errors are told with, and tell which of them mean
+	// that a tracker deleted the torrent.
+	errorFields = rtapi.FieldName | rtapi.FieldState | rtapi.FieldPrivate
+	// dataPathFields are what dataPath reads.
+	dataPathFields = rtapi.FieldName | rtapi.FieldPath
+)
+
+// sortFields are the parts of torrents that sorting them compares.
+func sortFields(sorting rtapi.Sorting) rtapi.Fields {
+	switch sorting {
+	case rtapi.ByName, rtapi.ByNameRev:
+		return rtapi.FieldName
+	case rtapi.ByDownRate, rtapi.ByDownRateRev, rtapi.ByUpRate, rtapi.ByUpRateRev:
+		return rtapi.FieldSpeed
+	case rtapi.BySize, rtapi.BySizeRev:
+		return rtapi.FieldSize
+	case rtapi.ByRatio, rtapi.ByRatioRev, rtapi.ByUpTotal, rtapi.ByUpTotalRev:
+		return rtapi.FieldTotals
+	case rtapi.ByAge, rtapi.ByAgeRev, rtapi.ByAdded, rtapi.ByAddedRev:
+		return rtapi.FieldAdded
+	}
+	return rtapi.FieldHash
+}
+
 func formatTorrent(torrent *rtapi.Torrent, reference string) string {
 	text := fmt.Sprintf("<%s> %s\n%s %s (%s) ↓ %s ↑ %s R: %.2f",
 		reference, torrent.Name, stateOf(torrent), formatBytes(torrent.Completed), torrent.Percent,
@@ -248,11 +279,6 @@ func torrentFolder(torrent *rtapi.Torrent) string {
 		folder = path.Dir(folder)
 	}
 	return folder
-}
-
-// newestFirst orders torrents by when they were added, the newest first.
-func newestFirst(x, y *rtapi.Torrent) int {
-	return cmp.Compare(y.Added(), x.Added())
 }
 
 func timeFromUnix(seconds uint64) string {

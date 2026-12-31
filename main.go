@@ -150,24 +150,17 @@ type application struct {
 	// outbox holds what the bot says on its own until it is sent.
 	outbox outbox
 
-	// lastList is the watcher's last list of torrents, which other checks go
-	// by (recentList); listMu guards it.
-	listMu   sync.Mutex
-	lastList torrentList
-
 	state     *state
 	screens   screenStore
 	ignoredMu sync.Mutex
 	// trafficCounted and trafficSaved are when traffic was last counted, and
-	// saved, trafficUnsaved whether it has grown since, transfers each
-	// torrent's totals at the last look, and transfersAt a time by which that
-	// look had them; trafficMu guards them.
+	// saved, trafficUnsaved whether it has grown since, and transfers each
+	// torrent's totals at the last look; trafficMu guards them.
 	trafficMu      sync.Mutex
 	trafficCounted time.Time
 	trafficSaved   time.Time
 	trafficUnsaved bool
 	transfers      map[string]rtapi.Transfer
-	transfersAt    time.Time
 	// uploadMu sends files one at a time, and bulkMu does bulk actions so,
 	// rules' included.
 	uploadMu sync.Mutex

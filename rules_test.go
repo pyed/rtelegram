@@ -254,6 +254,20 @@ func TestRulesActOnWhatComesToMatch(t *testing.T) {
 	}
 }
 
+// Whatever its filter asks for, a rule knows which torrents are as it would
+// have them, and which are being checked.
+func TestRulesKnowTheStateOfTorrents(t *testing.T) {
+	torrent := func(hash, state string) *rtapi.Torrent {
+		return &rtapi.Torrent{Name: hash, Hash: strings.Repeat(hash, 40), State: state, Size: 2 << 30, Completed: 2 << 30}
+	}
+	bench := newRuleBench(t, rtapi.Torrents{torrent("A", rtapi.Seeding), torrent("B", rtapi.Complete), torrent("C", rtapi.Hashing)},
+		torrentRule{Name: "large", Action: bulkStop, Filter: "size>1G"})
+	bench.check()
+	if stopped := bench.called("d.stop"); stopped != "A" {
+		t.Errorf("stopped %q", stopped)
+	}
+}
+
 // A rule removes a torrent only when two checks in a row find it, with
 // rTorrent running all the while.
 func TestRulesRemoveOnlyWhatMatchesTwice(t *testing.T) {
@@ -484,7 +498,7 @@ func TestPausedRulesDoNothing(t *testing.T) {
 	bench.rtorrent.set(func(f *fakeRtorrent) { f.calls = nil })
 	pause(true)
 	for range 3 {
-		if sent := bench.check(); len(sent) != 0 || bench.rtorrent.countCalls("d.stop")+bench.rtorrent.countCalls("d.erase")+bench.rtorrent.countCalls("d.multicall2") != 0 {
+		if sent := bench.check(); len(sent) != 0 || bench.rtorrent.countCalls("d.stop")+bench.rtorrent.countCalls("d.erase")+len(bench.rtorrent.lists()) != 0 {
 			t.Fatalf("paused rules acted: %q", sent)
 		}
 	}
@@ -671,8 +685,8 @@ func TestRuleCards(t *testing.T) {
 	}
 }
 
-// Checking rules costs rTorrent one list, brief unless a filter needs more,
-// and trackers only when one asks for them.
+// Checking rules costs rTorrent one list, of what their filters and actions
+// go by, and trackers only when one asks for them.
 func TestRulesShareOneList(t *testing.T) {
 	bench := newRuleBench(t, handlerTorrents(),
 		torrentRule{Name: "a", Action: bulkStop, Filter: "ratio>9"},
@@ -681,7 +695,7 @@ func TestRulesShareOneList(t *testing.T) {
 	costs := func() string {
 		bench.rtorrent.set(func(f *fakeRtorrent) { f.calls, f.requests = nil, nil })
 		bench.check()
-		return fmt.Sprintf("%d lists, %d with labels, %d trackers", bench.rtorrent.countCalls("d.multicall2"),
+		return fmt.Sprintf("%d lists, %d with labels, %d trackers", len(bench.rtorrent.lists()),
 			len(bench.rtorrent.requestsContaining("d.custom1=")), bench.rtorrent.countCalls("t.url"))
 	}
 	if got := costs(); got != "1 lists, 0 with labels, 0 trackers" {

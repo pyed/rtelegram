@@ -4,7 +4,10 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log"
 	"net/url"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -72,11 +75,11 @@ func TestCompletedTorrentsAreAnnouncedOnce(t *testing.T) {
 	}
 
 	rtorrentFake.set(func(f *fakeRtorrent) {
-		f.torrents[1].State, f.torrents[1].Completed, f.torrents[1].Finished = rtapi.Seeding, 2<<30, 2000
+		f.torrents[1].State, f.torrents[1].Completed, f.torrents[1].Finished, f.torrents[1].Ratio = rtapi.Seeding, 2<<30, 2000, 0.25
 	})
 	app.checkEvents(ctx, w, time.Now())
 	message := nextSent(t, telegramFake)
-	if message.text != "✅ Completed: new\n2.0 GiB, ratio 0.00" || !hasButton(message.buttons, "ℹ Details") {
+	if message.text != "✅ Completed: new\n2.0 GiB, ratio 0.25" || !hasButton(message.buttons, "ℹ Details") {
 		t.Fatalf("announcement = %q %v", message.text, buttonTexts(message.buttons))
 	}
 	// Details needs nothing remembered: it works after the bot restarts.
@@ -163,11 +166,47 @@ func TestStalledDownloadsAreAnnouncedOnce(t *testing.T) {
 		t.Fatalf("stall announcements = %q", sent)
 	}
 
+	// A tracker that fails now and then neither ends a stall nor hides it.
 	rtorrentFake.set(func(f *fakeRtorrent) { f.torrents[0].Completed = 200 })
 	app.checkEvents(ctx, w, start.Add(41*time.Minute))
+	rtorrentFake.set(func(f *fakeRtorrent) {
+		f.torrents[0].State, f.torrents[0].Message = rtapi.Error, "Tracker: [Timeout was reached]"
+	})
+	app.checkEvents(ctx, w, start.Add(50*time.Minute))
+	rtorrentFake.set(func(f *fakeRtorrent) { f.torrents[0].State, f.torrents[0].Message = rtapi.Leeching, "" })
+	app.checkEvents(ctx, w, start.Add(60*time.Minute))
 	app.checkEvents(ctx, w, start.Add(72*time.Minute))
-	if sent := drain(telegramFake); len(sent) != 1 || !strings.HasPrefix(sent[0], "🐢 Stalled: slow") {
+	if sent := drain(telegramFake); len(sent) != 1 || sent[0] != "🐢 Stalled: slow\nNo progress for 31m, at 20.0%" {
 		t.Fatalf("a new stall after progress = %q", sent)
+	}
+}
+
+// The first look after a chat turns a kind of event on is a first look: it
+// tells how things are, and nothing of what happened before.
+func TestEventsTurnedOnStartAfresh(t *testing.T) {
+	app, telegramFake, rtorrentFake := buttonApp(t, rtapi.Torrents{download("slow")})
+	app.stallAfter, app.lowDisk = 30*time.Minute, 5<<30
+	rtorrentFake.set(func(f *fakeRtorrent) { f.pid, f.freeSpace = 100, 1<<30 })
+	w := &watcher{}
+	at := func(minute int, events ...string) string {
+		t.Helper()
+		subscribe(t, app, 111, events...)
+		app.checkEvents(context.Background(), w, day(1, 10, 0).Add(time.Duration(minute)*time.Minute))
+		return strings.Join(drain(telegramFake), "|")
+	}
+	const lowDisk = "💾 Low disk space: 1.0 GiB free where rTorrent saves data."
+	if got := at(0, eventStalled, eventDisk, eventRtorrent); got != lowDisk {
+		t.Fatalf("at first = %q", got)
+	}
+	if got := at(10, eventErrors); got != "" {
+		t.Fatalf("with only errors on = %q", got)
+	}
+	rtorrentFake.set(func(f *fakeRtorrent) { f.pid = 200 })
+	if got := at(40, eventStalled, eventDisk, eventRtorrent); got != lowDisk {
+		t.Fatalf("with them on again = %q", got)
+	}
+	if got := at(75, eventStalled, eventDisk, eventRtorrent); got != "🐢 Stalled: slow\nNo progress for 35m, at 10.0%" {
+		t.Fatalf("later = %q", got)
 	}
 }
 
@@ -206,6 +245,20 @@ func TestLowDiskSpaceIsAnnouncedWithHysteresis(t *testing.T) {
 	app.checkEvents(ctx, seeding, time.Now()) // still low: not repeated
 	if sent := drain(telegramFake); len(sent) != 1 || !strings.Contains(sent[0], "1.0 GiB free") {
 		t.Fatalf("with only seeding torrents = %q", sent)
+	}
+
+	// A download that waits for peers still says where data goes, before what
+	// uploads from another disk.
+	rtorrentFake.set(func(f *fakeRtorrent) {
+		f.torrents = rtapi.Torrents{
+			{Name: "giving", Hash: strings.Repeat("B", 40), State: rtapi.Seeding, UpRate: 1 << 20},
+			{Name: "waiting", Hash: strings.Repeat("D", 40), State: rtapi.Leeching},
+		}
+		f.spaceOf = map[string]uint64{strings.Repeat("B", 40): 1 << 40, strings.Repeat("D", 40): 2 << 30}
+	})
+	app.checkEvents(ctx, &watcher{}, time.Now())
+	if sent := drain(telegramFake); len(sent) != 1 || !strings.Contains(sent[0], "2.0 GiB free") {
+		t.Fatalf("with a download on a full disk = %q", sent)
 	}
 
 	// Torrents rTorrent has not opened report no free space, which is not
@@ -390,15 +443,15 @@ func TestWatcherIdlesWithoutSubscribersAndStartsAfresh(t *testing.T) {
 	app.checkEvents(ctx, w, time.Now())
 
 	subscribe(t, app, 111) // every notification turned off
-	listed := len(rtorrentFake.called("d.multicall2"))
+	asked := len(rtorrentFake.requestsContaining(""))
 	rtorrentFake.set(func(f *fakeRtorrent) {
 		f.torrents = append(f.torrents, seeding("meanwhile", "B", 200),
 			&rtapi.Torrent{Name: "broken", Hash: strings.Repeat("C", 40), State: rtapi.Error, Message: "Tracker: [Timeout was reached]"})
 	})
 	app.checkEvents(ctx, w, time.Now())
 	app.checkEvents(ctx, w, time.Now())
-	if calls := len(rtorrentFake.called("d.multicall2")); calls != listed {
-		t.Fatalf("listed torrents %d times with nobody subscribed", calls-listed)
+	if now := len(rtorrentFake.requestsContaining("")); now != asked {
+		t.Fatalf("asked rTorrent %d times with nobody subscribed", now-asked)
 	}
 
 	subscribe(t, app, 111, eventCompleted, eventErrors)
@@ -643,9 +696,287 @@ func TestErrorHoldsEndWhenNobodyWantsErrors(t *testing.T) {
 	subscribe(t, app, 111, eventCompleted)
 	at(2)
 	subscribe(t, app, 111, eventErrors)
+	if sent := at(3); len(sent) != 0 {
+		t.Fatalf("an error from before they were on = %q", sent)
+	}
 	setError(1)
-	if sent := at(3); len(sent) != 1 || sent[0] != "⚠️ Error: second\nTracker: [Timeout was reached]" {
+	if sent := at(4); len(sent) != 1 || sent[0] != "⚠️ Error: second\nTracker: [Timeout was reached]" {
 		t.Fatalf("after turning errors off and on = %q", sent)
+	}
+}
+
+// completionApp is an app that announces completions in chat 111, and a
+// function that checks for them at a minute and returns what was announced.
+func completionApp(t *testing.T, torrents ...*rtapi.Torrent) (app *application, rtorrentFake *fakeRtorrent, w *watcher, at func(now time.Time) string) {
+	t.Helper()
+	app, telegramFake, rtorrentFake := buttonApp(t, torrents)
+	subscribe(t, app, 111, eventCompleted)
+	w = &watcher{}
+	return app, rtorrentFake, w, func(now time.Time) string {
+		app.checkEvents(context.Background(), w, now)
+		var names []string
+		for _, text := range drain(telegramFake) {
+			name, _, _ := strings.Cut(strings.TrimPrefix(text, "✅ Completed: "), "\n")
+			names = append(names, name)
+		}
+		return strings.Join(names, ", ")
+	}
+}
+
+// download is a torrent that downloads, and finish has it finish at a time by
+// rTorrent's clock.
+func download(name string) *rtapi.Torrent {
+	return &rtapi.Torrent{Name: name, Hash: hashOf(name), State: rtapi.Leeching, Size: 100, Completed: 10}
+}
+
+func finish(rtorrentFake *fakeRtorrent, name string, at time.Time) {
+	rtorrentFake.set(func(f *fakeRtorrent) {
+		for _, torrent := range f.torrents {
+			if torrent.Name == name {
+				torrent.State, torrent.Completed, torrent.Finished = rtapi.Seeding, torrent.Size, unix(at)
+			}
+		}
+	})
+}
+
+// A finish time from a clock that was wrong neither hides the completions
+// after it nor keeps the torrent's own from being announced, once.
+func TestCompletionsStampedByAWrongClock(t *testing.T) {
+	old := download("old")
+	app, rtorrentFake, w, at := completionApp(t, old, download("ahead"), download("next"), download("behind"), download("last"), download("stopped"))
+	finish(rtorrentFake, "old", day(1, 9, 0))
+	if got := at(day(1, 10, 0)); got != "" {
+		t.Fatalf("at first, announced %s", got)
+	}
+	finish(rtorrentFake, "ahead", day(20, 10, 0))
+	if got := at(day(1, 10, 1)); got != "ahead" {
+		t.Fatalf("one stamped ahead: announced %q", got)
+	}
+	finish(rtorrentFake, "next", day(1, 10, 1))
+	if got := at(day(1, 10, 2)); got != "next" {
+		t.Fatalf("the one after it: announced %q", got)
+	}
+	finish(rtorrentFake, "behind", time.Unix(77, 0))
+	rtorrentFake.set(func(f *fakeRtorrent) { f.torrents[5].State = rtapi.Stopped })
+	if got := at(day(1, 10, 3)); got != "behind" {
+		t.Fatalf("one stamped behind, and one stopped: announced %q", got)
+	}
+	asked := rtorrentFake.countCalls("d.name")
+	if got := at(day(1, 10, 4)); got != "" || rtorrentFake.countCalls("d.name") != asked {
+		t.Fatalf("with nothing new: announced %q, and asked about %d torrents", got, rtorrentFake.countCalls("d.name")-asked)
+	}
+
+	// The same goes for ones that finish while the bot is not there.
+	finish(rtorrentFake, "last", day(1, 10, 5))
+	rtorrentFake.set(func(f *fakeRtorrent) {
+		f.torrents = append(f.torrents, &rtapi.Torrent{Name: "came and went ahead", Hash: hashOf("came"), State: rtapi.Seeding, Finished: unix(day(21, 0, 0))})
+	})
+	*w = watcher{}
+	if got := at(day(1, 10, 6)); got != "last, came and went ahead" {
+		t.Fatalf("after a restart: announced %q", got)
+	}
+	for _, now := range []time.Time{day(1, 10, 7), day(20, 11, 0), day(22, 0, 0)} {
+		if got := at(now); got != "" {
+			t.Fatalf("at %s: announced %q again", now, got)
+		}
+	}
+	app.state.read(func(data *stateData) {
+		if data.CompletedWatermark != unix(day(21, 0, 0)) || len(data.CompletedAt) != 1 {
+			t.Errorf("in the end the watermark is %d, for %v", data.CompletedWatermark, data.CompletedAt)
+		}
+	})
+}
+
+// A watermark from a clock that was ahead, as earlier versions kept, is
+// replaced by what has finished by now.
+func TestAWatermarkAheadOfTheClockIsReplaced(t *testing.T) {
+	app, rtorrentFake, _, at := completionApp(t, download("missed"), download("old"), download("next"))
+	finish(rtorrentFake, "old", day(1, 9, 0))
+	finish(rtorrentFake, "missed", day(1, 9, 30))
+	app.state.change(func(data *stateData) {
+		data.CompletedWatermark, data.CompletedAt = unix(day(20, 0, 0)), []string{hashOf("gone")}
+	})
+	if got := at(day(1, 10, 0)); got != "" {
+		t.Fatalf("at first, announced %s", got)
+	}
+	// Neither of these is missed: one that was seen downloading, and one that
+	// came and finished between two looks.
+	finish(rtorrentFake, "next", day(1, 10, 1))
+	rtorrentFake.set(func(f *fakeRtorrent) { f.torrents = append(f.torrents, download("quick")) })
+	finish(rtorrentFake, "quick", day(1, 10, 2))
+	if got := at(day(1, 10, 2)); got != "next, quick" {
+		t.Fatalf("announced %q", got)
+	}
+}
+
+// A clock set back a little, as when a NAS asks for the time, is not one that
+// was wrong: what finished meanwhile is still announced.
+func TestCompletionsWhenTheClockIsSetBackALittle(t *testing.T) {
+	_, rtorrentFake, w, at := completionApp(t, download("old"), download("first"), download("offline"))
+	finish(rtorrentFake, "old", day(1, 9, 0))
+	at(day(1, 10, 0))
+	finish(rtorrentFake, "first", day(1, 10, 1))
+	if got := at(day(1, 10, 1)); got != "first" {
+		t.Fatalf("announced %q", got)
+	}
+	*w = watcher{} // rtelegram restarts
+	finish(rtorrentFake, "offline", day(1, 10, 2))
+	if got := at(day(1, 10, 0)); got != "offline" {
+		t.Fatalf("after the clock was set back: announced %q", got)
+	}
+}
+
+// This machine's clock can be the wrong one: a NAS without a battery starts in
+// 1970, until it has asked for the time. That neither repeats nor loses
+// anything.
+func TestCompletionsWhileThisMachinesClockIsBehind(t *testing.T) {
+	app, rtorrentFake, w, at := completionApp(t, download("old"), download("offline"), download("first"), download("second"))
+	finish(rtorrentFake, "old", day(1, 9, 0))
+	at(day(1, 10, 0))
+
+	*w = watcher{} // the NAS restarts, and rTorrent is first to know the time
+	finish(rtorrentFake, "offline", day(1, 11, 0))
+	boot := time.Unix(60, 0)
+	if got := at(boot); got != "offline" {
+		t.Fatalf("at first: announced %q", got)
+	}
+	finish(rtorrentFake, "first", day(1, 11, 30))
+	if got := at(boot.Add(time.Minute)); got != "first" {
+		t.Fatalf("then: announced %q", got)
+	}
+	if got := at(boot.Add(2 * time.Minute)); got != "" {
+		t.Fatalf("announced %q again", got)
+	}
+	finish(rtorrentFake, "second", day(1, 11, 45))
+	if got := at(day(1, 11, 46)); got != "second" {
+		t.Fatalf("once it knows the time: announced %q", got)
+	}
+	app.state.read(func(data *stateData) {
+		if data.CompletedWatermark != unix(day(1, 11, 45)) || !slices.Equal(data.CompletedAt, []string{hashOf("second")}) {
+			t.Errorf("then the watermark is %d, for %v", data.CompletedWatermark, data.CompletedAt)
+		}
+	})
+
+	// It can be so at the first look ever, too.
+	app, rtorrentFake, _, at = completionApp(t, download("old"), download("next"))
+	finish(rtorrentFake, "old", day(1, 9, 0))
+	if got := at(boot); got != "" {
+		t.Fatalf("at the first look ever: announced %q", got)
+	}
+	finish(rtorrentFake, "next", day(1, 9, 1))
+	if got := at(boot.Add(time.Minute)) + at(day(1, 10, 0)); got != "next" {
+		t.Fatalf("after it: announced %q", got)
+	}
+}
+
+// A torrent that finishes between the two lists of one check is announced
+// once, as is one that was checked, and downloaded some of it again.
+func TestCompletionsAtOddMoments(t *testing.T) {
+	_, rtorrentFake, _, at := completionApp(t, download("between"), download("again"), download("later"))
+	at(day(1, 10, 0))
+	lists := 0
+	rtorrentFake.set(func(f *fakeRtorrent) {
+		f.onCall = func(method string) {
+			if method == "d.multicall.filtered" {
+				if lists++; lists == 2 {
+					f.torrents[0].State, f.torrents[0].Finished = rtapi.Seeding, unix(day(1, 10, 1))
+				}
+			}
+		}
+	})
+	if got := at(day(1, 10, 1)) + "|" + at(day(1, 10, 2)); got != "between|" {
+		t.Fatalf("announced %q", got)
+	}
+	rtorrentFake.set(func(f *fakeRtorrent) { f.onCall = nil })
+
+	finish(rtorrentFake, "again", day(1, 10, 3))
+	if got := at(day(1, 10, 3)); got != "again" {
+		t.Fatalf("announced %q", got)
+	}
+	// One that is checked, and lacks something again, keeps the time it first
+	// finished, whether or not that is the last time one did.
+	refetch := func(minute int) {
+		t.Helper()
+		rtorrentFake.set(func(f *fakeRtorrent) { f.torrents[1].State, f.torrents[1].Completed = rtapi.Leeching, 50 })
+		quiet := at(day(1, 10, minute))
+		finish(rtorrentFake, "again", day(1, 10, 3))
+		if quiet += at(day(1, 10, minute+1)); quiet != "" {
+			t.Fatalf("announced %q again", quiet)
+		}
+	}
+	refetch(4)
+	finish(rtorrentFake, "later", day(1, 10, 6))
+	if got := at(day(1, 10, 6)); got != "later" {
+		t.Fatalf("announced %q", got)
+	}
+	refetch(7)
+}
+
+// What one look found is told even if the next one fails, as it is not found
+// again; the log says once why it fails.
+func TestAFailedLookKeepsWhatTheOthersFound(t *testing.T) {
+	app, rtorrentFake, _, at := completionApp(t, download("done"))
+	subscribe(t, app, 111, eventCompleted, eventErrors)
+	var logs strings.Builder
+	app.logger = log.New(&logs, "", 0)
+	at(day(1, 10, 0))
+	finish(rtorrentFake, "done", day(1, 10, 1))
+	fail := func(from int) {
+		lists := 0
+		rtorrentFake.set(func(f *fakeRtorrent) {
+			f.faults = nil
+			f.onCall = func(method string) {
+				if method == "d.multicall.filtered" {
+					if lists++; lists == from {
+						f.faults = map[string]bool{method: true, "d.multicall2": true} // the fake's lock is held
+					}
+				}
+			}
+		})
+	}
+	fail(3) // the downloads, the completions, and then the errors
+	if got := at(day(1, 10, 2)); got != "done" {
+		t.Fatalf("announced %q", got)
+	}
+	at(day(1, 10, 3))
+	if strings.Count(logs.String(), "[ERROR] watching rTorrent: ") != 1 {
+		t.Errorf("logged %q", logs.String())
+	}
+	fail(0)
+	at(day(1, 10, 4))
+	fail(1)
+	if got := at(day(1, 10, 5)); got != "" || strings.Count(logs.String(), "[ERROR] watching rTorrent: ") != 2 {
+		t.Errorf("failing again: announced %q, logged %q", got, logs.String())
+	}
+}
+
+// The state is saved when a completion is announced, not at every check, which
+// would keep a NAS's disks awake.
+func TestCompletionsAreSavedOnlyWhenTheyChange(t *testing.T) {
+	app, rtorrentFake, _, at := completionApp(t, download("a"), download("b"), download("ahead"))
+	path := filepath.Join(t.TempDir(), "state.json")
+	app.state.path = path
+	saved := func(now time.Time) bool {
+		t.Helper()
+		os.Remove(path)
+		at(now)
+		return exists(t, path)
+	}
+	finish(rtorrentFake, "a", day(1, 9, 0))
+	finish(rtorrentFake, "ahead", day(9, 0, 0))
+	if !saved(day(1, 10, 0)) {
+		t.Error("the first look was not saved")
+	}
+	if saved(day(1, 10, 1)) || saved(day(1, 11, 0)) {
+		t.Error("looks that found nothing were saved")
+	}
+	finish(rtorrentFake, "b", day(1, 11, 0))
+	if !saved(day(1, 11, 1)) || saved(day(1, 11, 2)) {
+		t.Error("a completion was not saved once")
+	}
+	subscribe(t, app, 111, eventErrors)
+	if !saved(day(1, 11, 3)) || saved(day(1, 11, 4)) {
+		t.Error("that nobody wants completions was not saved once")
 	}
 }
 
@@ -681,8 +1012,8 @@ func TestRTorrentOutagesAndRestartsAreAnnounced(t *testing.T) {
 		t.Fatalf("after a minute = %q", sent)
 	}
 	// While rTorrent is down, the watcher asks it nothing more.
-	lists := len(rtorrentFake.called("d.multicall2"))
-	if sent := at(180); len(sent) != 0 || len(rtorrentFake.called("d.multicall2")) != lists {
+	lists := len(rtorrentFake.lists())
+	if sent := at(180); len(sent) != 0 || len(rtorrentFake.lists()) != lists {
 		t.Fatalf("still down = %q", sent)
 	}
 	answering(true)

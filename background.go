@@ -12,7 +12,6 @@ import (
 	"time"
 
 	telegram "github.com/go-telegram/bot"
-	"github.com/pyed/rtapi"
 )
 
 // launch runs fn in the background; shutdown waits for it.
@@ -70,43 +69,6 @@ func waitFor(ctx context.Context, duration time.Duration) bool {
 	case <-timer.C:
 		return true
 	}
-}
-
-// maxListAge is how old the watcher's list may be for other checks to go by
-// it: a little over the default time between its checks.
-const maxListAge = 40 * time.Second
-
-// A torrentList is a brief list of every torrent, and when it was asked for.
-type torrentList struct {
-	torrents rtapi.Torrents
-	at       time.Time
-}
-
-// relist asks rTorrent for a brief list of every torrent, for the watcher,
-// and keeps it for the other checks that come round (recentList), which so
-// ask for none of their own: writing a list of thousands keeps rTorrent from
-// its peers for a while.
-func (a *application) relist(ctx context.Context) (rtapi.Torrents, error) {
-	at := time.Now()
-	torrents, err := a.rtorrent.ListContext(ctx, rtapi.ListOptions{Brief: true})
-	if err != nil {
-		return nil, err
-	}
-	a.listMu.Lock()
-	defer a.listMu.Unlock()
-	a.lastList = torrentList{torrents, at}
-	return torrents, nil
-}
-
-// recentList returns the watcher's last list, if it is at most maxListAge
-// old. Others read it too, so what it holds must not be changed.
-func (a *application) recentList() (torrentList, bool) {
-	a.listMu.Lock()
-	defer a.listMu.Unlock()
-	if a.lastList.at.IsZero() || time.Since(a.lastList.at) > maxListAge {
-		return torrentList{}, false
-	}
-	return a.lastList, true
 }
 
 const (

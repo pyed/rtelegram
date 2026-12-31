@@ -121,24 +121,45 @@ func TestDigestTrafficAsTorrentsComeAndGo(t *testing.T) {
 }
 
 // After rtelegram restarts, what the torrents transferred while it was away
-// counts if rTorrent still has the same torrents; otherwise counting starts
-// over from the first look.
+// counts if rTorrent still has them all, as does all that a new torrent
+// transferred. Otherwise counting starts over from the first look.
 func TestDigestTrafficAcrossAnRtelegramRestart(t *testing.T) {
+	started := func(at time.Time) func(*fakeRtorrent) {
+		return func(f *fakeRtorrent) {
+			torrent := &rtapi.Torrent{Name: "another", Hash: strings.Repeat("F", 40), State: rtapi.Seeding, UpTotal: 5 << 30}
+			if !at.IsZero() {
+				torrent.Started = unix(at)
+			}
+			f.torrents, f.downTotal[torrent.Hash] = append(f.torrents, torrent), 7<<30
+		}
+	}
 	for _, test := range []struct {
-		name        string
-		change      func(*fakeRtorrent)
-		up, down    string
-		description string
+		name     string
+		change   func(*fakeRtorrent)
+		up, down string
 	}{
-		{"same torrents", func(*fakeRtorrent) {}, "2.0 GiB", "3.0 GiB", "counted while away"},
-		{"a torrent added", func(f *fakeRtorrent) {
-			f.torrents = append(f.torrents, &rtapi.Torrent{Name: "new", Hash: strings.Repeat("F", 40), State: rtapi.Seeding})
-		}, "0 B", "0 B", "not counted while away"},
+		{"same torrents", func(*fakeRtorrent) {}, "2.0 GiB", "3.0 GiB"},
+		{"one added, and not started", func(f *fakeRtorrent) {
+			f.torrents = append(f.torrents, &rtapi.Torrent{Name: "new", Hash: strings.Repeat("F", 40), State: rtapi.Stopped})
+		}, "2.0 GiB", "3.0 GiB"},
+		{"one added", started(day(1, 11, 0)), "7.0 GiB", "10.0 GiB"},
+		{"an older one", started(day(1, 9, 0)), "0 B", "0 B"},
+		{"one that says nothing about when", started(time.Time{}), "0 B", "0 B"},
+		{"one gone", func(f *fakeRtorrent) { f.torrents = f.torrents[:2] }, "0 B", "0 B"},
+		{"one gone, and one added", func(f *fakeRtorrent) {
+			f.torrents = f.torrents[:2]
+			started(day(1, 11, 0))(f)
+		}, "5.0 GiB", "7.0 GiB"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			app, telegramFake, rtorrentFake := buttonApp(t, seedingTorrents(3))
 			ctx := context.Background()
 			app.now = func() time.Time { return day(1, 10, 0) }
+			rtorrentFake.set(func(f *fakeRtorrent) {
+				for i, torrent := range f.torrents {
+					torrent.Started = unix(day(1, 7+i, 0))
+				}
+			})
 			transferred(rtorrentFake, 0, 1<<30, 1<<30)
 			lastSentText(t, telegramFake, app, "digest 08:00")
 
@@ -148,7 +169,7 @@ func TestDigestTrafficAcrossAnRtelegramRestart(t *testing.T) {
 			app.checkDigest(ctx, day(2, 8, 0))
 			want := "\nUploaded: " + test.up + "\nDownloaded: " + test.down + "\n"
 			if sent := drain(telegramFake); len(sent) != 1 || !strings.Contains(sent[0], want) {
-				t.Fatalf("%s: digest = %q, want %q", test.description, sent, want)
+				t.Fatalf("digest = %q, want %q", sent, want)
 			}
 		})
 	}
@@ -198,11 +219,17 @@ func TestDigestAddedSurvivesAnRTorrentRestart(t *testing.T) {
 }
 
 func TestFingerprintIgnoresOrder(t *testing.T) {
-	a, b, c := strings.Repeat("A", 40), strings.Repeat("B", 40), strings.Repeat("C", 40)
-	if fingerprint([]string{a, b, c}) != fingerprint([]string{c, a, b}) {
+	fingerprint := func(names ...string) string {
+		var seen seenTorrents
+		for _, name := range names {
+			seen.add(rtapi.Transfer{Hash: hashOf(name), Up: 1})
+		}
+		return seen.fingerprint()
+	}
+	if fingerprint("a", "b", "c") != fingerprint("c", "a", "b") {
 		t.Fatal("the same hashes in another order have another fingerprint")
 	}
-	if fingerprint([]string{a, b}) == fingerprint([]string{a, c}) {
+	if fingerprint("a", "b") == fingerprint("a", "c") {
 		t.Fatal("different hashes have the same fingerprint")
 	}
 }

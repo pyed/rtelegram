@@ -52,6 +52,90 @@ func TestTrafficShowsEachDay(t *testing.T) {
 	}
 }
 
+// All that a new torrent transfers counts, also what it did before the first
+// look at it, which on a fast line can be all of it. One that rTorrent loads
+// late after a restart is not new, and brings in nothing of what it did
+// before.
+func TestTrafficCountsNewTorrentsFromTheStart(t *testing.T) {
+	app, _, rtorrentFake := buttonApp(t, nil)
+	add := func(name string, started time.Time, up, down uint64) *rtapi.Torrent {
+		torrent := &rtapi.Torrent{Name: name, Hash: hashOf(name), State: rtapi.Leeching, Started: unix(started), UpTotal: up}
+		rtorrentFake.set(func(f *fakeRtorrent) {
+			if f.downTotal == nil {
+				f.downTotal = make(map[string]uint64)
+			}
+			f.torrents, f.downTotal[torrent.Hash] = append(f.torrents, torrent), down
+		})
+		return torrent
+	}
+	remove := func(gone *rtapi.Torrent) {
+		rtorrentFake.set(func(f *fakeRtorrent) {
+			f.torrents = filterTorrents(f.torrents, func(torrent *rtapi.Torrent) bool { return torrent != gone })
+		})
+	}
+	var up, down uint64
+	look := func(what string, minute int, moreUp, moreDown uint64) {
+		t.Helper()
+		counted, err := app.countTraffic(context.Background(), day(1, 10, minute))
+		if err != nil {
+			t.Fatal(err)
+		}
+		up, down = up+moreUp, down+moreDown
+		if counted.Up != up || counted.Down != down {
+			t.Fatalf("%s: counted ↑ %d ↓ %d, want ↑ %d ↓ %d", what, counted.Up, counted.Down, up, down)
+		}
+	}
+	look("an empty library", 0, 0, 0)
+	first := add("first", day(1, 10, 2), 1, 100)
+	look("the first torrent ever", 5, 1, 100)
+	look("nothing new", 10, 0, 0)
+	add("second", day(1, 10, 12), 20, 3000)
+	rtorrentFake.set(func(f *fakeRtorrent) { first.UpTotal = 5 })
+	look("another", 15, 24, 3000)
+	add("loaded late", day(1, 9, 0), 1<<40, 1<<40)
+	look("one that rTorrent loads late", 20, 0, 0)
+
+	// Added again under the same hash, one starts from nothing.
+	remove(first)
+	add("first", day(1, 10, 21), 2, 50)
+	look("one added again", 25, 2, 50)
+	// One that was there and never started has transferred nothing by then.
+	waiting := add("waiting", time.Unix(0, 0), 0, 0)
+	look("one not started", 30, 0, 0)
+	rtorrentFake.set(func(f *fakeRtorrent) {
+		waiting.Started, waiting.UpTotal, f.downTotal[waiting.Hash] = unix(day(1, 10, 31)), 7, 70
+	})
+	look("one started since", 35, 7, 70)
+
+	// A torrent stamped by a clock far ahead does not make the next ones old.
+	add("stamped ahead", day(20, 10, 0), 3, 30)
+	look("one from a clock ahead", 40, 3, 30)
+	add("third", day(1, 10, 41), 4, 40)
+	look("the next one", 45, 4, 40)
+}
+
+// What a library transferred before the first look at it does not count, in
+// whichever order rTorrent lists it, and neither does it once rtelegram
+// restarts.
+func TestTrafficLeavesOutWhatCameBefore(t *testing.T) {
+	app, _, rtorrentFake := buttonApp(t, rtapi.Torrents{
+		{Name: "newer", Hash: hashOf("newer"), State: rtapi.Seeding, Started: unix(day(1, 9, 0)), UpTotal: 5 << 30},
+		{Name: "older", Hash: hashOf("older"), State: rtapi.Seeding, Started: unix(day(1, 8, 0)), UpTotal: 7 << 30},
+	})
+	for _, look := range []string{"the first look", "the next look", "the first look after a restart"} {
+		if look == "the first look after a restart" {
+			// Another set of torrents, so that only what is new can count.
+			rtorrentFake.set(func(f *fakeRtorrent) {
+				f.torrents = append(f.torrents, &rtapi.Torrent{Name: "late", Hash: hashOf("late"), State: rtapi.Seeding, Started: unix(day(1, 7, 0)), UpTotal: 9 << 30})
+			})
+			app.transfers = nil
+		}
+		if counted, err := app.countTraffic(context.Background(), day(1, 10, 0)); err != nil || counted.Up != 0 {
+			t.Errorf("%s counted %d, %v", look, counted.Up, err)
+		}
+	}
+}
+
 func TestTrafficAddsUpMonths(t *testing.T) {
 	var days []dayTraffic
 	// Out of order, as when the clock is set back.
@@ -101,33 +185,22 @@ func TestTrafficAcrossClockChanges(t *testing.T) {
 	}
 }
 
-// Without a digest, counting costs rTorrent a request every ten minutes at
-// most, and none while the watcher fetches lists.
-func TestTrafficIsCountedSparinglyWithoutDigests(t *testing.T) {
-	app, _, rtorrentFake := buttonApp(t, seedingTorrents(2))
-	ctx := context.Background()
-	lists := func() int { return rtorrentFake.countCalls("d.multicall2") }
-	for minute := range 31 {
-		app.checkDigest(ctx, day(1, 10, minute))
-	}
-	if asked := lists(); asked != 4 {
-		t.Errorf("half an hour without digests took %d lists, want one every ten minutes", asked)
-	}
-
-	transferred(rtorrentFake, 0, 1<<30, 0)
-	time.Sleep(20 * time.Millisecond) // the clock moves in steps on Windows
-	if _, err := app.relist(ctx); err != nil {
-		t.Fatal(err)
-	}
-	before := lists()
-	app.checkDigest(ctx, day(1, 10, 31))
-	app.state.read(func(data *stateData) {
-		if len(data.Days) != 1 || data.Days[0].Up != 1<<30 {
-			t.Errorf("days = %+v, want what the watcher's list shows", data.Days)
+// Counting costs rTorrent one request every five minutes, with a digest or
+// without.
+func TestTrafficIsCountedSparingly(t *testing.T) {
+	for _, digest := range []bool{false, true} {
+		app, telegramFake, rtorrentFake := buttonApp(t, seedingTorrents(2))
+		app.now = func() time.Time { return day(1, 9, 0) }
+		if digest {
+			lastSentText(t, telegramFake, app, "digest 08:00")
 		}
-	})
-	if asked := lists() - before; asked != 0 {
-		t.Errorf("counting from the watcher's list took %d lists of its own", asked)
+		before := len(rtorrentFake.requestsContaining("d.up.total"))
+		for minute := range 31 {
+			app.checkDigest(context.Background(), day(1, 10, minute))
+		}
+		if asked := len(rtorrentFake.requestsContaining("d.up.total")) - before; asked != 7 {
+			t.Errorf("with a digest %v, half an hour took %d looks, want one every five minutes", digest, asked)
+		}
 	}
 }
 
@@ -225,7 +298,7 @@ func TestTrafficIsDueAfterTheClockJumpsBack(t *testing.T) {
 	for _, test := range []struct {
 		at  time.Time
 		due bool
-	}{{day(20, 10, 5), false}, {day(20, 10, 10), true}, {day(1, 10, 0), true}} {
+	}{{day(20, 10, 4), false}, {day(20, 10, 5), true}, {day(1, 10, 0), true}} {
 		if got := app.trafficDue(test.at); got != test.due {
 			t.Errorf("due at %s = %v, want %v", fmt.Sprint(test.at), got, test.due)
 		}

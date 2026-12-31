@@ -250,19 +250,21 @@ func (a *application) findAdded(ctx context.Context, hash string, before map[str
 	if err != nil {
 		return nil, nil, err
 	}
-	var newest *rtapi.Torrent
+	var added []string
 	for _, current := range hashes {
-		upper := strings.ToUpper(current)
-		if (hash != "" && upper != hash) || (hash == "" && before[upper]) {
-			continue
+		if upper := strings.ToUpper(current); upper == hash || hash == "" && !before[upper] {
+			added = append(added, current)
 		}
-		torrent, err := a.rtorrent.GetTorrentContext(ctx, current)
-		if err != nil {
-			return nil, nil, err
-		}
-		if hash != "" {
-			return torrent, hashes, nil
-		}
+	}
+	if len(added) == 0 {
+		return nil, hashes, nil
+	}
+	torrents, err := a.rtorrent.GetTorrentsContext(ctx, added...)
+	if err != nil {
+		return nil, nil, err
+	}
+	var newest *rtapi.Torrent
+	for _, torrent := range torrents {
 		if newest == nil || torrent.Age > newest.Age {
 			newest = torrent
 		}
@@ -329,7 +331,7 @@ func sourceName(source string) string {
 // show them: describing thousands of torrents keeps rTorrent from its peers.
 func (a *application) selected(ctx context.Context, references []string, allowAll bool) (rtapi.Torrents, error) {
 	if allowAll && len(references) == 1 && strings.EqualFold(references[0], "all") {
-		torrents, err := a.rtorrent.ListContext(ctx, rtapi.ListOptions{Brief: true})
+		torrents, err := a.rtorrent.ListContext(ctx, rtapi.ListOptions{Fields: rtapi.FieldName})
 		if err == nil && len(torrents) == 0 {
 			err = errors.New("no torrents are loaded")
 		}
@@ -346,10 +348,13 @@ func (a *application) selected(ctx context.Context, references []string, allowAl
 	if err != nil {
 		return nil, err
 	}
-	torrents := make(rtapi.Torrents, len(chosen))
+	torrents, err := a.rtorrent.GetTorrentsContext(ctx, chosen...)
+	if err != nil {
+		return nil, err
+	}
 	for i, hash := range chosen {
-		if torrents[i], err = a.rtorrent.GetTorrentContext(ctx, hash); err != nil {
-			return nil, fmt.Errorf("%s: %s", strings.ToLower(hash[:min(len(hash), 8)]), plainError(err))
+		if i == len(torrents) || torrents[i].Hash != hash {
+			return nil, fmt.Errorf("%s: %s", strings.ToLower(hash[:min(len(hash), 8)]), plainError(rtapi.ErrNotFound))
 		}
 	}
 	return torrents, nil

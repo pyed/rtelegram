@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -53,56 +54,78 @@ func (a *application) list(ctx context.Context, chatID int64, arguments []string
 	a.showList(ctx, chatID, listSpec{kind: "list", query: strings.ToLower(strings.Join(arguments, " "))})
 }
 
+// head answers /head [N] with the first torrents in the chat's order, live.
 func (a *application) head(ctx context.Context, chatID int64, arguments []string) {
-	n := 5
-	if len(arguments) > 0 {
-		var err error
-		n, err = parseCount(arguments, 5, int(^uint(0)>>1))
-		if err != nil {
-			a.send(ctx, chatID, "head: "+plainError(err))
-			return
-		}
-	}
-	a.liveList(ctx, chatID, "head", func(torrents rtapi.Torrents) rtapi.Torrents {
-		limit := min(max(n, 0), len(torrents))
-		return torrents[:limit]
-	})
+	a.liveEnd(ctx, chatID, "head", arguments, func(torrents rtapi.Torrents, n int) rtapi.Torrents { return torrents[:n] })
 }
 
+// tail answers /tail [N] with the last ones.
 func (a *application) tail(ctx context.Context, chatID int64, arguments []string) {
-	n := 5
-	if len(arguments) > 0 {
-		var err error
-		n, err = parseCount(arguments, 5, int(^uint(0)>>1))
-		if err != nil {
-			a.send(ctx, chatID, "tail: "+plainError(err))
-			return
-		}
-	}
-	a.liveList(ctx, chatID, "tail", func(torrents rtapi.Torrents) rtapi.Torrents {
-		limit := min(max(n, 0), len(torrents))
-		return torrents[len(torrents)-limit:]
-	})
+	a.liveEnd(ctx, chatID, "tail", arguments, func(torrents rtapi.Torrents, n int) rtapi.Torrents { return torrents[len(torrents)-n:] })
 }
 
-func (a *application) active(ctx context.Context, chatID int64) {
-	a.liveList(ctx, chatID, "active", func(torrents rtapi.Torrents) rtapi.Torrents {
-		return filterTorrents(torrents, func(torrent *rtapi.Torrent) bool {
-			return torrent.DownRate > 0 || torrent.UpRate > 0
-		})
-	})
-}
+// maxAskedOneByOne is up to how many torrents it is quicker to ask for each
+// than for all there are.
+const maxAskedOneByOne = 50
 
-func (a *application) liveList(ctx context.Context, chatID int64, label string, selectView func(rtapi.Torrents) rtapi.Torrents) {
-	torrents, err := a.torrents(ctx, chatID, false)
+// liveEnd is a live list of the N torrents that cut keeps of all, which come
+// in the chat's order.
+func (a *application) liveEnd(ctx context.Context, chatID int64, label string, arguments []string, cut func(rtapi.Torrents, int) rtapi.Torrents) {
+	n, err := parseCount(arguments, 5, math.MaxInt)
 	if err != nil {
 		a.send(ctx, chatID, label+": "+plainError(err))
 		return
 	}
-	view := selectView(torrents)
-	text := renderTorrentDetailsWithPrefixes(view, hashPrefixes(torrents))
-	if text == "" {
-		text = "No " + label + " torrents"
+	a.liveList(ctx, chatID, label, func(ctx context.Context) (rtapi.Torrents, error) {
+		// Where each torrent is in the order comes first, and then what to
+		// show of the few that are shown.
+		fields := rtapi.FieldHash
+		if n > maxAskedOneByOne {
+			fields = detailFields
+		}
+		torrents, err := a.torrents(ctx, chatID, rtapi.ListOptions{Fields: fields})
+		if err != nil {
+			return nil, err
+		}
+		torrents = cut(torrents, min(n, len(torrents)))
+		if n > maxAskedOneByOne {
+			return torrents, nil
+		}
+		return a.rtorrent.GetTorrentsContext(ctx, hashesOf(torrents)...)
+	})
+}
+
+func (a *application) active(ctx context.Context, chatID int64) {
+	a.liveList(ctx, chatID, "active", func(ctx context.Context) (rtapi.Torrents, error) {
+		return a.torrents(ctx, chatID, rtapi.ListOptions{Where: rtapi.IsTransferring, Fields: detailFields})
+	})
+}
+
+// liveList answers with the torrents that look returns, and looks again for a
+// while to keep the message up to date.
+func (a *application) liveList(ctx context.Context, chatID int64, label string, look func(context.Context) (rtapi.Torrents, error)) {
+	var prefixes map[string]string
+	render := func(ctx context.Context) (string, error) {
+		torrents, err := look(ctx)
+		if err != nil {
+			return "", err
+		}
+		if len(torrents) == 0 {
+			return "No " + label + " torrents", nil
+		}
+		// Every torrent's hash takes longer to ask for than the few torrents
+		// shown, and changes only when a torrent comes.
+		if slices.ContainsFunc(torrents, func(torrent *rtapi.Torrent) bool { return prefixes[strings.ToLower(torrent.Hash)] == "" }) {
+			if prefixes, err = a.prefixes(ctx); err != nil {
+				return "", err
+			}
+		}
+		return renderTorrentDetailsWithPrefixes(torrents, prefixes), nil
+	}
+	text, err := render(ctx)
+	if err != nil {
+		a.send(ctx, chatID, label+": "+plainError(err))
+		return
 	}
 	messageID, err := a.send(ctx, chatID, text)
 	if err != nil || messageID == 0 || a.noLive {
@@ -113,14 +136,10 @@ func (a *application) liveList(ctx context.Context, chatID int64, label string, 
 			if !a.wait(liveCtx) {
 				return
 			}
-			updated, err := a.torrents(liveCtx, chatID, false)
+			next, err := render(liveCtx)
 			if err != nil {
 				a.logger.Printf("%s: %s", label, err)
 				continue
-			}
-			next := renderTorrentDetailsWithPrefixes(selectView(updated), hashPrefixes(updated))
-			if next == "" {
-				next = "No " + label + " torrents"
 			}
 			if err := a.editChanged(liveCtx, chatID, messageID, &text, next); err != nil && liveCtx.Err() == nil {
 				return
@@ -130,7 +149,7 @@ func (a *application) liveList(ctx context.Context, chatID int64, label string, 
 }
 
 func (a *application) latest(ctx context.Context, chatID int64, arguments []string) {
-	n, err := parseCount(arguments, 5, int(^uint(0)>>1))
+	n, err := parseCount(arguments, 5, math.MaxInt)
 	if err != nil {
 		a.send(ctx, chatID, "latest: "+plainError(err))
 		return
@@ -181,10 +200,7 @@ func (a *application) info(ctx context.Context, chatID int64, references []strin
 // trackers answers /trackers with what each tracker's torrents add up to, the
 // trackers with the most torrents first, and buttons that list them.
 func (a *application) trackers(ctx context.Context, chatID int64) {
-	torrents, err := a.torrents(ctx, chatID, false)
-	if err == nil {
-		err = a.rtorrent.TrackersContext(ctx, torrents)
-	}
+	torrents, err := a.rtorrent.ListContext(ctx, rtapi.ListOptions{Trackers: true, Fields: rtapi.FieldState | rtapi.FieldSize | rtapi.FieldTotals})
 	if err != nil {
 		a.send(ctx, chatID, "trackers: "+plainError(err))
 		return
@@ -284,7 +300,7 @@ func (a *application) stats(ctx context.Context, chatID int64) {
 		a.send(ctx, chatID, "stats: "+plainError(err))
 		return
 	}
-	torrents, err := a.torrents(ctx, chatID, false)
+	torrents, err := a.rtorrent.ListContext(ctx, rtapi.ListOptions{Fields: rtapi.FieldSize | rtapi.FieldTotals})
 	if err != nil {
 		a.send(ctx, chatID, "stats: "+plainError(err))
 		return
@@ -312,7 +328,7 @@ func (a *application) stats(ctx context.Context, chatID int64) {
 }
 
 func (a *application) count(ctx context.Context, chatID int64) {
-	torrents, err := a.torrents(ctx, chatID, false)
+	torrents, err := a.rtorrent.ListContext(ctx, rtapi.ListOptions{Fields: rtapi.FieldState})
 	if err != nil {
 		a.send(ctx, chatID, "count: "+plainError(err))
 		return

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"testing"
@@ -253,21 +254,26 @@ func TestLongFilePathsKeepTheirEnds(t *testing.T) {
 func TestATorrentWithSkippedFilesIsNoDownload(t *testing.T) {
 	partial := &rtapi.Torrent{Name: "some files", Hash: hashOf("some"), State: rtapi.Leeching, Partial: true, Size: 100, Completed: 40}
 	download := &rtapi.Torrent{Name: "whole", Hash: hashOf("whole"), State: rtapi.Leeching, Size: 100, Completed: 40}
-	var w watcher
+	app, telegramFake, rtorrentFake := buttonApp(t, rtapi.Torrents{partial, download})
+	app.stallAfter, app.lowDisk = 30*time.Minute, 1<<30
+	subscribe(t, app, 111, eventStalled, eventDisk)
+	rtorrentFake.set(func(f *fakeRtorrent) { f.freeSpace = 1 << 40 })
+	w := &watcher{}
 	var stalled []string
 	for _, minutes := range []int{0, 31, 62} {
-		_, events := w.torrentEvents(rtapi.Torrents{partial, download}, day(1, 10, minutes), 30*time.Minute)
-		for _, e := range events {
-			stalled = append(stalled, e.line)
-		}
+		app.checkEvents(context.Background(), w, day(1, 10, minutes))
+		stalled = append(stalled, drain(telegramFake)...)
 	}
-	if len(stalled) != 1 || !strings.HasPrefix(stalled[0], "whole, ") {
+	if len(stalled) != 1 || !strings.HasPrefix(stalled[0], "🐢 Stalled: whole\n") {
 		t.Errorf("stalled = %q", stalled)
 	}
-	if got := spaceTorrents(rtapi.Torrents{partial, download}); len(got) != 1 || got[0] != download {
-		t.Errorf("with a download, free space is asked through %d torrents", len(got))
+	asked := rtorrentFake.called("d.free_diskspace")
+	if len(asked) != 3 || asked[0][0] != download.Hash {
+		t.Errorf("with a download, free space is asked through %v", asked)
 	}
-	if got := spaceTorrents(rtapi.Torrents{partial}); len(got) != 1 {
-		t.Errorf("without one, free space is asked through %d torrents", len(got))
+	rtorrentFake.set(func(f *fakeRtorrent) { f.torrents = f.torrents[:1] })
+	app.checkEvents(context.Background(), w, day(1, 12, 0))
+	if asked := rtorrentFake.called("d.free_diskspace")[3:]; len(asked) != 1 || asked[0][0] != partial.Hash {
+		t.Errorf("without one, free space is asked through %v", asked)
 	}
 }

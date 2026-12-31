@@ -15,7 +15,6 @@ import (
 
 	telegram "github.com/go-telegram/bot"
 	"github.com/go-telegram/bot/models"
-	"github.com/pyed/rtapi"
 )
 
 // A bug in one check or background job is logged, without the token, and ends
@@ -185,152 +184,12 @@ func TestStartupWaitsForTelegram(t *testing.T) {
 	}
 }
 
-// The status message and the traffic count go by the list the watcher just
-// fetched, when it is recent, rather than have rTorrent write another.
-func TestChecksShareTheWatchersList(t *testing.T) {
-	app, telegramFake, rtorrentFake := statusApp(t)
-	ctx := context.Background()
-	lists := func() int { return rtorrentFake.countCalls("d.multicall2") }
-	command(app, "status")
-	nextSent(t, telegramFake)
-	subscribe(t, app, 111, eventCompleted)
-	app.checkEvents(ctx, &watcher{}, time.Now())
-
-	before := lists()
-	app.checkStatus(ctx, app.now())
-	// Peers come in a list of their own.
-	if fetched := lists() - before; fetched != 1 {
-		t.Errorf("the status message fetched %d lists after the watcher's, want only the peers", fetched)
-	}
-	if text := lastEdit(t, telegramFake).text; !strings.Contains(text, "\nTorrents: 4 · 1 downloading · 1 uploading · 1 with errors\n") {
-		t.Errorf("status from the watcher's list = %q", text)
-	}
-	before = lists()
-	if _, err := app.countTraffic(ctx, app.now()); err != nil || lists() != before {
-		t.Errorf("the traffic count fetched %d lists after the watcher's: %v", lists()-before, err)
-	}
-
-	// Refreshing by hand looks for itself, and so do checks once the
-	// watcher's list is old.
-	before = lists()
-	press(app, master, 1, "sr")
-	if fetched := lists() - before; fetched != 2 {
-		t.Errorf("🔄 fetched %d lists, want the torrents and the peers", fetched)
-	}
-	app.listMu.Lock()
-	app.lastList.at = time.Now().Add(-2 * maxListAge)
-	app.listMu.Unlock()
-	before = lists()
-	app.checkStatus(ctx, app.now())
-	if fetched := lists() - before; fetched != 2 {
-		t.Errorf("the status message fetched %d lists with an old one at hand, want the torrents and the peers", fetched)
-	}
-	before = lists()
-	if _, err := app.countTraffic(ctx, app.now()); err != nil || lists() != before+1 {
-		t.Errorf("the traffic count fetched %d lists with an old one at hand: %v", lists()-before, err)
-	}
-}
-
-// What the watcher does with its list leaves it as it was, since others read
-// it at the same time.
-func TestTheSharedListIsNotChanged(t *testing.T) {
-	app, telegramFake, rtorrentFake := buttonApp(t, handlerTorrents())
-	subscribe(t, app, 111, eventCompleted, eventErrors, eventStalled)
-	ctx, w, now := context.Background(), &watcher{}, time.Now()
-	app.checkEvents(ctx, w, now)
-	rtorrentFake.set(func(f *fakeRtorrent) {
-		f.torrents[0].State, f.torrents[0].Message = rtapi.Error, "Tracker: [Timeout was reached]"
-	})
-	app.checkEvents(ctx, w, now.Add(time.Minute))
-	list, ok := app.recentList()
-	if !ok || list.torrents[0].State != rtapi.Error {
-		t.Fatalf("the watcher's list = %+v, %v", list, ok)
-	}
-	for _, torrent := range list.torrents {
-		if torrent.Tracker != nil {
-			t.Errorf("announcing an error gave %s of the shared list a tracker", torrent.Name)
-		}
-	}
-
-	// Another with the same error waits, and is announced later.
-	rtorrentFake.set(func(f *fakeRtorrent) {
-		f.torrents[2].State, f.torrents[2].Message = rtapi.Error, "Tracker: [Timeout was reached]"
-	})
-	drain(telegramFake)
-	app.checkEvents(ctx, w, now.Add(2*time.Minute))
-	if sent := drain(telegramFake); len(sent) != 0 {
-		t.Fatalf("announced at once: %q", sent)
-	}
-	app.checkEvents(ctx, w, now.Add(2*errorHold))
-	if sent := drain(telegramFake); len(sent) != 1 || !strings.HasPrefix(sent[0], "⚠️ Error: Arch\n") {
-		t.Fatalf("announced later: %q", sent)
-	}
-	list, _ = app.recentList()
-	for _, torrent := range list.torrents {
-		if torrent.Tracker != nil {
-			t.Errorf("announcing a held error gave %s of the shared list a tracker", torrent.Name)
-		}
-	}
-}
-
-// Totals are counted once each, whichever look they come from.
-func TestTrafficIsNotCountedTwiceFromTheSharedList(t *testing.T) {
-	app, _, rtorrentFake := buttonApp(t, seedingTorrents(1))
-	ctx := context.Background()
-	count := func() uint64 {
-		t.Helper()
-		counted, err := app.countTraffic(ctx, day(1, 10, 0))
-		if err != nil {
-			t.Fatal(err)
-		}
-		return counted.Up
-	}
-	transferred(rtorrentFake, 0, 100, 0)
-	count()
-	if _, err := app.relist(ctx); err != nil {
-		t.Fatal(err)
-	}
-	app.listMu.Lock()
-	older := app.lastList
-	app.lastList = torrentList{}
-	app.listMu.Unlock()
-
-	transferred(rtorrentFake, 0, 150, 0)
-	if got := count(); got != 50 {
-		t.Fatalf("counted %d, want 50", got)
-	}
-	// The list from before that look says 100 again, which is no news.
-	app.listMu.Lock()
-	app.lastList = older
-	app.listMu.Unlock()
-	if got := count(); got != 50 {
-		t.Fatalf("counted %d with an older list, want 50", got)
-	}
-	app.listMu.Lock()
-	app.lastList = torrentList{}
-	app.listMu.Unlock()
-	transferred(rtorrentFake, 0, 170, 0)
-	if got := count(); got != 70 {
-		t.Fatalf("counted %d in all, want 70", got)
-	}
-	// A list the watcher fetches later counts, once.
-	transferred(rtorrentFake, 0, 200, 0)
-	if _, err := app.relist(ctx); err != nil {
-		t.Fatal(err)
-	}
-	for range 3 {
-		if got := count(); got != 100 {
-			t.Fatalf("counted %d from the watcher's list, want 100", got)
-		}
-	}
-}
-
-// The checks run side by side with the watcher and commands. This finds
-// nothing without -race, as CI runs it.
-func TestTheSharedListIsReadSideBySide(t *testing.T) {
+// The checks run side by side with commands. This finds nothing without
+// -race, as CI runs it.
+func TestTheChecksRunSideBySide(t *testing.T) {
 	app, telegramFake, _ := buttonApp(t, handlerTorrents())
 	telegramFake.sent = nil
-	subscribe(t, app, 111, eventCompleted, eventErrors)
+	subscribe(t, app, 111, eventCompleted, eventErrors, eventStalled, eventDisk, eventRtorrent)
 	app.state.update(func(data *stateData) { data.Status = map[int64]statusMessage{111: {Message: 1}} })
 	ctx := context.Background()
 	w := &watcher{}

@@ -82,13 +82,17 @@ func labelCounts(torrents rtapi.Torrents) map[string]int {
 
 // labelChoices returns the labels a picker offers: those torrents have, the
 // most used first.
-func labelChoices(torrents rtapi.Torrents) []string {
+func (a *application) labelChoices(ctx context.Context) ([]string, error) {
+	torrents, err := a.rtorrent.ListContext(ctx, rtapi.ListOptions{Fields: rtapi.FieldLabel})
+	if err != nil {
+		return nil, err
+	}
 	counts := labelCounts(torrents)
 	delete(counts, "")
 	labels := slices.SortedFunc(maps.Keys(counts), func(x, y string) int {
 		return cmp.Or(cmp.Compare(counts[y], counts[x]), cmp.Compare(x, y))
 	})
-	return labels[:min(len(labels), maxLabelChoices)]
+	return labels[:min(len(labels), maxLabelChoices)], nil
 }
 
 // labelBreakdown says how many of torrents have each label, the most used
@@ -143,7 +147,7 @@ func (a *application) labels(ctx context.Context, chatID int64, arguments []stri
 		a.showList(ctx, chatID, listSpec{kind: "label", query: label})
 		return
 	}
-	torrents, err := a.rtorrent.ListContext(ctx, rtapi.ListOptions{})
+	torrents, err := a.rtorrent.ListContext(ctx, rtapi.ListOptions{Fields: rtapi.FieldLabel | rtapi.FieldSize})
 	if err != nil {
 		a.send(ctx, chatID, "labels: "+plainError(err))
 		return
@@ -177,12 +181,12 @@ func (a *application) setLabel(ctx context.Context, chatID int64, arguments []st
 	}
 	torrent := torrents[0]
 	if len(arguments) == 1 {
-		all, err := a.rtorrent.ListContext(ctx, rtapi.ListOptions{})
+		choices, err := a.labelChoices(ctx)
 		if err != nil {
 			a.send(ctx, chatID, "setlabel: "+plainError(err))
 			return
 		}
-		scr := &screen{hash: torrent.Hash, confirm: "label", picks: labelChoices(all)}
+		scr := &screen{hash: torrent.Hash, confirm: "label", picks: choices}
 		text, keyboard := a.renderCard(torrent, scr)
 		a.sendScreen(ctx, chatID, text, keyboard, scr)
 		return

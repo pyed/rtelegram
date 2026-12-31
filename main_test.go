@@ -283,7 +283,7 @@ func TestCommandsAskOnlyForTheTorrentsNamed(t *testing.T) {
 		command(app, text)
 		drain(telegramFake)
 	}
-	for _, call := range rtorrentFake.called("d.multicall2") {
+	for _, call := range rtorrentFake.lists() {
 		if fields := strings.Join(call[2:], " "); fields != "d.hash=" {
 			t.Errorf("listed %s, want only hashes", fields)
 		}
@@ -293,6 +293,35 @@ func TestCommandsAskOnlyForTheTorrentsNamed(t *testing.T) {
 			t.Errorf("asked about %s, which no command named", call[0])
 		}
 	}
+
+	// Several are asked for in one request, and one that goes meanwhile is
+	// named.
+	rtorrentFake.set(func(f *fakeRtorrent) { f.torrents, f.requests = handlerTorrents(), nil })
+	if got := lastSentText(t, telegramFake, app, "stop bbb aaa ccc"); got != "Stopped: Ubuntu, Debian, Arch" {
+		t.Errorf("stopping three = %q", got)
+	}
+	if requests := rtorrentFake.requestsContaining("d.name"); len(requests) != 1 {
+		t.Errorf("asked about three torrents in %d requests", len(requests))
+	}
+	for i, name := range []string{"bbb", "aaa", "ccc"} {
+		rtorrentFake.set(func(f *fakeRtorrent) {
+			f.torrents, f.calls = handlerTorrents(), nil
+			f.onCall = func(method string) {
+				if method == "d.name" { // the hashes are listed by now
+					f.torrents = filterTorrents(f.torrents, func(torrent *rtapi.Torrent) bool {
+						return torrent.Hash != strings.Repeat(strings.ToUpper(name[:1]), 40)
+					})
+				}
+			}
+		})
+		if got := lastSentText(t, telegramFake, app, "stop bbb aaa ccc"); got != "stop: "+strings.Repeat(name[:1], 8)+": it is no longer loaded" {
+			t.Errorf("with torrent %d gone = %q", i, got)
+		}
+		if calls := rtorrentFake.countCalls("d.stop"); calls != 0 {
+			t.Errorf("with torrent %d gone, %d were stopped", i, calls)
+		}
+	}
+	rtorrentFake.set(func(f *fakeRtorrent) { f.torrents, f.onCall = handlerTorrents(), nil })
 
 	// Without a torrent named, there is nothing to ask.
 	asked := len(rtorrentFake.requestsContaining(""))
@@ -307,9 +336,10 @@ func TestCommandsAskOnlyForTheTorrentsNamed(t *testing.T) {
 
 	command(app, "stop all")
 	command(app, "start all")
-	for _, fields := range rtorrentFake.called("d.multicall2")[len(rtorrentFake.called("d.multicall2"))-2:] {
-		if text := strings.Join(fields, " "); !strings.Contains(text, "d.name=") || strings.Contains(text, "d.directory=") {
-			t.Errorf("listed %s to stop or start all, want a brief list", text)
+	lists := rtorrentFake.lists()
+	for _, call := range lists[len(lists)-2:] {
+		if fields := strings.Join(call[2:], " "); fields != "d.hash= d.name=" {
+			t.Errorf("listed %s to stop or start all, want the names", fields)
 		}
 	}
 	rtorrentFake.set(func(f *fakeRtorrent) { f.torrents = nil })

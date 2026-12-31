@@ -160,7 +160,7 @@ func (a *application) digest(ctx context.Context, chatID int64, arguments []stri
 	}
 }
 
-// watchDigest sends due digests and counts traffic, every minute.
+// watchDigest sends due digests, and counts traffic when it is time to.
 func (a *application) watchDigest(ctx context.Context) {
 	a.every(ctx, time.Minute, "the digest", func(ctx context.Context) { a.checkDigest(ctx, a.clock()) })
 }
@@ -171,7 +171,7 @@ func (a *application) watchDigest(ctx context.Context) {
 func (a *application) checkDigest(ctx context.Context, now time.Time) {
 	var digests map[int64]digestSettings
 	a.state.read(func(data *stateData) { digests = maps.Clone(data.Digest) })
-	if len(digests) > 0 || a.trafficDue(now) {
+	if a.trafficDue(now) {
 		if _, err := a.countTraffic(ctx, now); err != nil && ctx.Err() == nil {
 			if line := a.digestErrorLog.line("count traffic: "+err.Error(), now); line != "" {
 				a.logger.Printf("[ERROR] %s", line)
@@ -229,7 +229,7 @@ func (a *application) checkDigest(ctx context.Context, now time.Time) {
 // have errors. It returns the traffic count for the next digest to start
 // from.
 func (a *application) buildDigest(ctx context.Context, now time.Time, settings digestSettings) (string, traffic, error) {
-	torrents, err := a.rtorrent.ListContext(ctx, rtapi.ListOptions{})
+	torrents, err := a.rtorrent.ListContext(ctx, rtapi.ListOptions{Fields: errorFields | rtapi.FieldAdded | rtapi.FieldFinished | rtapi.FieldLabel})
 	if err != nil {
 		return "", traffic{}, err
 	}
@@ -275,12 +275,12 @@ func (a *application) buildDigest(ctx context.Context, now time.Time, settings d
 		parts = []string{"none"}
 	}
 	fmt.Fprintf(&text, "\n\nTorrents: %s", strings.Join(parts, ", "))
-	text.WriteString(a.digestErrors(ctx, filterTorrents(torrents, func(t *rtapi.Torrent) bool { return t.State == rtapi.Error })))
+	text.WriteString(a.digestErrors(ctx, filterTorrents(torrents, stateIs(rtapi.Error))))
 	if count := countUnregistered(torrents); count > 0 {
 		fmt.Fprintf(&text, "\nUnregistered: %d, which /unregistered removes", count)
 	}
 
-	if free, err := a.freeSpace(ctx, torrents); err == nil {
+	if free, err := a.freeSpace(ctx, filterTorrents(torrents, stateIs(rtapi.Leeching))); err == nil {
 		fmt.Fprintf(&text, "\n\nFree space: %s", formatBytes(free))
 	}
 	return text.String(), counted, nil

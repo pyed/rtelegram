@@ -6,6 +6,6 @@ toolchain go1.26.12
 
 require (
 	github.com/go-telegram/bot v1.33.0
-	github.com/pyed/rtapi v1.4.1-0.20261231032636-c112528cadd9
+	github.com/pyed/rtapi v1.4.1-0.20261231042754-cb6a88752cce
 	golang.org/x/sys v0.51.0
 )

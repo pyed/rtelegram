@@ -51,7 +51,7 @@ func (a *application) status(ctx context.Context, chatID int64, arguments []stri
 	a.statusMu.Lock()
 	defer a.statusMu.Unlock()
 	a.stopStatusLocked(ctx, chatID, "📊 This status moved to a newer message.")
-	key, err := a.postScreen(ctx, chatID, a.renderStatus(ctx, a.clock(), nil), statusKeyboard(), nil)
+	key, err := a.postScreen(ctx, chatID, a.renderStatus(ctx, a.clock()), statusKeyboard(), nil)
 	if err != nil || key.messageID == 0 {
 		return
 	}
@@ -117,8 +117,7 @@ func (a *application) checkStatus(ctx context.Context, now time.Time) {
 	if len(chats) == 0 {
 		return
 	}
-	list, _ := a.recentList()
-	text := a.renderStatus(ctx, now, list.torrents)
+	text := a.renderStatus(ctx, now)
 	for _, chatID := range slices.Sorted(maps.Keys(chats)) {
 		a.updateStatus(ctx, chatID, text)
 	}
@@ -176,15 +175,16 @@ func (a *application) pressStatus(ctx context.Context, key screenKey) (string, b
 	if status.Message != key.messageID {
 		return errNoStatus.Error(), true
 	}
-	if err := a.updateStatus(ctx, key.chatID, a.renderStatus(ctx, a.clock(), nil)); err != nil {
+	if err := a.updateStatus(ctx, key.chatID, a.renderStatus(ctx, a.clock())); err != nil {
 		return plainError(err), true
 	}
 	return "Updated", false
 }
 
-// renderStatus describes rTorrent now. torrents are a recent list of every
-// torrent, or nil to ask for one.
-func (a *application) renderStatus(ctx context.Context, now time.Time, torrents rtapi.Torrents) string {
+// renderStatus describes rTorrent now. This comes round every minute, so it
+// lists only the torrents that do something, or have an error, and counts the
+// others.
+func (a *application) renderStatus(ctx context.Context, now time.Time) string {
 	var text strings.Builder
 	text.WriteString("📊 rTorrent status")
 	stats, err := a.rtorrent.StatsContext(ctx)
@@ -192,8 +192,18 @@ func (a *application) renderStatus(ctx context.Context, now time.Time, torrents 
 	if err == nil {
 		down, up, err = a.rtorrent.SpeedsContext(ctx)
 	}
-	if err == nil && torrents == nil {
-		torrents, err = a.rtorrent.ListContext(ctx, rtapi.ListOptions{Brief: true})
+	loaded := 0
+	if err == nil {
+		loaded, err = a.rtorrent.CountContext(ctx)
+	}
+	var downloading, transferring, errored rtapi.Torrents
+	for _, list := range []struct {
+		torrents *rtapi.Torrents
+		state    string
+	}{{&downloading, "downloading"}, {&transferring, "active"}, {&errored, "error"}} {
+		if err == nil {
+			*list.torrents, err = a.torrentsIn(ctx, list.state, rtapi.FieldHash)
+		}
 	}
 	if err != nil {
 		fmt.Fprintf(&text, "\n🔴 rTorrent is not answering: %s\nUpdated %s", outage(err), now.Format("15:04"))
@@ -208,21 +218,10 @@ func (a *application) renderStatus(ctx context.Context, now time.Time, torrents 
 	fmt.Fprintf(&text, "\n↓ %s/s · %s · %s this session", formatBytes(down), limit(stats.ThrottleDown), formatBytes(stats.TotalDown))
 	fmt.Fprintf(&text, "\n↑ %s/s · %s · %s this session", formatBytes(up), limit(stats.ThrottleUp), formatBytes(stats.TotalUp))
 
-	downloading, uploading, errored := 0, 0, 0
-	for _, torrent := range torrents {
-		if stateOf(torrent) == rtapi.Leeching {
-			downloading++
-		}
-		if torrent.State == rtapi.Error {
-			errored++
-		}
-		if torrent.UpRate > 0 {
-			uploading++
-		}
-	}
-	fmt.Fprintf(&text, "\nTorrents: %d · %d downloading · %d uploading", len(torrents), downloading, uploading)
-	if errored > 0 {
-		fmt.Fprintf(&text, " · %d with errors", errored)
+	uploading := filterTorrents(transferring, func(torrent *rtapi.Torrent) bool { return torrent.UpRate > 0 })
+	fmt.Fprintf(&text, "\nTorrents: %d · %d downloading · %d uploading", loaded, len(downloading), len(uploading))
+	if len(errored) > 0 {
+		fmt.Fprintf(&text, " · %d with errors", len(errored))
 	}
 
 	// A peer can connect to rTorrent only through its port, so one that did
@@ -237,7 +236,7 @@ func (a *application) renderStatus(ctx context.Context, now time.Time, torrents 
 			fmt.Fprintf(&text, "\nPeers: none · port %s", stats.Port)
 		}
 	}
-	if free, err := a.freeSpace(ctx, torrents); err == nil {
+	if free, err := a.freeSpace(ctx, downloading); err == nil {
 		fmt.Fprintf(&text, "\nFree space: %s", formatBytes(free))
 	}
 	if quiet, ok := a.quietHours(); ok && quiet.Saved != nil {

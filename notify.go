@@ -41,6 +41,9 @@ const (
 	// downAfter is how long rTorrent must fail to answer before chats are
 	// told, so that a busy moment is not an outage.
 	downAfter = time.Minute
+	// clockSlack is how far ahead of this machine's clock rTorrent's may be. A
+	// time beyond that is one that a wrong clock gave.
+	clockSlack = time.Hour
 )
 
 // notifyEvents are the events a chat can subscribe to, as /notify lists them.
@@ -63,22 +66,30 @@ type event struct {
 	unregistered int
 }
 
-// watcher remembers the previous check, so changes are reported once.
+// watcher remembers the previous check, so changes are reported once. It
+// knows nothing about the kinds of events that no chat wants, and about none
+// before the first check.
 type watcher struct {
-	// idle is set while no chat is subscribed and checks are skipped.
-	idle      bool
-	started   bool
+	health health
+	// downloads are the torrents that were downloading, by hash, each with its
+	// finish time then: one that is checked again may have one already.
+	downloads map[string]uint64
 	errored   map[string]bool
+	// notices hold back new errors like ones announced lately.
+	notices   map[errorKey]*errorNotice
 	progress  map[string]progressMark
 	lowDisk   bool
 	lastError string
-	// notices hold back new errors like ones announced lately.
-	notices map[errorKey]*errorNotice
-	// pid and totals are rTorrent's process ID and session totals at the
-	// last look, 0 before the first; downSince is when rTorrent stopped
-	// answering, and downTold whether chats were told.
-	pid       int
-	totals    [2]uint64
+}
+
+// health is what tells whether rTorrent runs, and has run since the last look.
+type health struct {
+	// pid and totals are rTorrent's process ID and session totals at the last
+	// look, 0 before the first.
+	pid    int
+	totals [2]uint64
+	// downSince is when rTorrent stopped answering, and downTold whether chats
+	// were told.
 	downSince time.Time
 	downTold  bool
 }
@@ -132,67 +143,123 @@ func (a *application) watchEvents(ctx context.Context) {
 // checkEvents compares rTorrent with the previous check and notifies
 // subscribed chats of what changed.
 func (a *application) checkEvents(ctx context.Context, w *watcher, now time.Time) {
-	// With nobody to tell, skip the check, which lists every torrent. Once a
-	// chat subscribes, look afresh, so it is not told what happened meanwhile.
-	if !a.subscribed() {
-		*w = watcher{idle: true}
-		return
-	}
-	if w.idle {
-		w.idle = false
-		if err := a.state.update(func(data *stateData) { data.CompletedWatermark, data.CompletedAt = 0, nil }); err != nil {
-			a.logger.Printf("[ERROR] saving completed torrents: %s", err)
-		}
-	}
-	if a.wants(eventRtorrent) {
-		events, up := a.healthEvents(ctx, w, now)
+	wanted := a.wantedEvents()
+	a.forgetUnwanted(w, wanted)
+	if wanted[eventRtorrent] {
+		events, up := a.healthEvents(ctx, &w.health, now)
 		a.deliver(ctx, now, events)
 		if !up {
 			return
 		}
 	}
-	torrents, err := a.relist(ctx)
-	if err != nil {
-		if ctx.Err() == nil && err.Error() != w.lastError {
+	events, err := a.findEvents(ctx, w, wanted, now)
+	a.deliver(ctx, now, events) // after an error, too: they do not come again
+	switch {
+	case err == nil:
+		w.lastError = ""
+	case ctx.Err() == nil:
+		if err.Error() != w.lastError {
 			a.logger.Printf("[ERROR] watching rTorrent: %s", err)
 		}
 		w.lastError = err.Error()
-		return
 	}
-	w.lastError = ""
-	errored, stalled := w.torrentEvents(torrents, now, a.stallAfter)
-	events := together(a.completedEvents(torrents), "✅ Completed: %d downloads")
-	events = append(events, a.errorEvents(ctx, w, errored, torrents, now)...)
-	events = append(events, together(stalled, "🐢 Stalled: %d downloads")...)
-	events = append(events, a.diskEvents(ctx, w, torrents)...)
-	w.started = true
-	a.deliver(ctx, now, events)
+}
+
+// wantedEvents returns the kinds of events that some chat wants.
+func (a *application) wantedEvents() map[string]bool {
+	wanted := make(map[string]bool)
+	a.state.read(func(data *stateData) {
+		for _, settings := range data.Notify {
+			for _, kind := range settings.Events {
+				wanted[kind] = true
+			}
+		}
+	})
+	return wanted
+}
+
+// forgetUnwanted forgets what the watcher knew about the kinds of events that
+// no chat wants. The first look once a chat does want one is then a first
+// look, and the chat is not told what happened meanwhile.
+func (a *application) forgetUnwanted(w *watcher, wanted map[string]bool) {
+	if !wanted[eventCompleted] {
+		w.downloads = nil
+		a.saveCompleted(0, nil)
+	}
+	if !wanted[eventErrors] {
+		w.errored, w.notices = nil, nil
+	}
+	if !wanted[eventStalled] {
+		w.progress = nil
+	}
+	if !wanted[eventDisk] {
+		w.lowDisk = false
+	}
+	if !wanted[eventRtorrent] {
+		w.health = health{}
+	}
+}
+
+// findEvents returns the wanted events since the last look. This comes round
+// every half a minute, so it has rTorrent describe only the torrents that
+// events can be about, which are few, rather than all there are. An error
+// ends the look, and the events found by then count.
+func (a *application) findEvents(ctx context.Context, w *watcher, wanted map[string]bool, now time.Time) (events []event, err error) {
+	var downloads rtapi.Torrents
+	if wanted[eventCompleted] || wanted[eventStalled] || wanted[eventDisk] {
+		downloads, err = a.rtorrent.ListContext(ctx, rtapi.ListOptions{Where: rtapi.IsDownloading,
+			Fields: rtapi.FieldName | rtapi.FieldState | rtapi.FieldSize | rtapi.FieldFinished})
+		if err != nil {
+			return nil, err
+		}
+	}
+	if wanted[eventCompleted] {
+		completed, err := a.completedEvents(ctx, w, downloads, now)
+		if err != nil {
+			return nil, err
+		}
+		events = together(completed, "✅ Completed: %d downloads")
+	}
+	if wanted[eventErrors] {
+		errored, err := a.torrentsIn(ctx, "error", errorFields)
+		if err != nil {
+			return events, err
+		}
+		events = append(events, a.errorEvents(ctx, w, errored, now)...)
+	}
+	if wanted[eventStalled] && a.stallAfter > 0 {
+		events = append(events, together(w.stalledEvents(downloads, now, a.stallAfter), "🐢 Stalled: %d downloads")...)
+	}
+	if wanted[eventDisk] && a.lowDisk > 0 {
+		events = append(events, a.diskEvents(ctx, w, downloads)...)
+	}
+	return events, nil
 }
 
 // healthEvents tells when rTorrent has not answered for downAfter, when it
 // answers again, and when it has restarted, which changes its process ID.
 // It reports whether rTorrent answered.
-func (a *application) healthEvents(ctx context.Context, w *watcher, now time.Time) ([]event, bool) {
+func (a *application) healthEvents(ctx context.Context, h *health, now time.Time) ([]event, bool) {
 	stats, err := a.rtorrent.StatsContext(ctx)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, false
 		}
-		if w.downSince.IsZero() {
-			w.downSince = now
+		if h.downSince.IsZero() {
+			h.downSince = now
 		}
-		if w.downTold || now.Sub(w.downSince) < downAfter {
+		if h.downTold || now.Sub(h.downSince) < downAfter {
 			return nil, false
 		}
-		w.downTold = true
+		h.downTold = true
 		a.logger.Printf("[ERROR] rTorrent is not answering: %s", err)
 		return []event{{kind: eventRtorrent, text: "🔴 rTorrent is not answering: " + outage(err)}}, false
 	}
-	restarted := w.pid != 0 && !sameRun(w.pid, w.totals, stats)
+	restarted := h.pid != 0 && !sameRun(h.pid, h.totals, stats)
 	var events []event
 	switch {
-	case w.downTold:
-		text := fmt.Sprintf("🟢 rTorrent is answering again, after %s.", formatMinutes(now.Sub(w.downSince)))
+	case h.downTold:
+		text := fmt.Sprintf("🟢 rTorrent is answering again, after %s.", formatMinutes(now.Sub(h.downSince)))
 		if restarted {
 			text += " It restarted."
 		}
@@ -201,7 +268,7 @@ func (a *application) healthEvents(ctx context.Context, w *watcher, now time.Tim
 	case restarted:
 		events = append(events, event{kind: eventRtorrent, text: "🔄 rTorrent restarted."})
 	}
-	w.pid, w.totals, w.downSince, w.downTold = stats.PID, sessionTotals(stats), time.Time{}, false
+	*h = health{pid: stats.PID, totals: sessionTotals(stats)}
 	return events, true
 }
 
@@ -224,84 +291,135 @@ func together(events []event, heading string) []event {
 	return []event{{kind: events[0].kind, text: text.String()}}
 }
 
-// wants reports whether any chat wants events of kind.
-func (a *application) wants(kind string) bool {
-	wanted := false
-	a.state.read(func(data *stateData) {
-		for _, settings := range data.Notify {
-			wanted = wanted || slices.Contains(settings.Events, kind)
-		}
-	})
-	return wanted
-}
-
-// subscribed reports whether any chat wants notifications.
-func (a *application) subscribed() bool {
-	subscribed := false
-	a.state.read(func(data *stateData) {
-		for _, settings := range data.Notify {
-			subscribed = subscribed || len(settings.Events) > 0
-		}
-	})
-	return subscribed
-}
-
-// completedEvents announces torrents that finished since the watermark kept
-// in the state, so completions while the bot was offline are announced once.
-func (a *application) completedEvents(torrents rtapi.Torrents) []event {
+// completedEvents announces the torrents that finished since the last look.
+// The state keeps the watermark, a time that is not in the future and by which
+// all that finished was announced, and the torrents that finished then or
+// later and were announced, too: what finished while the bot was offline is so
+// announced, and once. downloads are the torrents that download now.
+func (a *application) completedEvents(ctx context.Context, w *watcher, downloads rtapi.Torrents, now time.Time) ([]event, error) {
 	var watermark uint64
-	var announced []string
+	announced := make(map[string]bool)
+	note := func(torrents rtapi.Torrents) {
+		for _, torrent := range torrents {
+			announced[torrent.Hash] = true
+		}
+	}
 	a.state.read(func(data *stateData) {
-		watermark, announced = data.CompletedWatermark, slices.Clone(data.CompletedAt)
+		watermark = data.CompletedWatermark
+		for _, hash := range data.CompletedAt {
+			announced[hash] = true
+		}
 	})
-	finished := filterTorrents(torrents, func(torrent *rtapi.Torrent) bool { return torrent.Finished > 0 })
-	slices.SortStableFunc(finished, func(x, y *rtapi.Torrent) int { return cmp.Compare(x.Finished, y.Finished) })
+	latest := uint64(max(now.Add(clockSlack).Unix(), 0))
+	if watermark == 0 || watermark > latest {
+		// There is no watermark yet, or it came from a clock that was wrong.
+		// All that has finished by now is taken as announced.
+		all, err := a.rtorrent.ListContext(ctx, rtapi.ListOptions{Fields: rtapi.FieldFinished})
+		if err != nil {
+			return nil, err
+		}
+		if newest := newestFinish(all, latest); newest > 0 || watermark == 0 {
+			watermark = max(newest, 1)
+			note(finishedSince(all, watermark))
+		}
+		// Otherwise every time is in the future, so it is this machine's clock
+		// that is wrong, as a NAS's may be until it has asked for the time, and
+		// the watermark is right.
+	}
+	finished, err := a.rtorrent.ListContext(ctx, rtapi.ListOptions{Where: rtapi.FinishedSince(watermark),
+		Fields: rtapi.FieldName | rtapi.FieldFinished | rtapi.FieldSize | rtapi.FieldTotals})
+	if err != nil {
+		return nil, err
+	}
+	next := max(watermark, newestFinish(finished, latest))
+	atNext := hashesOf(finishedSince(finished, next))
 
+	// A torrent that no longer downloads finished before the watermark if
+	// rTorrent's clock was behind.
+	known := make(map[string]bool, len(downloads)+len(finished))
+	for _, torrent := range slices.Concat(downloads, finished) {
+		known[torrent.Hash] = true
+	}
+	var gone []string
+	for hash := range w.downloads {
+		if !known[hash] {
+			gone = append(gone, hash)
+		}
+	}
+	if len(gone) > 0 {
+		slices.Sort(gone)
+		torrents, err := a.rtorrent.GetTorrentsContext(ctx, gone...)
+		if err != nil {
+			return nil, err
+		}
+		finished = append(finished, torrents...)
+	}
+
+	slices.SortStableFunc(finished, func(x, y *rtapi.Torrent) int { return cmp.Compare(x.Finished, y.Finished) })
 	var events []event
-	newest := max(watermark, 1) // non-zero once the watcher has looked
 	for _, torrent := range finished {
-		fresh := torrent.Finished > watermark || (torrent.Finished == watermark && !slices.Contains(announced, torrent.Hash))
-		if watermark != 0 && fresh {
+		fresh := !announced[torrent.Hash]
+		if before, downloading := w.downloads[torrent.Hash]; downloading {
+			fresh = torrent.Finished != before
+		}
+		if fresh {
 			events = append(events, event{kind: eventCompleted,
 				text: fmt.Sprintf("✅ Completed: %s\n%s, ratio %.2f", torrent.Name, formatBytes(torrent.Size), torrent.Ratio),
 				line: fmt.Sprintf("%s, %s", torrent.Name, formatBytes(torrent.Size)), hash: torrent.Hash})
 		}
-		newest = max(newest, torrent.Finished)
 	}
-	var atNewest []string
+	w.downloads = make(map[string]uint64, len(downloads))
+	for _, torrent := range downloads {
+		w.downloads[torrent.Hash] = torrent.Finished
+	}
 	for _, torrent := range finished {
-		if torrent.Finished == newest {
-			atNewest = append(atNewest, torrent.Hash)
+		if _, ok := w.downloads[torrent.Hash]; ok { // it finished between the two lists
+			w.downloads[torrent.Hash] = torrent.Finished
 		}
 	}
-	if newest != watermark || !slices.Equal(atNewest, announced) {
-		if err := a.state.update(func(data *stateData) {
-			data.CompletedWatermark, data.CompletedAt = newest, atNewest
-		}); err != nil {
-			a.logger.Printf("[ERROR] saving completed torrents: %s", err)
-		}
-	}
-	return events
+	a.saveCompleted(next, atNext)
+	return events, nil
 }
 
-// torrentEvents returns copies of the torrents that newly have an error, and
-// events for downloads that have made no progress for stallAfter.
-func (w *watcher) torrentEvents(torrents rtapi.Torrents, now time.Time, stallAfter time.Duration) (rtapi.Torrents, []event) {
-	var fresh rtapi.Torrents
-	var events []event
-	errored := make(map[string]bool)
-	progress := make(map[string]progressMark)
+// finishedSince returns the torrents that finished at time or later.
+func finishedSince(torrents rtapi.Torrents, time uint64) rtapi.Torrents {
+	return filterTorrents(torrents, func(torrent *rtapi.Torrent) bool { return torrent.Finished >= time })
+}
+
+// newestFinish returns the latest time up to latest that one of torrents
+// finished at, or 0 when none did.
+func newestFinish(torrents rtapi.Torrents, latest uint64) uint64 {
+	var newest uint64
 	for _, torrent := range torrents {
-		if torrent.State == rtapi.Error {
-			errored[torrent.Hash] = true
-			if w.started && !w.errored[torrent.Hash] {
-				copied := *torrent // the list is shared, and the copy gets a tracker
-				fresh = append(fresh, &copied)
-			}
+		if torrent.Finished <= latest {
+			newest = max(newest, torrent.Finished)
 		}
-		if stateOf(torrent) != rtapi.Leeching || stallAfter <= 0 {
-			continue
-		}
+	}
+	return newest
+}
+
+// saveCompleted keeps the watermark of completedEvents, and the torrents
+// announced that finished then or later, if they changed.
+func (a *application) saveCompleted(watermark uint64, announced []string) {
+	slices.Sort(announced)
+	changed := false
+	a.state.read(func(data *stateData) {
+		changed = data.CompletedWatermark != watermark || !slices.Equal(data.CompletedAt, announced)
+	})
+	if !changed {
+		return
+	}
+	if err := a.state.update(func(data *stateData) { data.CompletedWatermark, data.CompletedAt = watermark, announced }); err != nil {
+		a.logger.Printf("[ERROR] saving completed torrents: %s", err)
+	}
+}
+
+// stalledEvents announces downloads that have made no progress for stallAfter,
+// whatever their trackers say meanwhile.
+func (w *watcher) stalledEvents(downloads rtapi.Torrents, now time.Time, stallAfter time.Duration) []event {
+	var events []event
+	progress := make(map[string]progressMark)
+	for _, torrent := range downloads {
 		mark, seen := w.progress[torrent.Hash]
 		switch {
 		case !seen || mark.completed != torrent.Completed:
@@ -315,20 +433,27 @@ func (w *watcher) torrentEvents(torrents rtapi.Torrents, now time.Time, stallAft
 		}
 		progress[torrent.Hash] = mark
 	}
-	w.errored, w.progress = errored, progress
-	return fresh, events
+	w.progress = progress
+	return events
 }
 
-// errorEvents announces fresh, the torrents that newly have errors. An error
-// whose tracker and message were announced lately waits until the hold ends,
-// and then comes with the others that came meanwhile, unless it has cleared.
-// A tracker that fails for every torrent is so announced once rather than
-// for each torrent, however slowly they report the failure.
-func (a *application) errorEvents(ctx context.Context, w *watcher, fresh, torrents rtapi.Torrents, now time.Time) []event {
-	if !a.wants(eventErrors) {
-		w.notices = nil
-		return nil
+// errorEvents announces the errors that are new among errored, the torrents
+// that have one. An error whose tracker and message were announced lately
+// waits until the hold ends, and then comes with the others that came
+// meanwhile, unless it has cleared. A tracker that fails for every torrent is
+// so announced once rather than for each torrent, however slowly they report
+// the failure.
+func (a *application) errorEvents(ctx context.Context, w *watcher, errored rtapi.Torrents, now time.Time) []event {
+	var fresh rtapi.Torrents
+	current := make(map[string]*rtapi.Torrent, len(errored))
+	has := make(map[string]bool, len(errored))
+	for _, torrent := range errored {
+		current[torrent.Hash], has[torrent.Hash] = torrent, true
+		if w.errored != nil && !w.errored[torrent.Hash] {
+			fresh = append(fresh, torrent)
+		}
 	}
+	w.errored = has
 	if len(fresh) > 0 {
 		if err := a.rtorrent.TrackersContext(ctx, fresh); err != nil {
 			a.logger.Printf("[ERROR] trackers of torrents with new errors: %s", err)
@@ -357,10 +482,6 @@ func (a *application) errorEvents(ctx context.Context, w *watcher, fresh, torren
 		announce(torrent)
 	}
 	// When a hold ends, the errors it held come, unless they have cleared.
-	current := make(map[string]*rtapi.Torrent, len(torrents))
-	for _, torrent := range torrents {
-		current[torrent.Hash] = torrent
-	}
 	for _, key := range slices.SortedFunc(maps.Keys(w.notices), compareErrorKeys) {
 		notice := w.notices[key]
 		if now.Before(notice.until) {
@@ -368,10 +489,9 @@ func (a *application) errorEvents(ctx context.Context, w *watcher, fresh, torren
 		}
 		waiting := false
 		for _, hash := range slices.Sorted(maps.Keys(notice.held)) {
-			if torrent := current[hash]; torrent != nil && torrent.State == rtapi.Error {
-				copied := *torrent
-				copied.Tracker = notice.held[hash].Tracker
-				announce(&copied)
+			if torrent := current[hash]; torrent != nil {
+				torrent.Tracker = notice.held[hash].Tracker
+				announce(torrent)
 				waiting = true
 			}
 		}
@@ -433,13 +553,9 @@ func errorGroups(errored rtapi.Torrents) string {
 }
 
 // diskEvents warns once when free space where downloads land drops below
-// lowDisk, and again only after it recovers by a tenth. It looks only while
-// a chat wants to know.
-func (a *application) diskEvents(ctx context.Context, w *watcher, torrents rtapi.Torrents) []event {
-	if a.lowDisk == 0 || !a.wants(eventDisk) {
-		return nil
-	}
-	free, err := a.freeSpace(ctx, torrents)
+// lowDisk, and again only after it recovers by a tenth.
+func (a *application) diskEvents(ctx context.Context, w *watcher, downloads rtapi.Torrents) []event {
+	free, err := a.freeSpace(ctx, downloads)
 	switch {
 	case err != nil:
 	case free < a.lowDisk && !w.lowDisk:
@@ -452,35 +568,30 @@ func (a *application) diskEvents(ctx context.Context, w *watcher, torrents rtapi
 }
 
 // freeSpace returns the free disk space where rTorrent saves data: the least
-// it reports where up to maxDiskChecks of spaceTorrents keep theirs, asked in
-// one request.
-func (a *application) freeSpace(ctx context.Context, torrents rtapi.Torrents) (uint64, error) {
-	check := spaceTorrents(torrents)
-	if len(check) == 0 {
+// it reports where up to maxDiskChecks torrents keep theirs. It learns where a
+// torrent's data is only when it opens the torrent, and reports 0 until then;
+// active torrents are always open. The torrents that download now come first,
+// as they are what fills the disk, and then those that upload.
+func (a *application) freeSpace(ctx context.Context, downloads rtapi.Torrents) (uint64, error) {
+	hashes := hashesOf(downloads)
+	for _, where := range []rtapi.Condition{rtapi.IsTransferring, rtapi.IsActive} {
+		if len(hashes) > 0 {
+			break
+		}
+		torrents, err := a.rtorrent.ListContext(ctx, rtapi.ListOptions{Where: where, Fields: rtapi.FieldHash})
+		if err != nil {
+			return 0, err
+		}
+		hashes = hashesOf(torrents)
+	}
+	if len(hashes) == 0 {
 		return 0, errors.New("no active torrent to ask through")
 	}
-	hashes := make([]string, 0, maxDiskChecks)
-	for _, torrent := range check[:min(len(check), maxDiskChecks)] {
-		hashes = append(hashes, torrent.Hash)
-	}
-	spaces, err := a.rtorrent.FreeDiskSpacesContext(ctx, hashes...)
+	spaces, err := a.rtorrent.FreeDiskSpacesContext(ctx, hashes[:min(len(hashes), maxDiskChecks)]...)
 	if err != nil {
 		return 0, err
 	}
 	return slices.Min(spaces), nil
-}
-
-// spaceTorrents returns the torrents through which rTorrent can report free
-// disk space. It learns where a torrent's data is only when it opens the
-// torrent, and reports 0 until then; active torrents are always open.
-// Downloads come first, as they are what fills the disk.
-func spaceTorrents(torrents rtapi.Torrents) rtapi.Torrents {
-	if downloading := filterTorrents(torrents, func(torrent *rtapi.Torrent) bool { return stateOf(torrent) == rtapi.Leeching }); len(downloading) > 0 {
-		return downloading
-	}
-	return filterTorrents(torrents, func(torrent *rtapi.Torrent) bool {
-		return stateOf(torrent) == rtapi.Seeding || torrent.State == rtapi.Error
-	})
 }
 
 // deliver sends each event to the chats subscribed to it.

@@ -192,42 +192,63 @@ type listSpec struct {
 	count int    // how many torrents latest shows
 }
 
+// A listKind is what lists of a kind have in common.
 type listKind struct {
-	label  string // prefixes errors
-	empty  string // the reply when no torrents match
+	label string // prefixes errors
+	empty string // the reply when no torrents match
+	// fields are the parts of torrents that render, and the list's buttons, read.
+	fields rtapi.Fields
 	render func(rtapi.Torrents, map[string]string) string
-	keep   func(torrent *rtapi.Torrent, query string) bool // nil for latest
-	// full lists need what brief ones leave out, such as labels.
-	full bool
+	// filter chooses the torrents a list shows.
+	filter func(spec listSpec) (*filter, error)
 }
 
-func stateIs(state string) func(*rtapi.Torrent, string) bool {
-	return func(torrent *rtapi.Torrent, _ string) bool { return stateOf(torrent) == state }
+// inState is the filter of a list of the torrents in a state, a key of
+// torrentStates.
+func inState(name string) func(listSpec) (*filter, error) {
+	return func(listSpec) (*filter, error) {
+		state := torrentStates[name]
+		return &filter{terms: []filterTerm{always(state.holds)}, fields: state.fields, where: state.where}, nil
+	}
+}
+
+// onTracker is a filter for the torrents whose tracker's host holds chooses.
+func onTracker(holds func(host string) bool) *filter {
+	return &filter{trackers: true, terms: []filterTerm{always(func(torrent *rtapi.Torrent) bool { return holds(trackerHost(torrent.Tracker)) })}}
 }
 
 var listKinds = map[string]listKind{
-	"list": {label: "list", empty: "list: No torrents", render: renderTorrentListWithPrefixes, keep: func(torrent *rtapi.Torrent, query string) bool {
-		return query == "" || strings.Contains(strings.ToLower(trackerHost(torrent.Tracker)), query)
+	"list": {"list", "list: No torrents", rtapi.FieldName, renderTorrentListWithPrefixes, func(spec listSpec) (*filter, error) {
+		if spec.query == "" {
+			return &filter{}, nil
+		}
+		return onTracker(func(host string) bool { return strings.Contains(strings.ToLower(host), spec.query) }), nil
 	}},
-	"down":     {label: "down", empty: "No downloads", render: renderDownloads, keep: stateIs(rtapi.Leeching)},
-	"seeding":  {label: "seeding", empty: "No torrents seeding", render: renderTorrentListWithPrefixes, keep: stateIs(rtapi.Seeding)},
-	"checking": {label: "checking", empty: "No torrents checking", render: renderTorrentListWithPrefixes, keep: stateIs(rtapi.Hashing)},
-	"paused":   {label: "paused", empty: "No paused torrents", render: renderTorrentDetailsWithPrefixes, keep: stateIs(rtapi.Stopped)},
-	"errors":   {label: "errors", empty: "No errors", render: renderTorrentErrors, keep: stateIs(rtapi.Error)},
-	// A search's query is a filter, which listTorrents applies.
-	"search": {label: "search", empty: "No matches", render: renderTorrentListWithPrefixes},
-	"latest": {label: "latest", empty: "latest: No torrents", render: renderTorrentListWithPrefixes, full: true},
+	"down":     {"down", "No downloads", downloadFields, renderDownloads, inState("downloading")},
+	"seeding":  {"seeding", "No torrents seeding", rtapi.FieldName, renderTorrentListWithPrefixes, inState("seeding")},
+	"checking": {"checking", "No torrents checking", rtapi.FieldName, renderTorrentListWithPrefixes, inState("checking")},
+	"paused": {"paused", "No paused torrents", detailFields, renderTorrentDetailsWithPrefixes, func(listSpec) (*filter, error) {
+		return &filter{terms: []filterTerm{always(stateIs(rtapi.Stopped))}, fields: rtapi.FieldState, where: &rtapi.IsInactive}, nil
+	}},
+	"errors":       {"errors", "No errors", errorFields, renderTorrentErrors, inState("error")},
+	"unregistered": {"unregistered", "No unregistered torrents", errorFields, renderTorrentErrors, inState("unregistered")},
+	// A search's query is a filter.
+	"search": {"search", "No matches", rtapi.FieldName, renderTorrentListWithPrefixes, func(spec listSpec) (*filter, error) {
+		return parseFilter(spec.query)
+	}},
+	"latest": {"latest", "latest: No torrents", rtapi.FieldName, renderTorrentListWithPrefixes, func(spec listSpec) (*filter, error) {
+		return &filter{sorted: true, sorting: rtapi.ByAddedRev, limit: spec.count, fields: rtapi.FieldAdded}, nil
+	}},
 	// A label list's query is the label, as it is; "" lists torrents
 	// without a label.
-	"label": {label: "labels", empty: "No torrent has this label", render: renderTorrentListWithPrefixes, full: true, keep: func(torrent *rtapi.Torrent, query string) bool {
-		return strings.EqualFold(labelOf(torrent), query)
+	"label": {"labels", "No torrent has this label", rtapi.FieldName, renderTorrentListWithPrefixes, func(spec listSpec) (*filter, error) {
+		return &filter{fields: rtapi.FieldLabel, terms: []filterTerm{always(func(torrent *rtapi.Torrent) bool {
+			return strings.EqualFold(labelOf(torrent), spec.query)
+		})}}, nil
 	}},
 	// A tracker list's query is the tracker's host, as trackerHost names it.
-	"tracker": {label: "trackers", empty: "No torrent has this tracker", render: renderTorrentListWithPrefixes, keep: func(torrent *rtapi.Torrent, query string) bool {
-		return trackerHost(torrent.Tracker) == query
-	}},
-	"unregistered": {label: "unregistered", empty: "No unregistered torrents", render: renderTorrentErrors, keep: func(torrent *rtapi.Torrent, _ string) bool {
-		return unregistered(torrent)
+	"tracker": {"trackers", "No torrent has this tracker", rtapi.FieldName, renderTorrentListWithPrefixes, func(spec listSpec) (*filter, error) {
+		return onTracker(func(host string) bool { return host == spec.query }), nil
 	}},
 }
 
@@ -247,47 +268,41 @@ func renderTorrentErrors(torrents rtapi.Torrents, prefixes map[string]string) st
 	return output.String()
 }
 
-// listTorrents returns the torrents spec selects, with the hash prefixes of
-// every loaded torrent so references stay unique.
-func (a *application) listTorrents(ctx context.Context, chatID int64, spec listSpec) (rtapi.Torrents, map[string]string, error) {
+// listTorrents returns the torrents spec selects, with what the list shows of
+// them and more, and the hash prefixes of every loaded torrent, so that
+// references stay unique.
+func (a *application) listTorrents(ctx context.Context, chatID int64, spec listSpec, more rtapi.Fields) (rtapi.Torrents, map[string]string, error) {
 	kind := listKinds[spec.kind]
-	if spec.kind == "search" {
-		return a.searchTorrents(ctx, chatID, spec.query)
-	}
-	torrents, err := a.torrents(ctx, chatID, kind.full)
+	filter, err := kind.filter(spec)
 	if err != nil {
 		return nil, nil, err
 	}
-	prefixes := hashPrefixes(torrents)
-	if spec.kind == "list" && spec.query != "" || spec.kind == "tracker" {
-		if err := a.rtorrent.TrackersContext(ctx, torrents); err != nil {
-			return nil, nil, err
-		}
+	options := rtapi.ListOptions{Fields: kind.fields | filter.fields | more, Trackers: filter.trackers}
+	if filter.where != nil {
+		options.Where = *filter.where
 	}
-	if kind.keep == nil {
-		torrents = slices.Clone(torrents)
-		slices.SortStableFunc(torrents, newestFirst)
-		return torrents[:min(spec.count, len(torrents))], prefixes, nil
+	torrents, err := a.torrents(ctx, chatID, options)
+	if err != nil {
+		return nil, nil, err
 	}
-	return filterTorrents(torrents, func(torrent *rtapi.Torrent) bool { return kind.keep(torrent, spec.query) }), prefixes, nil
+	chosen := filter.apply(torrents, a.clock())
+	if filter.where == nil {
+		return chosen, hashPrefixes(torrents), nil
+	}
+	if len(chosen) == 0 {
+		return nil, nil, nil
+	}
+	prefixes, err := a.prefixes(ctx)
+	return chosen, prefixes, err
 }
 
-// searchTorrents returns the torrents a filter chooses, as listTorrents does.
-func (a *application) searchTorrents(ctx context.Context, chatID int64, query string) (rtapi.Torrents, map[string]string, error) {
-	filter, err := parseFilter(query)
+// prefixes returns the hash prefixes of every loaded torrent.
+func (a *application) prefixes(ctx context.Context) (map[string]string, error) {
+	hashes, err := a.rtorrent.HashesContext(ctx)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	torrents, err := a.torrents(ctx, chatID, filter.full)
-	if err != nil {
-		return nil, nil, err
-	}
-	if filter.trackers {
-		if err := a.rtorrent.TrackersContext(ctx, torrents); err != nil {
-			return nil, nil, err
-		}
-	}
-	return filter.apply(torrents, a.clock()), hashPrefixes(torrents), nil
+	return prefixesOf(hashes), nil
 }
 
 func button(text, data string) models.InlineKeyboardButton {
@@ -349,7 +364,7 @@ func (a *application) renderList(spec listSpec, torrents rtapi.Torrents, prefixe
 // showList answers a list command with the first page of the list.
 func (a *application) showList(ctx context.Context, chatID int64, spec listSpec) {
 	kind := listKinds[spec.kind]
-	torrents, prefixes, err := a.listTorrents(ctx, chatID, spec)
+	torrents, prefixes, err := a.listTorrents(ctx, chatID, spec, 0)
 	if err != nil {
 		a.send(ctx, chatID, kind.label+": "+plainError(err))
 		return
@@ -529,9 +544,12 @@ func (a *application) pressButton(ctx context.Context, query *models.CallbackQue
 		if scr.list == nil {
 			break
 		}
-		torrents, prefixes, err := a.listTorrents(ctx, key.chatID, *scr.list)
+		torrents, prefixes, err := a.listTorrents(ctx, key.chatID, *scr.list, 0)
 		if err != nil {
 			return plainError(err), true
+		}
+		if len(torrents) == 0 {
+			return a.redrawList(ctx, key, *scr.list, scr.page, "") // which says so
 		}
 		a.send(ctx, key.chatID, listKinds[scr.list.kind].render(torrents, prefixes))
 		return "", false
@@ -644,12 +662,12 @@ func (a *application) cardAction(ctx context.Context, key screenKey, scr *screen
 		return a.redrawCard(ctx, key, &next, "")
 	}
 	if action == "label" {
-		all, err := a.rtorrent.ListContext(ctx, rtapi.ListOptions{})
+		choices, err := a.labelChoices(ctx)
 		if err != nil {
 			return plainError(err), true
 		}
 		next := *scr
-		next.confirm, next.picks = "label", labelChoices(all)
+		next.confirm, next.picks = "label", choices
 		return a.redrawCard(ctx, key, &next, "")
 	}
 	torrent, err := a.rtorrent.GetTorrentContext(ctx, scr.hash)
@@ -717,7 +735,7 @@ func (a *application) confirmRemoval(ctx context.Context, key screenKey, scr *sc
 
 // redrawList shows a page of a list in an existing message.
 func (a *application) redrawList(ctx context.Context, key screenKey, spec listSpec, page int, toast string) (string, bool) {
-	torrents, prefixes, err := a.listTorrents(ctx, key.chatID, spec)
+	torrents, prefixes, err := a.listTorrents(ctx, key.chatID, spec, 0)
 	if err != nil {
 		return plainError(err), true
 	}

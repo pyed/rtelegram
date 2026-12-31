@@ -143,7 +143,7 @@ func (a *application) pressBulk(ctx context.Context, key screenKey, scr *screen,
 	if scr.list == nil || action != bulkMenu && !a.bulkAllows(*scr.list, action) {
 		return "This button no longer applies.", true
 	}
-	torrents, _, err := a.listTorrents(ctx, key.chatID, *scr.list)
+	torrents, _, err := a.listTorrents(ctx, key.chatID, *scr.list, 0)
 	if err != nil {
 		return plainError(err), true
 	}
@@ -167,7 +167,8 @@ func (a *application) pressBulkAction(ctx context.Context, key screenKey, scr *s
 // still shows.
 func (a *application) redrawBulk(ctx context.Context, key screenKey, scr *screen, toast string) (string, bool) {
 	bulk := scr.bulk
-	current, _, err := a.listTorrents(ctx, key.chatID, bulk.spec)
+	// The question whether to delete data says how much there is.
+	current, _, err := a.listTorrents(ctx, key.chatID, bulk.spec, rtapi.FieldSize)
 	if err != nil {
 		return plainError(err), true
 	}
@@ -179,11 +180,9 @@ func (a *application) redrawBulk(ctx context.Context, key screenKey, scr *screen
 	var text string
 	var keyboard *models.InlineKeyboardMarkup
 	if bulk.action == bulkPick {
-		all, err := a.rtorrent.ListContext(ctx, rtapi.ListOptions{})
-		if err != nil {
+		if next.picks, err = a.labelChoices(ctx); err != nil {
 			return plainError(err), true
 		}
-		next.picks = labelChoices(all)
 		text = fmt.Sprintf("Label %s: choose a label, or reply to this message with a new one.%s", bulk.spec.describe(len(targets)), namesOf(targets))
 		rows := append(renderLabelPicker(next.picks, true), []models.InlineKeyboardButton{button("« Back", "back")})
 		keyboard = &models.InlineKeyboardMarkup{InlineKeyboard: rows}
@@ -281,7 +280,7 @@ func (a *application) confirmBulk(ctx context.Context, key screenKey, scr *scree
 // runBulk does a bulk action on those of the torrents noted that the list
 // still shows, and says what happened.
 func (a *application) runBulk(ctx context.Context, chatID int64, bulk *bulkAction) string {
-	current, _, err := a.listTorrents(ctx, chatID, bulk.spec)
+	current, _, err := a.listTorrents(ctx, chatID, bulk.spec, 0)
 	if err != nil {
 		return "Nothing was done: " + plainError(err)
 	}

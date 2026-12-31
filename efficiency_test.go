@@ -16,7 +16,7 @@ import (
 // them may ask for them.
 func TestOnlyTrackerRepliesFetchTrackers(t *testing.T) {
 	app, telegramFake, rtorrentFake := buttonApp(t, handlerTorrents())
-	for _, text := range []string{"list", "down", "seeding", "paused", "checking", "errors", "active", "head", "tail",
+	for _, text := range []string{"list", "down", "seeding", "paused", "checking", "errors", "active",
 		"search deb", "latest", "count", "speed", "sort name", "unregistered", "labels", "labels -", "status", "traffic"} {
 		command(app, text)
 		drain(telegramFake)
@@ -56,6 +56,71 @@ func TestOnlyTrackerRepliesFetchTrackers(t *testing.T) {
 	}
 	if fetched := len(rtorrentFake.called("t.url")) - before; fetched != 1 {
 		t.Fatalf("info fetched %d trackers, want only its torrent's", fetched)
+	}
+}
+
+// The checks that come round every half a minute to five have rTorrent describe
+// the torrents that matter to them, not every torrent, most of which rest.
+func TestTheChecksDescribeFewTorrents(t *testing.T) {
+	const resting = 400
+	torrents := statusTorrents()
+	for i := range resting {
+		torrents = append(torrents, &rtapi.Torrent{Name: fmt.Sprint("resting ", i), Hash: hashOf(fmt.Sprint(i)), State: rtapi.Seeding, Finished: uint64(1000 + i), Started: 1})
+	}
+	app, telegramFake, rtorrentFake := buttonApp(t, torrents)
+	app.stallAfter, app.lowDisk = time.Hour, 1<<30
+	rtorrentFake.set(func(f *fakeRtorrent) { f.freeSpace = 1 << 40 })
+	ctx, w := context.Background(), &watcher{}
+	subscribe(t, app, 111, eventCompleted, eventErrors, eventStalled, eventDisk, eventRtorrent)
+	command(app, "status")
+	drain(telegramFake)
+	app.checkEvents(ctx, w, day(1, 10, 0))
+
+	cost := func(check func()) (values int, trackers int) {
+		calls := rtorrentFake.countCalls("t.url")
+		rtorrentFake.takeListed()
+		check()
+		for _, count := range rtorrentFake.takeListed() {
+			values += count
+		}
+		return values, rtorrentFake.countCalls("t.url") - calls
+	}
+	// Three torrents that lack something, one that finished last, and two
+	// errors.
+	if values, trackers := cost(func() { app.checkEvents(ctx, w, day(1, 10, 1)) }); values > 80 || trackers != 0 {
+		t.Errorf("a check for notifications listed %d values, and %d trackers", values, trackers)
+	}
+	if values, trackers := cost(func() { app.checkStatus(ctx, day(1, 10, 1)) }); values > 50 || trackers != 0 {
+		t.Errorf("a status message listed %d values, and %d trackers", values, trackers)
+	}
+	if values, _ := cost(func() { app.countTraffic(ctx, day(1, 10, 1)) }); values != 4*len(torrents) {
+		t.Errorf("the traffic count listed %d values, want 4 of each torrent", values)
+	}
+	if values, _ := cost(func() { command(app, "active") }); values > 40+len(torrents) {
+		t.Errorf("/active listed %d values, want the few active torrents, and the hashes", values)
+	}
+	if values, _ := cost(func() { command(app, "down") }); values > 40+len(torrents) {
+		t.Errorf("/down listed %d values, want the few downloads, and the hashes", values)
+	}
+	if values, _ := cost(func() { command(app, "head 3") }); values > 3*len(torrents) {
+		t.Errorf("/head 3 listed %d values, want the names and hashes", values)
+	}
+	rtorrentFake.set(func(f *fakeRtorrent) { f.torrents[len(f.torrents)-1].State = rtapi.Complete })
+	if values, _ := cost(func() { command(app, "paused") }); values > 40+len(torrents) {
+		t.Errorf("/paused listed %d values, want the one that is, and the hashes", values)
+	}
+	// Of many torrents it asks in one list, not for each.
+	names := rtorrentFake.countCalls("d.name")
+	command(app, "head 300")
+	if asked := rtorrentFake.countCalls("d.name") - names; asked != 0 {
+		t.Errorf("/head 300 asked for the names of %d torrents one by one", asked)
+	}
+	// Without downloads, the space is asked for through the few that upload.
+	rtorrentFake.set(func(f *fakeRtorrent) {
+		f.torrents = filterTorrents(f.torrents, func(torrent *rtapi.Torrent) bool { return torrent.State == rtapi.Seeding })
+	})
+	if values, _ := cost(func() { app.checkEvents(ctx, w, day(1, 10, 2)) }); values > 80 {
+		t.Errorf("without downloads, a check for notifications listed %d values", values)
 	}
 }
 
@@ -121,6 +186,17 @@ func TestAddConfirmationReportsTheNewestOfSeveral(t *testing.T) {
 	app.add(context.Background(), 111, []string{"https://tracker.example/linked.torrent"})
 	if text := nextSent(t, telegramFake).text; text != "Added: <bbb> linked" {
 		t.Fatalf("reply = %q", text)
+	}
+	app.wg.Wait()
+
+	// A magnet link has the hash, so nothing else that comes is taken for it.
+	rtorrentFake.onLoad(func(string) *rtapi.Torrent {
+		rtorrentFake.torrents = append(rtorrentFake.torrents, &rtapi.Torrent{Name: "newest", Hash: strings.Repeat("E", 40), Age: 900})
+		return &rtapi.Torrent{Name: "by magnet", Hash: strings.Repeat("D", 40), Age: 800}
+	})
+	app.add(context.Background(), 111, []string{"magnet:?xt=urn:btih:" + strings.Repeat("D", 40)})
+	if text := nextSent(t, telegramFake).text; text != "Added: <ddd> by magnet" {
+		t.Fatalf("reply to a magnet link = %q", text)
 	}
 	app.wg.Wait()
 }

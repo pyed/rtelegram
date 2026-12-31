@@ -227,6 +227,38 @@ func TestLiveUpdatesEditTheReply(t *testing.T) {
 	}
 }
 
+// A live list learns the hashes again, to cut them, only when a torrent comes
+// that it does not know.
+func TestLiveListsKnowNewTorrents(t *testing.T) {
+	old := &rtapi.Torrent{Name: "old", Hash: "ABCDE1" + strings.Repeat("0", 34), State: rtapi.Seeding, UpRate: 1}
+	app, telegramFake, rtorrentFake := buttonApp(t, rtapi.Torrents{old})
+	app.noLive, app.interval, app.duration = false, time.Millisecond, 6
+	looks, hashLists := 0, 0
+	rtorrentFake.set(func(f *fakeRtorrent) {
+		f.onCall = func(method string) {
+			switch method {
+			case "d.multicall.filtered":
+				if looks++; looks == 4 {
+					f.torrents = append(f.torrents, &rtapi.Torrent{Name: "new", Hash: "ABCDE2" + strings.Repeat("0", 34), State: rtapi.Seeding, UpRate: 2})
+				}
+			case "d.multicall2":
+				hashLists++
+			}
+		}
+	})
+	command(app, "active")
+	if first := nextSent(t, telegramFake); !strings.HasPrefix(first.text, "<abc> old\n") {
+		t.Fatalf("first = %q", first.text)
+	}
+	app.wg.Wait()
+	if edit := lastEdit(t, telegramFake); !strings.Contains(edit.text, "<abcde1> old\n") || !strings.Contains(edit.text, "<abcde2> new\n") {
+		t.Errorf("once another came = %q", edit.text)
+	}
+	if looks != 7 || hashLists != 2 {
+		t.Errorf("listed the active torrents %d times, and every hash %d times, want 7 and 2", looks, hashLists)
+	}
+}
+
 // rTorrent loads every torrent again when it restarts, so when it loaded them
 // says little: latest, sort age, and cards go by when torrents first started,
 // and by when they were loaded only for those never started.
