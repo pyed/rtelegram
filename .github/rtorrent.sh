@@ -26,7 +26,10 @@ with socket.socket(socket.AF_UNIX) as rtorrent:
     rtorrent.connect(sys.argv[1])
     rtorrent.sendall(b"%d:%s,%s" % (len(headers), headers, body))
     answer = b"".join(iter(lambda: rtorrent.recv(1 << 16), b""))
-print(xmlrpc.client.loads(answer.partition(b"\r\n\r\n")[2])[0][0])
+try:
+    print(xmlrpc.client.loads(answer.partition(b"\r\n\r\n")[2])[0][0])
+except xmlrpc.client.Fault as fault:
+    sys.exit(f"{sys.argv[2:]}: {fault.faultString}")
 PYTHON
 }
 
@@ -43,6 +46,9 @@ install)
   arch) printf 'FROM archlinux\nRUN pacman -Syu --noconfirm rtorrent\n' | docker build -q -t rtorrent - ;;
   esac
   mkdir -p "$rt"
+  # Recent versions buffer log output until shutdown unless asked to flush.
+  open_log=log.open_file
+  if [ "$FROM" = arch ]; then open_log=log.open_file.flush; fi
   cat > "$rt/rtorrent.rc" <<RC
 directory.default.set = $rt/downloads
 session.path.set = $rt/session
@@ -53,7 +59,7 @@ protocol.pex.set = no
 protocol.encryption.set = none
 trackers.use_udp.set = no
 system.daemon.set = true
-log.open_file = "log", $rt/rtorrent.log
+$open_log = "log", $rt/rtorrent.log
 RC
   ;;
 
@@ -79,7 +85,7 @@ start)
   fi
   # A version refuses the names of groups that only others have.
   for group in ${LOG-}; do
-    ask log.add_output "" "$group" log > /dev/null 2>&1 || true
+    ask log.add_output "" "$group" log > /dev/null || continue
   done
   ;;
 

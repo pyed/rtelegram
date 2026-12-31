@@ -470,12 +470,12 @@ func weigh(units []*spaceUnit, files map[fileID]*linkedFile) (frees, holds uint6
 // the torrents it matches now, and only those that before has, too. It says
 // what came of it, or "" when that is nothing new, and whether something went
 // wrong. acted says that torrents may have been removed.
-func (a *application) keepSpace(ctx context.Context, now time.Time, rule torrentRule, memory *ruleMemory, targets, all rtapi.Torrents, before map[string]bool) (text string, problem, acted bool) {
+func (a *application) keepSpace(ctx context.Context, now time.Time, rule torrentRule, memory *ruleMemory, targets, all rtapi.Torrents, eligible func(*rtapi.Torrent) bool) (text string, problem, acted bool) {
 	if memory.readings == nil {
 		memory.readings = make(map[string]reading)
 	}
 	maps.DeleteFunc(memory.readings, func(_ string, reading reading) bool { return !recent(reading.at, now) })
-	due := filterTorrents(targets, func(torrent *rtapi.Torrent) bool { return before[torrent.Hash] })
+	due := filterTorrents(targets, eligible)
 	plan, err := a.planSpace(ctx, now, rule, due, all, rule.limit()-a.removedLately(rule, now), memory.readings)
 	if err != nil {
 		if text = "Nothing was done: " + plainError(err) + "."; !memory.news("error", text) {
@@ -642,7 +642,8 @@ func (a *application) keepNow(ctx context.Context, rule torrentRule, hashes []st
 		return "Nothing was done: " + plainError(err)
 	}
 	now := a.clock()
-	text, _, _ := a.keepSpace(ctx, now, rule, &ruleMemory{}, rule.targets(filter, torrents, now), torrents, hashSet(hashes))
+	shown := hashSet(hashes)
+	text, _, _ := a.keepSpace(ctx, now, rule, &ruleMemory{}, rule.targets(filter, torrents, now), torrents, func(t *rtapi.Torrent) bool { return shown[t.Hash] })
 	return cmp.Or(text, "There is nothing to remove any more.")
 }
 

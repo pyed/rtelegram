@@ -122,7 +122,11 @@ jobs:
         env:
           RTELEGRAM_TEST_RTORRENT: ${{ runner.temp }}/rtorrent/rpc.socket
           RTELEGRAM_TEST_CONTROL: ${{ github.workspace }}/.github/rtorrent.sh
+          RTELEGRAM_TEST_PEER: 192.0.2.1
         run: |
+          # New libtorrent rejects tracker peers in 127/8. Keep the test peer
+          # on this runner's loopback interface with a TEST-NET address.
+          sudo ip address add "$RTELEGRAM_TEST_PEER/32" dev lo
           rtorrent() { bash "$RTELEGRAM_TEST_CONTROL" "$1"; }
           integration() { rtorrent start && go test -count=1 -run Integration -v .; }
           integration || { rtorrent froze && integration; }

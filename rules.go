@@ -71,7 +71,7 @@ type torrentRule struct {
 type ruleMemory struct {
 	// matched are the torrents that a rule which removes them found at the
 	// last check.
-	matched map[string]bool
+	matched ruleMatches
 	// told are the problems it told of, by torrent's hash or by kind, so that
 	// each is told once.
 	told map[string]string
@@ -288,6 +288,9 @@ func (r torrentRule) targets(filter *filter, torrents rtapi.Torrents, now time.T
 func (a *application) ruleTorrents(ctx context.Context, rules []torrentRule) (rtapi.Torrents, error) {
 	options := rtapi.ListOptions{Fields: rtapi.FieldName | rtapi.FieldState}
 	for _, rule := range rules {
+		if rule.removes() {
+			options.Fields |= rtapi.FieldAdded // match the same load twice
+		}
 		switch rule.Action {
 		case bulkLabel:
 			options.Fields |= rtapi.FieldLabel
@@ -296,7 +299,7 @@ func (a *application) ruleTorrents(ctx context.Context, rules []torrentRule) (rt
 		case bulkDelData:
 			options.Fields |= rtapi.FieldSize
 			if rule.Keep > 0 {
-				options.Fields |= rtapi.FieldAdded | rtapi.FieldPath
+				options.Fields |= rtapi.FieldPath
 			}
 		}
 		if filter, err := rule.parseFilter(); err == nil {
@@ -397,7 +400,7 @@ func (a *application) applyRules(ctx context.Context, now time.Time, rules []tor
 			continue
 		}
 		if rule.Keep > 0 {
-			text, problem, acted := a.keepSpace(ctx, now, rule, memory, targets, torrents, before)
+			text, problem, acted := a.keepSpace(ctx, now, rule, memory, targets, torrents, before.contains)
 			if text != "" {
 				say(problem, text)
 			}
@@ -435,28 +438,38 @@ func (a *application) applyRules(ctx context.Context, now time.Time, rules []tor
 
 // match notes the torrents a rule matches now, and returns the hashes of those
 // it matched at the last check.
-func (m *ruleMemory) match(matching rtapi.Torrents) (before map[string]bool) {
+func (m *ruleMemory) match(matching rtapi.Torrents) (before ruleMatches) {
 	before = m.matched
-	m.matched = make(map[string]bool, len(matching))
+	m.matched = make(ruleMatches, len(matching))
 	for _, torrent := range matching {
-		m.matched[torrent.Hash] = true
+		m.matched[torrent.Hash] = torrent.Age
 	}
 	for hash := range m.told {
-		if before[hash] && !m.matched[hash] {
+		_, was := before[hash]
+		if _, still := m.matched[hash]; was && !still {
 			delete(m.told, hash) // it is news again if it comes back
 		}
 	}
 	return before
 }
 
+// A removal requires the same load at both checks. This also protects a
+// torrent someone removed and added again between checks.
+type ruleMatches map[string]uint64
+
+func (matches ruleMatches) contains(torrent *rtapi.Torrent) bool {
+	date, ok := matches[torrent.Hash]
+	return ok && date == torrent.Age
+}
+
 // due returns those of matching, the torrents a rule that removes them
 // matches now, that it is to remove: the ones it matched at the last check
 // too. When they, and those it removed in the last day, are more than it may
 // remove, it is none, and tooMany says so.
-func (m *ruleMemory) due(rule torrentRule, matching rtapi.Torrents, before map[string]bool, removed int) (due rtapi.Torrents, tooMany string) {
+func (m *ruleMemory) due(rule torrentRule, matching rtapi.Torrents, before ruleMatches, removed int) (due rtapi.Torrents, tooMany string) {
 	if len(matching)+removed <= rule.limit() {
 		delete(m.told, "max")
-		return filterTorrents(matching, func(torrent *rtapi.Torrent) bool { return before[torrent.Hash] }), ""
+		return filterTorrents(matching, before.contains), ""
 	}
 	matches := "It matches " + plural(len(matching), "torrent")
 	if removed > 0 {
@@ -543,7 +556,7 @@ func (a *application) inVainText(rule torrentRule, torrents rtapi.Torrents) stri
 // them matches now, that it has not told of: the ones it matched at the last
 // check too, as a speed is what it is for a moment. One it told of is news again
 // once it has not matched for a day.
-func (a *application) newMatches(now time.Time, rule torrentRule, matching rtapi.Torrents, before map[string]bool) (found rtapi.Torrents) {
+func (a *application) newMatches(now time.Time, rule torrentRule, matching rtapi.Torrents, before ruleMatches) (found rtapi.Torrents) {
 	a.state.change(func(data *stateData) {
 		if ruleIndex(data.Rules, rule.Name) < 0 {
 			return // it was deleted meanwhile
@@ -557,7 +570,7 @@ func (a *application) newMatches(now time.Time, rule torrentRule, matching rtapi
 		for _, torrent := range matching {
 			mark := hashMark(torrent.Hash)
 			if _, known := told[mark]; !known {
-				if !before[torrent.Hash] {
+				if _, matched := before[torrent.Hash]; !matched {
 					continue
 				}
 				found = append(found, torrent)

@@ -427,7 +427,7 @@ func TestRulesThatTell(t *testing.T) {
 	if _, found, err := bench.app.dropRule("RICH"); !found || err != nil || len(bench.app.state.data.Told) != 0 {
 		t.Fatalf("deleted: %v, %v, and kept %v", found, err, bench.app.state.data.Told)
 	}
-	if found := bench.app.newMatches(bench.now, rule, torrents, map[string]bool{torrents[0].Hash: true}); found != nil || len(bench.app.state.data.Told) != 0 {
+	if found := bench.app.newMatches(bench.now, rule, torrents, ruleMatches{torrents[0].Hash: torrents[0].Age}); found != nil || len(bench.app.state.data.Told) != 0 {
 		t.Errorf("a rule that was deleted finds %v, and keeps %v", found, bench.app.state.data.Told)
 	}
 }
@@ -500,9 +500,16 @@ func TestRulesRemoveOnlyWhatMatchesTwice(t *testing.T) {
 	}
 	// In a container the restarted rTorrent has the same process ID, but its
 	// totals begin again.
-	bench.rtorrent.set(func(f *fakeRtorrent) { f.totals = [2]uint64{1, 1} })
+	bench.rtorrent.set(func(f *fakeRtorrent) {
+		f.totals = [2]uint64{1, 1}
+		f.torrents[0].Age, f.torrents[1].Age = 10, 10
+	})
 	if sent := bench.check(); len(sent) != 0 || bench.called("d.erase") != "" {
 		t.Fatalf("removed right after rTorrent restarted with the same ID: %q", sent)
+	}
+	bench.rtorrent.set(func(f *fakeRtorrent) { f.torrents[0].Age, f.torrents[1].Age = 20, 20 })
+	if sent := bench.check(); len(sent) != 0 || bench.called("d.erase") != "" {
+		t.Fatalf("removed after a restart without traffic: %q", sent)
 	}
 	if sent := bench.check(); len(sent) != 1 || bench.called("d.erase") != "BC" {
 		t.Fatalf("two checks after the restart = %q", sent)

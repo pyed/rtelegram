@@ -49,10 +49,11 @@ type heldLimits struct {
 	// limit was set for good during them.
 	Spared [2]bool `json:"spared,omitzero"`
 	// PID is rTorrent's process ID when the limits were applied, and Totals its
-	// session totals at the last look. A restart of rTorrent, which changes the
-	// one or lowers the other, puts back the limits in rtorrent.rc.
-	PID    int       `json:"pid,omitempty"`
-	Totals [2]uint64 `json:"totals,omitzero"`
+	// session totals at the last look. Loads helps tell a restart when both
+	// stay the same.
+	PID    int        `json:"pid,omitempty"`
+	Totals [2]uint64  `json:"totals,omitzero"`
+	Loads  loadSample `json:"loads,omitzero"`
 }
 
 // heldLimit is a limit that another took the place of.
@@ -298,7 +299,8 @@ func (a *application) settleLimits(ctx context.Context, now time.Time, change fu
 	if err != nil {
 		return err
 	}
-	restarted := before.held.PID != 0 && !sameRun(before.held.PID, before.held.Totals, stats)
+	reloaded := a.reloaded(ctx, &after.held.Loads)
+	restarted := before.held.PID != 0 && (reloaded || !sameRun(before.held.PID, before.held.Totals, stats))
 	if restarted {
 		// What was set for good during quiet hours is gone, and they are not over.
 		for i, rate := range set {

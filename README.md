@@ -864,7 +864,10 @@ in the bot's time zone.
 
 Both survive a restart of the bot. When rTorrent restarts it goes back to the
 limits in `rtorrent.rc`, so the bot applies those of quiet hours, or set for a
-while, again.
+while, again. The bot checks the process ID, transfer totals, and when
+rTorrent loaded up to two torrents. In a container that reuses the ID,
+an idle restart with no torrents in common can go unnoticed. Removing and
+adding all the sampled torrents again can look like a restart.
 `/quiet` shows the schedule and `/quiet off` removes it, once the normal
 limits are back.
 

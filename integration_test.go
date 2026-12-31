@@ -38,7 +38,9 @@ import (
 // RTELEGRAM_TEST_RTORRENT is the SCGI socket of an rTorrent on this machine
 // with no torrents, whose download directory is empty, and which does not
 // encrypt connections, as the peer here cannot. RTELEGRAM_TEST_CONTROL is a
-// script that stops and starts it when it is given stop and start. CI has both.
+// script that stops and starts it when it is given stop and start. Set
+// RTELEGRAM_TEST_PEER to a local IPv4 address outside 127/8 for libtorrent
+// versions that reject loopback peers.
 func TestIntegrationAgainstRTorrent(t *testing.T) {
 	address := os.Getenv("RTELEGRAM_TEST_RTORRENT")
 	if address == "" {
@@ -891,7 +893,8 @@ const testPieceLength = 16 << 10
 
 func newSwarm(t *testing.T) *swarm {
 	t.Helper()
-	peer, err := net.Listen("tcp4", "127.0.0.1:0")
+	host := cmp.Or(os.Getenv("RTELEGRAM_TEST_PEER"), "127.0.0.1")
+	peer, err := net.Listen("tcp4", net.JoinHostPort(host, "0"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -955,7 +958,7 @@ func (s *swarm) announce(w http.ResponseWriter, request *http.Request) {
 		return
 	}
 	address := s.peer.Addr().(*net.TCPAddr)
-	peers := binary.BigEndian.AppendUint16([]byte{127, 0, 0, 1}, uint16(address.Port))
+	peers := binary.BigEndian.AppendUint16(address.IP.To4(), uint16(address.Port))
 	fmt.Fprintf(w, "d8:intervali1800e5:peers6:%se", peers)
 }
 

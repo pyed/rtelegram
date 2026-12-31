@@ -1069,6 +1069,38 @@ func TestRTorrentOutagesAndRestartsAreAnnounced(t *testing.T) {
 	}
 }
 
+func TestRestartWithoutTrafficOrANewPID(t *testing.T) {
+	torrents := handlerTorrents()
+	torrents[0].Age, torrents[1].Age = 10, 10
+	app, tg, rt := buttonApp(t, torrents)
+	subscribe(t, app, 111, eventRtorrent)
+	w := &watcher{}
+	check := func(want string) {
+		t.Helper()
+		app.checkEvents(t.Context(), w, time.Now())
+		if got := strings.Join(drain(tg), "\n"); got != want {
+			t.Fatalf("announced %q, want %q", got, want)
+		}
+	}
+	check("")
+	rt.set(func(f *fakeRtorrent) { f.torrents[0].Age++ })
+	check("") // only one was loaded again
+	rt.set(func(f *fakeRtorrent) { f.faults = map[string]bool{"d.load_date": true} })
+	check("") // a failed lookup must not lose the sample
+	rt.set(func(f *fakeRtorrent) {
+		f.faults = nil
+		f.torrents[0].Age, f.torrents[1].Age = 20, 20
+	})
+	check("🔄 rTorrent restarted.")
+	check("")
+	rt.set(func(f *fakeRtorrent) { f.torrents = f.torrents[1:] })
+	check("") // losing one torrent is no restart
+	rt.set(func(f *fakeRtorrent) { f.torrents[0].Age++ })
+	check("🔄 rTorrent restarted.")
+	rt.set(func(f *fakeRtorrent) { f.torrents = nil })
+	check("")
+}
+
 // Notifications that could not be sent, as while Telegram is down, are sent
 // at a later check, in order, unless the chat stopped wanting them or they
 // grew too old.

@@ -557,6 +557,26 @@ func TestQuietLimitsReturnAfterRTorrentRestartsWithItsOldID(t *testing.T) {
 	b.checks(1, 1, 7, 0)
 }
 
+func TestBriefLimitReturnsAfterAnIdleRestart(t *testing.T) {
+	b := newLimitBench(t, 12, 0)
+	b.rtorrentFake.set(func(f *fakeRtorrent) {
+		f.torrents = handlerTorrents()[:1]
+		f.torrents[0].Age = 10
+	})
+	b.app.state = &state{path: filepath.Join(t.TempDir(), "state.json")}
+	b.say("limit down 3M for 2h")
+	saved, err := loadState(b.app.state.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.app.state = saved
+	b.set(0, 0)
+	b.rtorrentFake.set(func(f *fakeRtorrent) { f.torrents[0].Age = 20 })
+	b.checks(12, 1, 3, 0)
+	b.set(5, 1)
+	b.checks(12, 2, 5, 1) // a manual change without another restart
+}
+
 // Versions before 3.3.0 kept the limits to restore with the quiet hours, and
 // those before 3.2.0 did not note rTorrent's session totals, or its process.
 func TestQuietHoursOfEarlierVersions(t *testing.T) {

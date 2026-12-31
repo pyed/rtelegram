@@ -90,6 +90,7 @@ type health struct {
 	// look, 0 before the first.
 	pid    int
 	totals [2]uint64
+	loads  loadSample
 	// version is rTorrent's, as GetVersion gives it, or "" when it is not known.
 	version string
 	// downSince is when rTorrent stopped answering, and downTold whether chats
@@ -104,13 +105,56 @@ func sessionTotals(stats *rtapi.Stats) [2]uint64 {
 	return [2]uint64{stats.TotalUp, stats.TotalDown}
 }
 
-// sameRun reports whether stats come from the run of rTorrent that had pid
-// and, later, totals: a restart changes the process ID, and starts the
-// session totals from zero, which in a container, where a restarted rTorrent
-// can get the ID it had, is all that tells.
+// sameRun reports whether the PID and session totals allow this to be the
+// same run. A container may reuse a PID, even with no traffic between runs.
 func sameRun(pid int, totals [2]uint64, stats *rtapi.Stats) bool {
 	now := sessionTotals(stats)
 	return stats.PID == pid && now[0] >= totals[0] && now[1] >= totals[1]
+}
+
+// A loadSample remembers when this run of rTorrent loaded a couple of torrents.
+// A restart loads both anew. Someone removing and adding just one leaves the
+// other's date alone.
+type loadSample [2]struct {
+	Hash string `json:"hash"`
+	Date uint64 `json:"date"`
+}
+
+// reloaded updates sample and reports whether every torrent still there was
+// loaded later. A missing torrent or a failed lookup alone proves nothing.
+func (a *application) reloaded(ctx context.Context, sample *loadSample) bool {
+	var hashes []string
+	for _, old := range sample {
+		if old.Hash != "" {
+			hashes = append(hashes, old.Hash)
+		}
+	}
+	if len(hashes) == 0 {
+		all, err := a.rtorrent.HashesContext(ctx)
+		if err != nil || len(all) == 0 {
+			return false
+		}
+		hashes = all[:min(len(all), len(sample))]
+	}
+	dates, err := a.rtorrent.LoadDatesContext(ctx, hashes...)
+	if err != nil {
+		return false
+	}
+	var next loadSample
+	n := 0
+	later := len(dates) > 0
+	for i, hash := range hashes {
+		date, ok := dates[hash]
+		if !ok {
+			continue
+		}
+		old := sample[i]
+		later = later && old.Hash == hash && old.Date != 0 && date > old.Date
+		next[n].Hash, next[n].Date = hash, date
+		n++
+	}
+	*sample = next
+	return later
 }
 
 // An errorNotice holds back new errors with the tracker and message of ones
@@ -235,7 +279,7 @@ func (a *application) findEvents(ctx context.Context, w *watcher, wanted map[str
 }
 
 // healthEvents tells when rTorrent has not answered for downAfter, when it
-// answers again, and when it has restarted, which changes its process ID.
+// answers again, and when it has restarted.
 // It reports whether rTorrent answered.
 func (a *application) healthEvents(ctx context.Context, h *health, now time.Time) ([]event, bool) {
 	stats, err := a.rtorrent.StatsContext(ctx)
@@ -258,7 +302,9 @@ func (a *application) healthEvents(ctx context.Context, h *health, now time.Time
 		}
 		return []event{{kind: eventRtorrent, text: text}}, false
 	}
-	restarted := h.pid != 0 && !sameRun(h.pid, h.totals, stats)
+	loads := h.loads
+	reloaded := a.reloaded(ctx, &loads)
+	restarted := h.pid != 0 && (reloaded || !sameRun(h.pid, h.totals, stats))
 	var events []event
 	switch {
 	case h.downTold:
@@ -275,7 +321,7 @@ func (a *application) healthEvents(ctx context.Context, h *health, now time.Time
 	if version == "" || restarted {
 		version, _ = a.rtorrent.GetVersionContext(ctx) // an outage says less without it
 	}
-	*h = health{pid: stats.PID, totals: sessionTotals(stats), version: version}
+	*h = health{pid: stats.PID, totals: sessionTotals(stats), loads: loads, version: version}
 	return events, true
 }
 
