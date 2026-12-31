@@ -17,8 +17,8 @@ import (
 	"github.com/pyed/rtapi"
 )
 
-// Bulk actions act on every torrent a list shows: start, stop, check, label,
-// move, remove, or remove with data. Each asks first, saying how many torrents it
+// Bulk actions act on every torrent a list shows: start, stop, check, scrub,
+// label, move, remove, or remove with data. Each asks first, saying how many torrents it
 // acts on, and then acts only on those of the torrents the list showed when
 // its menu opened that the list still shows, so it never touches a torrent
 // the user did not see.
@@ -29,6 +29,7 @@ const (
 	bulkStart    = "start" // the rest are actions awaiting confirmation
 	bulkStop     = "stop"
 	bulkCheck    = "check"
+	bulkScrub    = "scrub"
 	bulkAnnounce = "announce"
 	bulkLabel    = "label"
 	bulkMove     = "move" // which asks for a folder first
@@ -102,17 +103,32 @@ func plural(count int, thing string) string {
 
 // bulkAllows reports whether a list offers an action. Removing and moving are
 // not offered for the list of every torrent: a few taps must never remove the
-// whole library, or put all of it in one folder.
+// whole library, or put all of it in one folder. Nor is reading its data, which
+// takes days: /scrub does that in the background.
 func (a *application) bulkAllows(spec listSpec, action string) bool {
 	switch action {
 	case bulkStart, bulkStop, bulkCheck, bulkAnnounce, bulkLabel, bulkPick:
 		return true
 	case bulkDel, bulkMove:
 		return spec.kind != "list" || spec.query != ""
-	case bulkDelData:
+	case bulkDelData, bulkScrub:
 		return a.dataRootPath() != "" && (spec.kind != "list" || spec.query != "")
 	}
 	return false
+}
+
+// bulkFields returns what the bot has to know of torrents for an action and its
+// question, besides what their list shows.
+func bulkFields(action string) rtapi.Fields {
+	switch action {
+	case bulkStart:
+		return rtapi.FieldState // the question says whose data is missing
+	case bulkDelData:
+		return rtapi.FieldSize // the question says how much there is
+	case bulkScrub:
+		return scrubFields
+	}
+	return 0
 }
 
 // bulkTargets returns the torrents of current whose hashes are in hashes,
@@ -168,14 +184,7 @@ func (a *application) pressBulkAction(ctx context.Context, key screenKey, scr *s
 // still shows.
 func (a *application) redrawBulk(ctx context.Context, key screenKey, scr *screen, toast string) (string, bool) {
 	bulk := scr.bulk
-	var more rtapi.Fields
-	switch bulk.action {
-	case bulkStart:
-		more = rtapi.FieldState // the question says whose data is missing
-	case bulkDelData:
-		more = rtapi.FieldSize // the question says how much there is
-	}
-	current, _, err := a.listTorrents(ctx, key.chatID, bulk.spec, more)
+	current, _, err := a.listTorrents(ctx, key.chatID, bulk.spec, bulkFields(bulk.action))
 	if err != nil {
 		return plainError(err), true
 	}
@@ -213,13 +222,16 @@ func (a *application) renderBulk(bulk *bulkAction, targets rtapi.Torrents) (stri
 	back := []models.InlineKeyboardButton{button("« Back", "back")}
 	if bulk.action == bulkMenu {
 		text := fmt.Sprintf("What should happen to %s?%s", bulk.spec.describe(count), namesOf(targets))
-		rows := [][]models.InlineKeyboardButton{
-			{button("▶ Start", "ba:"+bulkStart), button("⏸ Stop", "ba:"+bulkStop), button("🔍 Check", "ba:"+bulkCheck)},
-			{button("🏷 Label", "ba:"+bulkPick), button("📣 Announce", "ba:"+bulkAnnounce)},
+		start, stop, check := button("▶ Start", "ba:"+bulkStart), button("⏸ Stop", "ba:"+bulkStop), button("🔍 Check", "ba:"+bulkCheck)
+		rows := [][]models.InlineKeyboardButton{{start, stop, check}}
+		if a.bulkAllows(bulk.spec, bulkScrub) {
+			rows = [][]models.InlineKeyboardButton{{start, stop}, {check, button("🧽 Scrub", "ba:"+bulkScrub)}}
 		}
+		changes := []models.InlineKeyboardButton{button("🏷 Label", "ba:"+bulkPick), button("📣 Announce", "ba:"+bulkAnnounce)}
 		if a.bulkAllows(bulk.spec, bulkMove) {
-			rows[1] = slices.Insert(rows[1], 1, button("📁 Move", "ba:"+bulkMove))
+			changes = slices.Insert(changes, 1, button("📁 Move", "ba:"+bulkMove))
 		}
+		rows = append(rows, changes)
 		var removals []models.InlineKeyboardButton
 		if a.bulkAllows(bulk.spec, bulkDel) {
 			removals = append(removals, button("🗑 Remove", "ba:"+bulkDel))
@@ -244,6 +256,9 @@ func (a *application) renderBulk(bulk *bulkAction, targets rtapi.Torrents) (stri
 		question, confirm = "Stop "+described+"?", fmt.Sprintf("⏸ Stop %d", count)
 	case bulkCheck:
 		question, confirm = "Verify the data of "+described+"?", fmt.Sprintf("🔍 Check %d", count)
+	case bulkScrub:
+		question = fmt.Sprintf("Read the data of %s now, %s, and compare it with their hashes?", described, formatBytes(sizeOf(targets)))
+		confirm = fmt.Sprintf("🧽 Scrub %d", count)
 	case bulkAnnounce:
 		question, confirm = "Have "+described+" announce to their trackers now?", fmt.Sprintf("📣 Announce %d", count)
 	case bulkLabel:
@@ -317,7 +332,7 @@ func (a *application) inBackground(ctx context.Context, key screenKey, back *scr
 // runBulk does a bulk action on those of the torrents noted that the list
 // still shows, and says what happened.
 func (a *application) runBulk(ctx context.Context, chatID int64, bulk *bulkAction) string {
-	current, _, err := a.listTorrents(ctx, chatID, bulk.spec, 0)
+	current, _, err := a.listTorrents(ctx, chatID, bulk.spec, bulkFields(bulk.action))
 	if err != nil {
 		return "Nothing was done: " + plainError(err)
 	}
@@ -329,8 +344,14 @@ func (a *application) runBulk(ctx context.Context, chatID int64, bulk *bulkActio
 	if left := len(bulk.hashes) - len(targets); left > 0 {
 		note = fmt.Sprintf("\n\nNot touched: %s that left the list meanwhile.", plural(left, "torrent"))
 	}
-	if bulk.action == bulkDelData {
+	switch bulk.action {
+	case bulkDelData:
 		return a.removeTorrentsWithData(ctx, hashesOf(targets)).report() + note
+	case bulkScrub:
+		if err := a.readNow(ctx, chatID, targets); err != nil {
+			return "Nothing was read: " + plainError(err)
+		}
+		return "Reading the data of " + plural(len(targets), "torrent") + ". A message of its own says how far that is." + namesOf(targets) + note
 	}
 	done, err := a.act(ctx, bulk.action, bulk.label, targets)
 	if err != nil {
@@ -340,8 +361,8 @@ func (a *application) runBulk(ctx context.Context, chatID int64, bulk *bulkActio
 	return done + note
 }
 
-// act does an action on targets, other than removing them with their data,
-// and returns what to say when it is done.
+// act has rTorrent do something with targets, and returns what to say when it
+// is done.
 func (a *application) act(ctx context.Context, action, label string, targets rtapi.Torrents) (done string, err error) {
 	count, names := plural(len(targets), "torrent"), namesOf(targets)
 	switch action {

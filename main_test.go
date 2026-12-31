@@ -474,6 +474,8 @@ type fakeTelegram struct {
 	// editRefused maps messages to the Bad Request description edits of
 	// them get.
 	editRefused map[int]string
+	// onEdit is called when a message is about to be edited, with its new text.
+	onEdit func(text string)
 	// getMe are what getMe requests get, in order: a status and a body, or
 	// status 0 for a connection that fails. Once they run out, the bot is
 	// "rtelegram_bot".
@@ -493,8 +495,27 @@ type sentMessage struct {
 	messageID int
 	threadID  int
 	text      string
+	code      []string // the parts of text that a tap copies
 	buttons   [][]models.InlineKeyboardButton
 	silent    bool
+}
+
+// code returns the parts of a request's text that are marked as code.
+func code(request *http.Request) (parts []string) {
+	var marks []models.MessageEntity
+	if raw := request.FormValue("entities"); raw != "" {
+		if err := json.Unmarshal([]byte(raw), &marks); err != nil {
+			return []string{err.Error()}
+		}
+	}
+	text := utf16.Encode([]rune(request.FormValue("text")))
+	for _, mark := range marks {
+		if mark.Type != models.MessageEntityTypeCode || mark.Offset+mark.Length > len(text) {
+			return []string{fmt.Sprintf("a mark of %+v", mark)}
+		}
+		parts = append(parts, string(utf16.Decode(text[mark.Offset:][:mark.Length])))
+	}
+	return parts
 }
 
 type callbackAnswer struct {
@@ -546,7 +567,16 @@ type errorHTTPClient struct{ err error }
 func (c errorHTTPClient) Do(*http.Request) (*http.Response, error) { return nil, c.err }
 
 func (f *fakeTelegram) Do(request *http.Request) (*http.Response, error) {
+	if err := request.Context().Err(); err != nil {
+		return nil, &url.Error{Op: "Post", URL: request.URL.String(), Err: err}
+	}
 	method := filepath.Base(request.URL.Path)
+	if method == "editMessageText" && f.onEdit != nil {
+		if err := request.ParseMultipartForm(1 << 20); err != nil {
+			return nil, err
+		}
+		f.onEdit(request.FormValue("text"))
+	}
 	if method == "getUpdates" {
 		// Telegram holds the request until there is something to answer.
 		select {
@@ -623,19 +653,22 @@ func (f *fakeTelegram) Do(request *http.Request) (*http.Response, error) {
 		f.methods = append(f.methods, method)
 		messageID := len(f.chatIDs)
 		if f.sent != nil {
-			f.sent <- sentMessage{chatID: chatID, messageID: messageID, threadID: threadID, text: request.FormValue("text"), buttons: keyboard(request),
+			f.sent <- sentMessage{chatID: chatID, messageID: messageID, threadID: threadID, text: request.FormValue("text"), code: code(request), buttons: keyboard(request),
 				silent: request.FormValue("disable_notification") == "true"}
 		}
 		result = fmt.Sprintf(`{"message_id":%d,"date":0,"chat":{"id":%d,"type":"private"}}`, messageID, chatID)
 	case "editMessageText":
 		chatID, _ := strconv.ParseInt(request.FormValue("chat_id"), 10, 64)
 		messageID, _ := strconv.Atoi(request.FormValue("message_id"))
+		if len(utf16.Encode([]rune(request.FormValue("text")))) > maxTelegramMessage {
+			return response(http.StatusBadRequest, `{"ok":false,"error_code":400,"description":"Bad Request: MESSAGE_TOO_LONG"}`), nil
+		}
 		if description := f.editRefused[messageID]; description != "" {
 			return response(http.StatusBadRequest, fmt.Sprintf(`{"ok":false,"error_code":400,"description":%q}`, description)), nil
 		}
 		f.chatIDs = append(f.chatIDs, chatID)
 		f.methods = append(f.methods, method)
-		f.edits = append(f.edits, sentMessage{chatID: chatID, messageID: messageID, text: request.FormValue("text"), buttons: keyboard(request)})
+		f.edits = append(f.edits, sentMessage{chatID: chatID, messageID: messageID, text: request.FormValue("text"), code: code(request), buttons: keyboard(request)})
 		result = fmt.Sprintf(`{"message_id":%d,"date":0,"chat":{"id":%d,"type":"private"}}`, messageID, chatID)
 	case "pinChatMessage", "unpinChatMessage":
 		chatID, _ := strconv.ParseInt(request.FormValue("chat_id"), 10, 64)

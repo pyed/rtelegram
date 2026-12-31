@@ -95,7 +95,6 @@ func readPieces(metainfo []byte, hash string) (*pieceMap, error) {
 			sound = sound && value[0] == 'l'
 			bencodeEach(value, func(_ string, file []byte) bool {
 				listed := pieceFile{size: -1}
-				sound = sound && file[0] == 'd'
 				bencodeEach(file, func(key string, value []byte) bool {
 					switch key {
 					case "length":
@@ -119,7 +118,7 @@ func readPieces(metainfo []byte, hash string) (*pieceMap, error) {
 			break
 		}
 	}
-	if err != nil || !sound || p.size == 0 || p.length <= 0 || p.length > maxPieceLength ||
+	if err != nil || !sound || p.size == 0 || p.length == 0 || p.length > maxPieceLength ||
 		int64(len(p.hashes)) != (p.size+p.length-1)/p.length*sha1.Size {
 		return nil, errors.New("its .torrent file does not say how its data is cut into pieces")
 	}
@@ -184,6 +183,8 @@ type pieceReader struct {
 	data   string // the torrent's folder in root, or the file it consists of
 	multi  bool   // whether it is a folder
 	readAt func(file *os.File, p []byte, off int64) (int, error)
+	rest   func(ctx context.Context, duration time.Duration) bool
+	clock  func() time.Time
 	buffer []byte
 	// faults say why files cannot be read as they should, by index, after their
 	// name, and unreadable that the disk failed to.
@@ -194,6 +195,11 @@ type pieceReader struct {
 }
 
 func (r *pieceReader) close() {
+	r.closeFile()
+	r.root.Close()
+}
+
+func (r *pieceReader) closeFile() {
 	if r.file != nil {
 		r.file.Close()
 		r.file = nil
@@ -259,7 +265,7 @@ func (r *pieceReader) copyFile(w io.Writer, i int, from, length int64) error {
 		return err
 	}
 	if r.file == nil || r.index != i {
-		r.close()
+		r.closeFile()
 		if err := r.look(i); err != nil || r.faults[i] != "" {
 			return err
 		}
@@ -369,6 +375,12 @@ const readSize = 1 << 20
 // errStopped is the error of reading that was told to stop.
 var errStopped = errors.New("stopped")
 
+// restAfter returns how long to rest after having worked for a while, at a pace
+// of that many times as long.
+func restAfter(worked time.Duration, pace float64) time.Duration {
+	return min(time.Duration(pace*float64(worked)), maxRest)
+}
+
 // compare reads the pieces that rTorrent has, and compares them with their
 // hashes. After it has read for a while it rests, pace times as long. goOn is
 // told how much it has read, and whether it returns false ends it.
@@ -384,7 +396,7 @@ func (r *pieceReader) compare(ctx context.Context, pace func() float64, goOn fun
 	}
 	touched := make(map[int]bool)
 	read, looks := int64(0), 0
-	began := time.Now()
+	began := r.clock()
 	for _, piece := range pieces {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -415,11 +427,9 @@ func (r *pieceReader) compare(ctx context.Context, pace func() float64, goOn fun
 		if read += end - start; !goOn(read, total) {
 			return nil, errStopped
 		}
-		if worked := time.Since(began); worked >= breather {
-			if rest := time.Duration(pace() * float64(worked)); rest > 0 && !waitFor(ctx, min(rest, maxRest)) {
-				return nil, ctx.Err()
-			}
-			began = time.Now()
+		if worked := r.clock().Sub(began); worked >= breather {
+			r.rest(ctx, restAfter(worked, pace()))
+			began = r.clock()
 		}
 	}
 	for i, file := range r.files {
@@ -452,7 +462,7 @@ func (e notMounted) Error() string {
 // emptied returns the folder in root that is empty and should hold data, or ""
 // when the data is there, or only it is not.
 func emptied(root *os.Root, data string) string {
-	if _, err := root.Lstat(data); !errors.Is(err, fs.ErrNotExist) {
+	if _, err := root.Lstat(data); err == nil {
 		return ""
 	}
 	for folder := filepath.Dir(data); ; folder = filepath.Dir(folder) {
@@ -511,10 +521,14 @@ func (a *application) openPieces(ctx context.Context, torrent *rtapi.Torrent) (*
 		root.Close()
 		return nil, notMounted{folder: filepath.Join(a.dataRootPath(), folder), all: folder == "."}
 	}
-	return &pieceReader{
-		pieceMap: pieces, root: root, data: data, multi: torrent.MultiFile, readAt: a.readAt,
+	reader := &pieceReader{
+		pieceMap: pieces, root: root, data: data, multi: torrent.MultiFile, readAt: a.readAt, rest: a.rest, clock: a.clock,
 		buffer: make([]byte, readSize), faults: make(map[int]string),
-	}, nil
+	}
+	if reader.rest == nil {
+		reader.rest = waitFor
+	}
+	return reader, nil
 }
 
 // inspect compares the data that rTorrent has of a torrent with its hashes.
@@ -523,7 +537,6 @@ func (a *application) inspect(ctx context.Context, torrent *rtapi.Torrent, pace 
 	if err != nil {
 		return nil, err
 	}
-	defer reader.root.Close()
 	defer reader.close()
 	var report *dataReport
 	gently(func() { report, err = reader.compare(ctx, pace, goOn) })

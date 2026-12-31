@@ -222,8 +222,9 @@ environment.
 
 Lists come with a button for each torrent, ten to a page with ◀ ▶ to move
 between pages. Tapping a torrent opens its card, with buttons to start or stop
-it, verify it, label it, move its data, announce it, remove it, list its files,
-refresh, and go back to the list. Moving and removing ask first. ☰ All under a
+it, verify it, [compare its data with its hashes](#damaged-data), label it, move
+its data, announce it, remove it, list its files, refresh, and go back to the
+list. Moving and removing ask first. ☰ All under a
 list acts on every torrent it shows (see
 [Acting on whole lists](#acting-on-whole-lists)). Only the users in
 `RT_MASTERS` can use the buttons, even in groups.
@@ -237,7 +238,8 @@ message.
 Commands can also name torrents by the hash prefix that lists show in angle
 brackets, such as `<1c6>`, or by fewer characters, down to one, as long as no
 other torrent's hash starts with them; `del` and `deldata` take at least
-three, since a shorter prefix can come to name another torrent. Lists show
+three, since a shorter prefix can come to name another torrent. A tap on a
+prefix, or on the hash on a torrent's card, copies it. Lists show
 every torrent's hash to the same length: the fewest characters that tell all
 loaded torrents apart, and at least three. A few dozen torrents usually need
 three, a hundred four, and a few thousand six or seven.
@@ -546,14 +548,15 @@ tracker deleted, use `is:unregistered`, not `is:error`.
 ## Acting on whole lists
 
 A list of two or more torrents ends with ☰ All, which starts, stops, verifies,
-labels, [moves](#moving-data), announces, or removes every torrent the list
-shows, with or without their data.
+[scrubs](#damaged-data), labels, [moves](#moving-data), announces, or removes
+every torrent the list shows, with or without their data.
 Each asks first, naming the torrents and how many there are. It then acts only
 on the torrents the list showed when ☰ was tapped that it still shows: a
 torrent that joined the list meanwhile is never touched, and the outcome says
 how many left it. The list of every torrent (`/list` without a tracker) offers
-neither moving nor removing, so a few taps can never remove the whole library;
-lists of a tracker, a label, a search, or a state do.
+neither moving nor removing, so a few taps can never remove the whole library,
+nor scrubbing, which would take days; lists of a tracker, a label, a search, or
+a state do.
 
 Removing with data keeps the safeguards of `deldata` for every torrent: data
 is deleted only beneath `-data-root`, never through a symbolic link, and never
@@ -871,9 +874,10 @@ room, and if that is within 90 days. With a rule that
 
 Disks lose data without saying so, and programs that tag or sort files change
 what you seed. Neither shows until a peer gets a wrong piece.
-`/scrub HASH...` reads the data of torrents and compares it with the hashes in
-their `.torrent` files, which rTorrent keeps. It says which files are damaged,
-missing, or cut short, and which the disk cannot read.
+`/scrub HASH...`, or 🧽 Scrub on a torrent's card or under ☰ All, reads the data
+of torrents and compares it with the hashes in their `.torrent` files, which
+rTorrent keeps. It says which files are damaged, missing, or cut short, and
+which the disk cannot read.
 
 `/scrub` turns that on for all finished torrents, once in 30, 90, or 180 days,
 or as often as you say, as `/scrub every 60d`. The bot then reads a share each

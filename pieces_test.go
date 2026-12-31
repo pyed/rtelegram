@@ -41,6 +41,7 @@ func newDataBench(t *testing.T) *dataBench {
 	b.app, b.telegram, b.rtorrent = buttonApp(t, nil)
 	b.app.logger = log.New(b.logs, "", 0)
 	b.app.now = func() time.Time { return b.at }
+	b.app.rest = func(ctx context.Context, _ time.Duration) bool { return ctx.Err() == nil }
 	b.app.setDataRoot(b.root, finding{fine, "for the log"})
 	b.rtorrent.set(func(f *fakeRtorrent) {
 		f.session = "/session/"
@@ -182,6 +183,10 @@ func TestReadPiecesThatMakeNoSense(t *testing.T) {
 		"a length that is text":        "d6:length1:512:piece lengthi10e" + hashes(1) + "e",
 		"a length that is no number":   "d6:lengthi5x5e12:piece lengthi10e" + hashes(1) + "e",
 		"a length below nothing":       "d6:lengthi-5e12:piece lengthi10e" + hashes(1) + "e",
+		"less than nothing":            "d6:lengthi-5e12:piece lengthi10e" + hashes(0) + "e",
+		"one length is no number":      "d5:filesld6:lengthi5xeed6:lengthi5eee12:piece lengthi10e" + hashes(1) + "e",
+		"pieces in a list":             "d6:lengthi5e12:piece lengthi10e6:piecesl19:hhhhhhhhhhhhhhhhhhhee",
+		"more than any torrent has":    "d5:filesld6:lengthi9223372036854775807eed6:lengthi9223372036854775807eee12:piece lengthi1099511627776e" + hashes(2048) + "e",
 		"no files":                     "d5:filesle12:piece lengthi10e" + hashes(0) + "e",
 		"empty files":                  "d5:filesld6:lengthi0eee12:piece lengthi10e" + hashes(0) + "e",
 		"files that are no list":       "d5:filesi5e12:piece lengthi10e" + hashes(1) + "e",
@@ -198,6 +203,22 @@ func TestReadPiecesThatMakeNoSense(t *testing.T) {
 	for _, metainfo := range []string{"", "d", "de", "d4:infoi5ee", "d4:infod6:lengthi5e"} {
 		if p, err := readPieces([]byte(metainfo), strings.Repeat("0", 40)); err == nil || err.Error() != "the .torrent file that rTorrent keeps of it is damaged" {
 			t.Errorf("%q: read %+v, %v", metainfo, p, err)
+		}
+	}
+}
+
+// Attributes say more than whether a file is padding, and a length is that of a
+// single file, whatever else there is.
+func TestReadPiecesOfOddTorrents(t *testing.T) {
+	for info, want := range map[string][]pieceFile{
+		"5:filesld4:attr1:x6:lengthi4e4:pathl1:aeed4:attr2:hp6:lengthi6e4:pathl1:beee": {{size: 4}, {start: 4, size: 6, padding: true}},
+		"6:lengthi10e5:filesld6:lengthi7eee":                                           {{size: 10}},
+		"5:filesld6:lengthi7eee6:lengthi10e":                                           {{size: 10}},
+	} {
+		info = "d" + info + "12:piece lengthi10e6:pieces20:" + strings.Repeat("h", 20) + "e"
+		sum := sha1.Sum([]byte(info))
+		if p, err := readPieces([]byte("d4:info"+info+"e"), hex.EncodeToString(sum[:])); err != nil || !reflect.DeepEqual(p.files, want) {
+			t.Errorf("%s: read %+v, %v", info, p, err)
 		}
 	}
 }
@@ -336,7 +357,9 @@ func TestFilesThatAreNotAsTheyShouldBe(t *testing.T) {
 		"missing and wrong": {func(b *dataBench) { os.Remove(b.path("Show/two.bin")); b.damage("Show/one.bin", 19) },
 			"1 of 3 pieces is wrong, in one.bin; two.bin is missing"},
 		"cut short": {func(b *dataBench) { os.Truncate(b.path("Show/two.bin"), 24) }, "two.bin is cut short"},
-		"longer":    {func(b *dataBench) { b.write(b.path("Show/two.bin"), append(dataOf("Show", files)[1], 1, 2, 3)) }, "all 6 pieces are right"},
+		// None of it is read then.
+		"cut short and wrong": {func(b *dataBench) { b.damage("Show/two.bin", 0); os.Truncate(b.path("Show/two.bin"), 24) }, "two.bin is cut short"},
+		"longer":              {func(b *dataBench) { b.write(b.path("Show/two.bin"), append(dataOf("Show", files)[1], 1, 2, 3)) }, "all 6 pieces are right"},
 		"no longer a file": {func(b *dataBench) { os.Remove(b.path("Show/two.bin")); os.Mkdir(b.path("Show/two.bin"), 0o777) },
 			"two.bin is not a file any more"},
 		"no empty file": {func(b *dataBench) { os.Remove(b.path("Show/empty.txt")) }, "all 6 pieces are right"},
@@ -350,6 +373,16 @@ func TestFilesThatAreNotAsTheyShouldBe(t *testing.T) {
 		if err != nil || report.String() != test.want || report.unreadable || report.fine() != strings.HasPrefix(test.want, "all") {
 			t.Errorf("%s: found %q, %v, want %q", name, report, err, test.want)
 		}
+	}
+
+	// Files that share a piece are each looked at.
+	small := newDataBench(t)
+	tiny := small.add("", "Tiny", testFile{"a.txt", 3}, testFile{"b.txt", 3}, testFile{"c.txt", 4})
+	for _, name := range []string{"a.txt", "b.txt", "c.txt"} {
+		os.Remove(small.path("Tiny/" + name))
+	}
+	if report, err := small.inspect(tiny); err != nil || report.String() != "a.txt is missing, b.txt is missing, c.txt is missing" {
+		t.Errorf("without its files: %q, %v", report, err)
 	}
 
 	// Of a torrent that is one file, its name says nothing new.
@@ -383,6 +416,50 @@ func TestFilesThatAreNotAsTheyShouldBe(t *testing.T) {
 	if report, err := b.inspect(torrent); err != nil || report.String() !=
 		"4 of 5 pieces are wrong, in 4.bin, 5.bin, and 2 more; 0.bin is missing, 1.bin is missing, and 2 more" {
 		t.Errorf("of many files: %q, %v", report, err)
+	}
+}
+
+// Of a torrent that is still downloaded, the files that are finished are read.
+// One that shares a piece with them may be shorter than it will be.
+func TestFilesOfADownload(t *testing.T) {
+	b := newDataBench(t)
+	torrent := b.add("", "Show", testFile{"one.bin", 15}, testFile{"two.bin", 25})
+	b.rtorrent.set(func(f *fakeRtorrent) {
+		torrent.State, torrent.Completed, torrent.Left = rtapi.Leeching, 20, 20
+		f.files[torrent.Hash][1].CompletedChunks = 1
+	})
+	os.Truncate(b.path("Show/two.bin"), 5)
+	if report, err := b.inspect(torrent); err != nil || report.String() != "all 2 pieces are right" {
+		t.Errorf("found %q, %v", report, err)
+	}
+	b.damage("Show/one.bin", 3)
+	if report, err := b.inspect(torrent); err != nil || report.String() != "1 of 2 pieces is wrong, in one.bin" {
+		t.Errorf("found %q, %v", report, err)
+	}
+	// But not shorter than what they share.
+	os.Truncate(b.path("Show/two.bin"), 3)
+	if report, err := b.inspect(torrent); err != nil || report.String() != "1 of 1 piece is wrong, in one.bin; two.bin is cut short" {
+		t.Errorf("found %q, %v", report, err)
+	}
+}
+
+// An error says something about a file, or about the bot.
+func TestFaultsOfFiles(t *testing.T) {
+	for _, test := range []struct {
+		err        error
+		fault      string
+		unreadable bool
+		want       string
+	}{
+		{&os.PathError{Op: "openat", Path: "two.bin", Err: os.ErrNotExist}, "is missing", false, ""},
+		{&os.PathError{Op: "openat", Path: "two.bin", Err: syscall.EIO}, "cannot be read (" + syscall.EIO.Error() + ")", true, ""},
+		{&os.PathError{Op: "openat", Path: "two.bin", Err: os.ErrPermission}, "", false, "Show/two.bin: " + os.ErrPermission.Error()},
+	} {
+		reader := &pieceReader{pieceMap: &pieceMap{files: []pieceFile{{path: "one.bin"}, {path: "two.bin"}}}, data: "Show", multi: true, faults: make(map[int]string)}
+		err := reader.fault(1, test.err)
+		if reader.faults[1] != test.fault || reader.unreadable != test.unreadable || (test.want == "") != (err == nil) || err != nil && err.Error() != test.want {
+			t.Errorf("%v: the file %q, unreadable %v, and the error %v", test.err, reader.faults[1], reader.unreadable, err)
+		}
 	}
 }
 
@@ -461,14 +538,21 @@ func TestDisksThatFail(t *testing.T) {
 func TestReadingWaitsAndStops(t *testing.T) {
 	b := newDataBench(t)
 	torrent := b.add("", "film.mkv", testFile{"", 65})
+	files := make(map[*os.File]bool)
 	b.app.readAt = func(file *os.File, p []byte, off int64) (int, error) {
-		time.Sleep(breather / 2)
+		files[file] = true
+		b.at = b.at.Add(breather / 2)
 		return file.ReadAt(p, off)
 	}
-	asked := 0
+	var rests []time.Duration
+	b.app.rest = func(_ context.Context, duration time.Duration) bool {
+		rests = append(rests, duration)
+		b.at = b.at.Add(duration)
+		return true
+	}
 	var seen []int64
-	began := time.Now()
-	report, err := b.app.inspect(context.Background(), torrent, func() float64 { asked++; return 1 }, func(read, total int64) bool {
+	pace := 1.0
+	report, err := b.app.inspect(context.Background(), torrent, func() float64 { pace++; return pace }, func(read, total int64) bool {
 		if total != 65 {
 			t.Errorf("%d bytes are to be read", total)
 		}
@@ -476,11 +560,23 @@ func TestReadingWaitsAndStops(t *testing.T) {
 		return true
 	})
 	// It reads seven times for half a breather, and rests after each two.
-	if took := time.Since(began); err != nil || !report.fine() || asked < 3 || asked > 7 || took < 13*breather/2 {
-		t.Errorf("reading took %s, with %d rests: %v, %v", took, asked, report, err)
+	if err != nil || !report.fine() || !slices.Equal(rests, []time.Duration{2 * breather, 3 * breather, 4 * breather}) {
+		t.Errorf("rested %v: %v, %v", rests, report, err)
 	}
 	if !slices.Equal(seen, []int64{10, 20, 30, 40, 50, 60, 65}) {
 		t.Errorf("told of %v bytes", seen)
+	}
+	if len(files) != 1 {
+		t.Errorf("the file was opened %d times", len(files))
+	}
+	for _, test := range []struct {
+		worked time.Duration
+		pace   float64
+		want   time.Duration
+	}{{breather, 0, 0}, {breather, 3, 3 * breather}, {time.Second, 1.5, 1500 * time.Millisecond}, {time.Minute, 3, maxRest}} {
+		if got := restAfter(test.worked, test.pace); got != test.want {
+			t.Errorf("after %s, at a pace of %v, it rests %s, want %s", test.worked, test.pace, got, test.want)
+		}
 	}
 
 	b.app.readAt = nil
@@ -495,14 +591,39 @@ func TestReadingWaitsAndStops(t *testing.T) {
 	}
 	// It does not finish a rest, either.
 	b.app.readAt = func(file *os.File, p []byte, off int64) (int, error) {
-		time.Sleep(breather)
+		b.at = b.at.Add(breather)
 		return file.ReadAt(p, off)
 	}
-	ctx, cancel = context.WithTimeout(context.Background(), 2*breather)
+	b.app.rest = nil
+	ctx, cancel = context.WithTimeout(context.Background(), breather)
 	defer cancel()
-	began = time.Now()
+	began := time.Now()
 	if report, err := b.app.inspect(ctx, torrent, func() float64 { return 1000 }, func(int64, int64) bool { return true }); err == nil || report != nil || time.Since(began) > maxRest/2 {
 		t.Errorf("canceled while it rests: %v, %v, after %s", report, err, time.Since(began))
+	}
+}
+
+// One file is open at a time, and none is in the end.
+func TestReadingClosesItsFiles(t *testing.T) {
+	b := newDataBench(t)
+	torrent := b.add("", "Show", testFile{"one.bin", 25}, testFile{"two.bin", 20}, testFile{"three.bin", 5})
+	files := make(map[*os.File]bool)
+	open := func() (count int) {
+		for file := range files {
+			if _, err := file.Stat(); err == nil {
+				count++
+			}
+		}
+		return count
+	}
+	b.app.readAt = func(file *os.File, p []byte, off int64) (int, error) {
+		if files[file] = true; open() != 1 {
+			t.Errorf("%d files are open while %s is read", open(), file.Name())
+		}
+		return file.ReadAt(p, off)
+	}
+	if report, err := b.inspect(torrent); err != nil || !report.fine() || len(files) != 3 || open() != 0 {
+		t.Errorf("opened %d files, of which %d still are: %v, %v", len(files), open(), report, err)
 	}
 }
 

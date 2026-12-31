@@ -271,6 +271,7 @@ func formatTorrentInfo(torrent *rtapi.Torrent) string {
 	if label := labelOf(torrent); label != "" {
 		info.WriteString("\nLabel: " + label)
 	}
+	info.WriteString("\nHash: " + strings.ToLower(torrent.Hash))
 	if text, _ := errorText(torrent); text != "" {
 		info.WriteString("\n" + withHint(cutText(text, maxCardMessage)))
 	}

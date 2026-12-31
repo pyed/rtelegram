@@ -136,7 +136,7 @@ func (a *application) toRead(ctx context.Context) (torrents rtapi.Torrents, load
 	seen := make(map[string]bool)
 	return filterTorrents(all, func(torrent *rtapi.Torrent) bool {
 		data := dataPath(torrent)
-		if !hasAll(torrent) || torrent.State == rtapi.Hashing || torrent.Size == 0 || seen[data] {
+		if !hasAll(torrent) || torrent.State == rtapi.Hashing || seen[data] {
 			return false
 		}
 		seen[data] = data != ""
@@ -484,7 +484,6 @@ func (a *application) tryPiece(ctx context.Context, torrent *rtapi.Torrent) erro
 	if err != nil {
 		return err
 	}
-	defer reader.root.Close()
 	defer reader.close()
 	pieces, _ := reader.owned()
 	_, _, err = reader.right(pieces[0])
@@ -493,10 +492,10 @@ func (a *application) tryPiece(ctx context.Context, torrent *rtapi.Torrent) erro
 
 // scrubRest has the rest of the round read now.
 func (a *application) scrubRest(ctx context.Context) error {
-	on, hurried := false, false
+	on := false
 	if err := a.state.update(func(data *stateData) {
 		if on = data.Scrub != nil; on {
-			hurried, data.Scrub.Hurry = data.Scrub.Hurry, true
+			data.Scrub.Hurry = true
 		}
 	}); err != nil {
 		return err
@@ -504,9 +503,7 @@ func (a *application) scrubRest(ctx context.Context) error {
 	if !on {
 		return errors.New("reading all data is off. Turn it on with scrub every 90d, or name the torrents to read now")
 	}
-	if !hurried {
-		a.launch(ctx, a.checkScrub)
-	}
+	a.launch(ctx, a.checkScrub)
 	return nil
 }
 
@@ -672,7 +669,7 @@ func (a *application) readNow(ctx context.Context, chatID int64, torrents rtapi.
 		if len(repairs) > 0 {
 			keyboard = &models.InlineKeyboardMarkup{InlineKeyboard: repairs}
 		}
-		if telegramLength(text) > maxTelegramMessage || a.editScreen(ctx, key, text, keyboard) != nil {
+		if a.editScreen(ctx, key, text, keyboard) != nil {
 			a.sendScreen(ctx, key.chatID, text, keyboard, nil)
 		}
 	})
@@ -698,10 +695,22 @@ func (a *application) showReading(ctx context.Context, key screenKey, job *readJ
 	return a.readEach(ctx, job)
 }
 
+// maxReadLine is how long a line about a torrent is, so that maxBulkNames of
+// them fit a message, with advice.
+const maxReadLine = 330
+
 // readEach reads the data of a job's torrents in turn, and returns what came of
 // it, with buttons to repair what is damaged.
 func (a *application) readEach(ctx context.Context, job *readJob) (string, [][]models.InlineKeyboardButton) {
 	var lines []string
+	untold := 0 // how many torrents have no line
+	say := func(line string) {
+		if len(lines) == maxBulkNames {
+			untold++
+			return
+		}
+		lines = append(lines, cutText(line, maxReadLine))
+	}
 	damaged := make(map[string]damage)
 	right, unsteady, stopped := 0, 0, false
 	for i, torrent := range job.torrents {
@@ -717,7 +726,7 @@ func (a *application) readEach(ctx context.Context, job *readJob) (string, [][]m
 		}
 		name := cutText(torrent.Name, maxCutName)
 		if err != nil {
-			lines = append(lines, "❔ "+name+" could not be read: "+plainError(err))
+			say("❔ " + name + " could not be read: " + plainError(err))
 			continue
 		}
 		unsteady += report.unsteady
@@ -730,12 +739,15 @@ func (a *application) readEach(ctx context.Context, job *readJob) (string, [][]m
 		switch {
 		case !report.fine():
 			a.logger.Printf("[WARN] damaged data: %s: %s", torrent.Name, report)
-			lines = append(lines, "🩹 "+name+": "+report.String())
+			say("🩹 " + name + ": " + report.String())
 		case len(job.torrents) > maxBulkNames:
 			right++
 		default:
-			lines = append(lines, fmt.Sprintf("✅ %s: %s, %s in %s", name, report, formatBytes(uint64(report.size)), formatSpan(a.clock().Sub(began))))
+			say(fmt.Sprintf("✅ %s: %s, %s in %s", name, report, formatBytes(uint64(report.size)), formatSpan(a.clock().Sub(began))))
 		}
+	}
+	if untold > 0 {
+		lines = append(lines, fmt.Sprintf("And %d more. /scrub lists what is damaged.", untold))
 	}
 	if right > 0 {
 		lines = append([]string{fmt.Sprintf("✅ The data of %s is right.", plural(right, "torrent"))}, lines...)

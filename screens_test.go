@@ -234,6 +234,41 @@ func TestAllOfAListThatEmptied(t *testing.T) {
 	}
 }
 
+// A tap on a hash copies it, to be pasted after a command. Telegram counts
+// where it is in UTF-16.
+func TestHashesCanBeCopied(t *testing.T) {
+	hash := strings.Repeat("0123456789", 4)
+	app, telegramFake, _ := buttonApp(t, handlerTorrents())
+	for text, want := range map[string][]string{
+		"nothing to copy":                   nil,
+		"Show 20261231 deadbeef [1a2b3c4d]": nil,
+		"<1c6> Debian\n<A0f> 🎬 Émile\n1.0 GiB\n\n<c3d> 日本 <3": {"1c6", "A0f", "c3d"},
+		"Added: <b> 🎬":                           {"b"},
+		"<x1> <> <1c6 1c6> <1 c6> abc 1c6":       nil,
+		"Hash: " + hash + "\n<" + hash + ">":     {hash, hash},
+		"<" + hash + "0> " + hash + "0 x" + hash: nil,
+		strings.Repeat("<abc>\n", maxMarks+20):   slices.Repeat([]string{"abc"}, maxMarks),
+	} {
+		app.send(context.Background(), 111, text)
+		if sent := nextSent(t, telegramFake); !slices.Equal(sent.code, want) {
+			t.Errorf("of %q, a tap copies %q, want %q", text, sent.code, want)
+		}
+	}
+
+	command(app, "list")
+	list := nextSent(t, telegramFake)
+	if !slices.Equal(list.code, []string{"aaa", "bbb", "ccc", "ddd", "eee"}) {
+		t.Errorf("of a list, a tap copies %q", list.code)
+	}
+	press(app, master, list.messageID, "t:"+strings.Repeat("B", 40))
+	if card := lastEdit(t, telegramFake); !slices.Equal(card.code, []string{strings.Repeat("b", 40)}) {
+		t.Errorf("of a card, a tap copies %q", card.code)
+	}
+	if err := app.edit(context.Background(), 111, list.messageID, "<bbb> Ubuntu"); err != nil || !slices.Equal(lastEdit(t, telegramFake).code, []string{"bbb"}) {
+		t.Errorf("of a live view, a tap copies %q, %v", lastEdit(t, telegramFake).code, err)
+	}
+}
+
 func TestTorrentCardActsAndGoesBack(t *testing.T) {
 	app, telegramFake, rtorrentFake := buttonApp(t, handlerTorrents())
 	command(app, "list")

@@ -209,6 +209,8 @@ type application struct {
 	scrubErrors errorLog
 	// readAt reads a file of a torrent; nil reads it from the disk.
 	readAt func(file *os.File, p []byte, off int64) (int, error)
+	// rest waits between such reads; nil is waitFor.
+	rest func(ctx context.Context, duration time.Duration) bool
 	// statusMu keeps status messages from changing while they are updated.
 	statusMu sync.Mutex
 	// quietMu keeps quiet hours and limit changes from crossing; quietError

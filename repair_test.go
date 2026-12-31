@@ -2,6 +2,9 @@ package main
 
 import (
 	"context"
+	"io"
+	"net"
+	"net/http"
 	"os"
 	"reflect"
 	"slices"
@@ -90,7 +93,23 @@ func TestRepair(t *testing.T) {
 	b.damage("film0.mkv", 12) // which rTorrent rights
 	b.finished("film0.mkv")
 	stops := b.rtorrent.countCalls("d.stop") // which starting it took
-	if said := b.repairs(); len(said) != 1 || said[0].text != "✅ Repaired: film0.mkv\nAll 4 pieces are right" || film.State != rtapi.Seeding {
+	// rTorrent goes down just before the bot reads it again.
+	transport := b.app.rtorrent.HTTPClient.Transport
+	b.app.rtorrent.HTTPClient.Transport = roundTripper(func(request *http.Request) (*http.Response, error) {
+		body, err := request.GetBody()
+		if err != nil {
+			return nil, err
+		}
+		if content, err := io.ReadAll(body); err != nil || strings.Contains(string(content), "f.multicall") {
+			return nil, &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}
+		}
+		return transport.RoundTrip(request)
+	})
+	if said := b.repairs(); said != nil || b.known()["film0.mkv"].Repair != repairDownloads {
+		t.Errorf("when rTorrent goes down: %+v, known %+v", said, b.known())
+	}
+	b.app.rtorrent.HTTPClient.Transport = transport
+	if said := b.repairs(); len(said) != 1 || said[0].text != "✅ Repaired: film0.mkv\nAll 4 pieces are right" || said[0].buttons != nil || film.State != rtapi.Seeding {
 		t.Fatalf("in the end: %+v", said)
 	}
 	if known := b.known(); len(known) != 0 {
@@ -282,8 +301,17 @@ func TestRepairsThatFail(t *testing.T) {
 	}
 	b.app.readAt = nil
 
-	// The torrent is removed.
-	b.rtorrent.set(func(f *fakeRtorrent) { f.torrents = nil })
+	// The torrent is removed, just when the bot is about to read it.
+	b.rtorrent.set(func(f *fakeRtorrent) {
+		f.onCall = func(method string) {
+			if method == "f.multicall" {
+				f.torrents = nil
+			}
+		}
+	})
+	if said := b.repairs(); said != nil || len(b.rtorrent.torrents) != 0 {
+		t.Errorf("when it goes: %+v", said)
+	}
 	if said := b.repairs(); said != nil || len(b.known()) != 0 {
 		t.Errorf("once it is gone: %+v, known %+v", said, b.known())
 	}
@@ -295,6 +323,20 @@ func TestRepairsThatFail(t *testing.T) {
 	press(b.app, master, message.messageID, "sf:"+film.Hash)
 	if answer := lastAnswer(t, b.telegram); !answer.alert || answer.text != "It is no longer loaded" {
 		t.Errorf("a press for one that is gone says %+v", answer)
+	}
+}
+
+// How a repair goes is said where it was asked for.
+func TestRepairInATopic(t *testing.T) {
+	b := newDataBench(t)
+	_, film := b.damaged()
+	ctx := context.WithValue(context.Background(), messageThreadIDKey{}, 7)
+	if text, _ := b.app.pressRepair(ctx, screenKey{-5, 1}, film.Hash); !strings.HasPrefix(text, "rTorrent checks it now") {
+		t.Fatalf("a press says %q", text)
+	}
+	b.checked("film0.mkv", 10)
+	if said := b.repairs(); len(said) != 1 || said[0].chatID != -5 || said[0].threadID != 7 {
+		t.Errorf("once it is checked: %+v", said)
 	}
 }
 

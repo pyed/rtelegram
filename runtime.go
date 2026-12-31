@@ -219,6 +219,28 @@ func telegramPrefix(text string, limit int) string {
 	return text
 }
 
+// hashText is how messages write info-hashes: in angle brackets where lists
+// name a torrent by the start of its hash, and in full on its card.
+var hashText = regexp.MustCompile(`<([0-9A-Fa-f]{1,40})>|\b[0-9A-Fa-f]{40}\b`)
+
+// maxMarks is how many parts of a message Telegram marks.
+const maxMarks = 100
+
+// copyable marks the hashes in a message as code, which a tap copies, so that
+// they can be pasted after a command. All else stays plain text.
+func copyable(text string) (marks []models.MessageEntity) {
+	offset, measured := 0, 0
+	for _, at := range hashText.FindAllStringSubmatchIndex(text, maxMarks) {
+		start, end := at[0], at[1]
+		if at[2] >= 0 {
+			start, end = at[2], at[3] // without the brackets
+		}
+		offset, measured = offset+telegramLength(text[measured:start]), start
+		marks = append(marks, models.MessageEntity{Type: models.MessageEntityTypeCode, Offset: offset, Length: end - start})
+	}
+	return marks
+}
+
 // chunkMessage splits text into messages Telegram accepts, each cut after its
 // last line break when it has one.
 func chunkMessage(text string) []string {
@@ -262,6 +284,7 @@ func (a *application) sendText(ctx context.Context, chatID int64, text string) (
 				ChatID:              chatID,
 				MessageThreadID:     thread,
 				Text:                chunk,
+				Entities:            copyable(chunk),
 				LinkPreviewOptions:  &models.LinkPreviewOptions{IsDisabled: telegram.True()},
 				DisableNotification: silently(ctx),
 			})
@@ -515,6 +538,7 @@ func (a *application) edit(ctx context.Context, chatID int64, messageID int, tex
 		ChatID:             chatID,
 		MessageID:          messageID,
 		Text:               text,
+		Entities:           copyable(text),
 		LinkPreviewOptions: &models.LinkPreviewOptions{IsDisabled: telegram.True()},
 	})
 	if err != nil {

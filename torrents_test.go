@@ -106,7 +106,7 @@ func TestATorrentWithSkippedFilesIsShownSeeding(t *testing.T) {
 func TestCardsSayAllThereIsToSay(t *testing.T) {
 	finished := time.Now().Add(-(3*oneDay + 4*time.Hour + time.Minute))
 	torrent := &rtapi.Torrent{
-		Name: "show", State: rtapi.Leeching, Size: 100 << 20, Completed: 25 << 20, Left: 25 << 20, Percent: "25.0%",
+		Name: "show", Hash: "ABCDEF0123", State: rtapi.Leeching, Size: 100 << 20, Completed: 25 << 20, Left: 25 << 20, Percent: "25.0%",
 		DownRate: 1 << 20, UpRate: 512, Ratio: 0.5, UpTotal: 12 << 20, ETA: 3700, Peers: 12, Seeds: 3,
 		Started: uint64(unix(day(1, 10, 0))), Finished: uint64(finished.Unix()), TrackerCount: 3,
 		Directory: "/downloads/tv/show", MultiFile: true, Label: "TV%20Shows", Message: "Tracker: [Timeout was reached]",
@@ -120,6 +120,7 @@ func TestCardsSayAllThereIsToSay(t *testing.T) {
 		"Tracker: unknown, the first of 3\n" +
 		"Folder: /downloads/tv\n" +
 		"Label: TV Shows\n" +
+		"Hash: abcdef0123\n" +
 		"Tracker: [Timeout was reached]"
 	if got := formatTorrentInfo(torrent); got != want {
 		t.Errorf("card = %q\nwant   %q", got, want)
@@ -136,8 +137,8 @@ func TestCardsSayAllThereIsToSay(t *testing.T) {
 	}
 
 	// What says nothing is left out.
-	bare := &rtapi.Torrent{Name: "bare", State: rtapi.Stopped, Size: 5, Completed: 5, Percent: "100.0%", TrackerCount: 1, Age: torrent.Started}
-	if got, want := formatTorrentInfo(bare), "bare\nStopped 5 B (100.0%) ↓ 0 B ↑ 0 B R: 0.00 UP: 0 B\nAdded: "+timeFromUnix(torrent.Started)+"\nTracker: unknown"; got != want {
+	bare := &rtapi.Torrent{Name: "bare", Hash: "0A", State: rtapi.Stopped, Size: 5, Completed: 5, Percent: "100.0%", TrackerCount: 1, Age: torrent.Started}
+	if got, want := formatTorrentInfo(bare), "bare\nStopped 5 B (100.0%) ↓ 0 B ↑ 0 B R: 0.00 UP: 0 B\nAdded: "+timeFromUnix(torrent.Started)+"\nTracker: unknown\nHash: 0a"; got != want {
 		t.Errorf("card with little to say = %q\nwant %q", got, want)
 	}
 

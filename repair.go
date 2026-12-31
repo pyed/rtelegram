@@ -219,9 +219,6 @@ func (a *application) repairs() map[string]damage {
 // checkRepairs looks how far repairs are, and does what comes next.
 func (a *application) checkRepairs(ctx context.Context) {
 	repairs := a.repairs()
-	if len(repairs) == 0 {
-		return
-	}
 	torrents, err := a.rtorrent.GetTorrentsContext(ctx, slices.Sorted(maps.Keys(repairs))...)
 	if err != nil {
 		return // health events tell when rTorrent does not answer
