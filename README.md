@@ -253,7 +253,7 @@ three, a hundred four, and a few thousand six or seven.
 | `trackers` | `tr` | Show how many torrents each tracker has, their data and upload, and how many have errors, with a button for each |
 | `search FILTER` | `se` | List the torrents that match words of their name, or terms such as `label:tv ratio>2` (see [Searching](#searching)) |
 | `latest [n]` | `la` | List the n most recently added torrents |
-| `add LINK... [l=LABEL] [d=DIR]` | `ad` | Add torrents from URLs, magnet links, or info-hashes, and confirm rTorrent loaded them |
+| `add LINK... [l=LABEL] [d=DIR]` | `ad` | Add torrents from URLs, magnet links, or info-hashes. The bot confirms that rTorrent loaded and started them, and warns when one needs more space than is free |
 | `info HASH...` | `in` | Show each torrent's card |
 | `files HASH [WORDS]` | `fi` | List a torrent's files, or those matching WORDS, to skip, prioritize, or send |
 | `get HASH [N]` | | Send a torrent's finished file, up to 50 MB (see `-data-root`) |

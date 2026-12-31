@@ -1241,6 +1241,44 @@ func TestAddConfirmsWhatRtorrentLoaded(t *testing.T) {
 	}
 }
 
+// Adding what the disk has no room for deserves a word while it is easy to stop.
+func TestAddWarnsOfWhatDoesNotFit(t *testing.T) {
+	hash := hashOf("film")
+	for _, test := range []struct {
+		state           string
+		completed, free uint64
+		want            string
+	}{
+		{rtapi.Leeching, 0, 4 << 30, "\n\n⚠️ It needs 10.0 GiB, and only 4.0 GiB is free where it goes."},
+		{rtapi.Leeching, 5 << 30, 5<<30 - 1, "\n\n⚠️ It needs 5.0 GiB, and only 5.0 GiB is free where it goes."},
+		{rtapi.Leeching, 5 << 30, 5 << 30, ""},
+		{rtapi.Leeching, 0, 0, ""}, // rTorrent does not know
+		{rtapi.Hashing, 0, 1, ""},  // the data may be there
+		{rtapi.Seeding, 10 << 30, 1, ""},
+	} {
+		app, telegramFake, rtorrentFake := buttonApp(t, nil)
+		rtorrentFake.set(func(f *fakeRtorrent) { f.freeSpace = test.free })
+		rtorrentFake.onLoad(func(string) *rtapi.Torrent {
+			return &rtapi.Torrent{Name: "film", Hash: hash, State: test.state, Size: 10 << 30, Completed: test.completed}
+		})
+		command(app, "add "+hash)
+		if got := nextSent(t, telegramFake).text; !strings.HasPrefix(got, "Added: <") || !strings.HasSuffix(got, "> film"+test.want) {
+			t.Errorf("%s with %d free: %q", test.state, test.free, got)
+		}
+		app.wg.Wait()
+	}
+
+	// Not knowing is no reason to worry anyone.
+	app, telegramFake, rtorrentFake := buttonApp(t, nil)
+	rtorrentFake.set(func(f *fakeRtorrent) { f.freeSpace, f.faults = 1, map[string]bool{"d.free_diskspace": true} })
+	rtorrentFake.onLoad(func(string) *rtapi.Torrent {
+		return &rtapi.Torrent{Name: "film", Hash: hash, State: rtapi.Leeching, Size: 10}
+	})
+	if got := lastSentText(t, telegramFake, app, "add "+hash); !strings.HasSuffix(got, "> film") {
+		t.Errorf("when rTorrent does not say: %q", got)
+	}
+}
+
 // deldata checks again once rTorrent has removed the torrent, as removing
 // many does: a torrent that appeared meanwhile without saying where its data
 // is keeps the data.

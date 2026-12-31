@@ -229,6 +229,7 @@ func (a *application) confirmAdded(ctx context.Context, chatID int64, label, nam
 					text += "\n\n⚠️ It did not start: " + why
 				}
 			}
+			text += a.tooLarge(ctx, added)
 			// Its button needs nothing remembered, so it takes no screen.
 			a.sendScreen(ctx, chatID, text, detailsKeyboard(added.Hash), nil)
 			return
@@ -245,6 +246,19 @@ func (a *application) confirmAdded(ctx context.Context, chatID int64, label, nam
 		a.send(ctx, chatID, fmt.Sprintf("%s: rTorrent did not load %s within %s; the link or file may be invalid, or rTorrent may still be fetching it",
 			label, name, a.addTimeout))
 	}
+}
+
+// tooLarge warns of a torrent that needs more space than is free where it goes.
+// How much it needs shows once rTorrent has looked for data that is there.
+func (a *application) tooLarge(ctx context.Context, torrent *rtapi.Torrent) string {
+	if torrent.State != rtapi.Leeching {
+		return ""
+	}
+	spaces, err := a.rtorrent.FreeDiskSpacesContext(ctx, torrent.Hash)
+	if err != nil || len(spaces) != 1 || spaces[0] == 0 || torrent.Left <= spaces[0] {
+		return ""
+	}
+	return fmt.Sprintf("\n\n⚠️ It needs %s, and only %s is free where it goes.", formatBytes(torrent.Left), formatBytes(spaces[0]))
 }
 
 // detailsKeyboard is a button that opens a torrent's card.
