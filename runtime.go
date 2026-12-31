@@ -113,26 +113,28 @@ func (a *application) serveChat(ctx context.Context, queue <-chan *models.Update
 				}
 				continue
 			}
-			handled := make(chan struct{})
-			a.launch(ctx, func(ctx context.Context) {
-				timer := time.NewTimer(cmp.Or(a.typingDelay, time.Second))
-				defer timer.Stop()
-				select {
-				case <-handled:
-				case <-ctx.Done():
-				case <-timer.C:
-					_, _ = a.bot.SendChatAction(ctx, &telegram.SendChatActionParams{
-						ChatID: update.Message.Chat.ID, MessageThreadID: update.Message.MessageThreadID, Action: models.ChatActionTyping,
-					})
-				}
-			})
+			ctx := context.WithValue(ctx, messageThreadIDKey{}, update.Message.MessageThreadID)
+			done := a.typing(ctx, update.Message.Chat.ID)
 			finished := a.guard("a message", func() { a.handle(ctx, update) })
-			close(handled)
+			done()
 			if !finished {
 				a.send(ctx, update.Message.Chat.ID, "Something went wrong inside rtelegram, so this was not done, or not completely. Its log says more.")
 			}
 		}
 	}
+}
+
+// typing has a chat show the bot typing from when something takes a while until
+// done is called. Telegram shows it for five seconds each time.
+func (a *application) typing(ctx context.Context, chatID int64) (done context.CancelFunc) {
+	ctx, done = context.WithCancel(ctx)
+	thread, _ := ctx.Value(messageThreadIDKey{}).(int)
+	a.launch(ctx, func(ctx context.Context) {
+		for wait := cmp.Or(a.typingDelay, time.Second); waitFor(ctx, wait); wait = 5 * time.Second {
+			_, _ = a.bot.SendChatAction(ctx, &telegram.SendChatActionParams{ChatID: chatID, MessageThreadID: thread, Action: models.ChatActionTyping})
+		}
+	})
+	return done
 }
 
 // updateOrigin returns the chat an update comes from, and who sent it.

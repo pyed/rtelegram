@@ -381,19 +381,28 @@ func TestDoctorAsksTheIndexer(t *testing.T) {
 		fmt.Fprint(w, "<html><body>Welcome</body></html>")
 	}))
 	t.Cleanup(page.Close)
+	prowlarr := newFakeProwlarr(t)
+	sonarr := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"appName": "Sonarr"}`)
+	}))
+	t.Cleanup(sonarr.Close)
 	for _, test := range []struct{ endpoint, key, want string }{
 		{indexerFake.server.URL + "/api", indexerKey, ""},
 		{indexerFake.server.URL + "/api", "wrong", "❌ /find and /watch do not work: the indexer says Invalid API Key [REDACTED]"},
 		{indexerFake.server.URL + "/elsewhere", indexerKey, "❌ /find and /watch do not work: indexer: HTTP 404 Not Found"},
-		{page.URL, indexerKey, "❌ /find and /watch do not work: what answers at " + indexerName(page.URL) + " is not a Torznab indexer"},
+		{page.URL + "/1/api", indexerKey, "❌ /find and /watch do not work: what answers at " + indexerName(page.URL) + "1/api is not a Torznab indexer"},
+		{page.URL, indexerKey, "❌ /find and /watch do not work: " + noProwlarr(page.URL)},
+		{prowlarr.server.URL, indexerKey, ""},
+		{prowlarr.server.URL, "wrong", "❌ /find and /watch do not work: indexer: HTTP 401 Unauthorized"},
+		{sonarr.URL, indexerKey, "❌ /find and /watch do not work: " + noProwlarr(sonarr.URL)},
 	} {
 		app.indexer = newIndexer(test.endpoint, test.key)
 		if got := strings.Join(problems(app.examine(t.Context())), "\n"); got != test.want {
 			t.Errorf("%s with %s: found %q, want %q", test.endpoint, test.key, got, test.want)
 		}
 	}
-	if len(indexerFake.queries) > 0 {
-		t.Errorf("searched for %q", indexerFake.queries)
+	if searched := append(indexerFake.queries, prowlarr.queries...); len(searched) > 0 {
+		t.Errorf("searched for %q", searched)
 	}
 }
 

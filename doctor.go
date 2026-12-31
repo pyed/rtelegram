@@ -432,8 +432,16 @@ func (a *application) examineWatches(found *checkup) {
 	}
 }
 
-// check asks the indexer what it can do, which needs no search.
+// check asks the indexer what it is, or what it can do, which needs no search.
 func (ix *indexer) check(ctx context.Context) error {
+	if ix.prowlarr {
+		var status struct{ AppName string }
+		err := ix.askProwlarr(ctx, "/system/status", nil, &status)
+		if err == nil && status.AppName != "Prowlarr" {
+			err = ix.noProwlarr()
+		}
+		return err
+	}
 	answer, err := ix.ask(ctx, "caps", "")
 	switch {
 	case errors.Is(err, errNoFeed) || err == nil && answer.XMLName.Local != "caps" && answer.XMLName.Local != "error":

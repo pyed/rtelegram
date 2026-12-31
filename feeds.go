@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"encoding/json"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -22,13 +23,18 @@ import (
 
 const (
 	// maxFeedSize is how much an indexer may answer to a search, or a feed
-	// may have.
-	maxFeedSize           = 4 << 20
-	releaseRequestTimeout = 60 * time.Second
+	// may have. A release takes a kilobyte or two, and Prowlarr and Jackett can
+	// ask dozens of trackers at once.
+	maxFeedSize = 16 << 20
+	// releaseRequestTimeout is how long an indexer or a tracker may take.
+	// Prowlarr waits up to 100 seconds for each of its trackers.
+	releaseRequestTimeout = 2 * time.Minute
 	// leastRelease is the size from which the length of a feed's enclosure is
 	// taken for that of the release. By the letter of RSS it is that of the
 	// .torrent file, which some trackers do say.
 	leastRelease = 1 << 20
+	// maxComplaint is how much is read of an answer that says what is wrong.
+	maxComplaint = 64 << 10
 	// unknownSeeders is how many seeders a release has when nobody says.
 	unknownSeeders = -1
 )
@@ -69,7 +75,11 @@ func fetchRelease(ctx context.Context, who, address string, limit int) ([]byte, 
 		return []byte(location), nil
 	}
 	if response.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("%s: HTTP %s", who, response.Status)
+		why := ""
+		if body, _ := io.ReadAll(io.LimitReader(response.Body, maxComplaint)); len(body) > 0 {
+			why = withoutKeys(errors.New(complaint(body)), address)
+		}
+		return nil, errors.New(strings.TrimSuffix(who+": HTTP "+response.Status+": "+cutText(why, maxCutTitle), ": "))
 	}
 	body, err := io.ReadAll(io.LimitReader(response.Body, int64(limit)+1))
 	if err != nil {
@@ -79,6 +89,19 @@ func fetchRelease(ctx context.Context, who, address string, limit int) ([]byte, 
 		return nil, fmt.Errorf("%s: its answer is larger than %s", who, formatBytes(uint64(limit)))
 	}
 	return body, nil
+}
+
+// complaint is what a server says is wrong, when it does so for programs:
+// Prowlarr's API in JSON, and Torznab endpoints in XML.
+func complaint(body []byte) string {
+	var answer struct{ Message string }
+	if json.Unmarshal(body, &answer) == nil {
+		return answer.Message
+	}
+	if feed, err := decodeFeed(body); err == nil {
+		return feed.Description
+	}
+	return ""
 }
 
 // unfetched says why nothing came from address.

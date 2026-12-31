@@ -387,7 +387,7 @@ func parseConfig(args []string, getenv func(string) string, stderr io.Writer) (c
 	fs.DurationVar(&cfg.watchInterval, "watch-interval", defaultWatchInterval, "How often to check rTorrent for notifications")
 	fs.DurationVar(&cfg.stallAfter, "stall-after", defaultStallAfter, "Report a download as stalled after this long without progress (0 disables)")
 	lowDisk := fs.String("low-disk", "5G", "Report low disk space below this much free space where rTorrent saves data (0 disables)")
-	fs.StringVar(&cfg.indexerURL, "indexer-url", "", "Torznab endpoint of Prowlarr or Jackett, for find and watch")
+	fs.StringVar(&cfg.indexerURL, "indexer-url", "", "Address of Prowlarr, or of a Torznab endpoint such as Jackett's, for find and watch")
 	fs.StringVar(&cfg.indexerKey, "indexer-key", "", "API key of the indexer")
 	fs.DurationVar(&cfg.feedInterval, "feed-interval", defaultFeedInterval, "How often watch rules look for new releases")
 	fs.StringVar(&cfg.dataRoot, "data-root", "", "Local directory beneath which /get and deldata may read and delete data "+

@@ -3,7 +3,10 @@ package main
 import (
 	"cmp"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"maps"
 	"net/url"
 	"path"
 	"slices"
@@ -21,13 +24,37 @@ const (
 	maxCutTitle = 300
 )
 
-// indexer searches a Torznab endpoint, as served by Prowlarr or Jackett.
+// An indexer finds releases: a Torznab endpoint, as Jackett and Prowlarr have
+// for each tracker, or Prowlarr itself, which asks all of its trackers at once.
 type indexer struct {
 	endpoint string // without the API key
 	key      string
+	prowlarr bool
 }
 
-func newIndexer(endpoint, key string) *indexer { return &indexer{endpoint: endpoint, key: key} }
+// place tells an indexer from the others that the same program serves.
+func (ix *indexer) place() string {
+	_, place, _ := strings.Cut(indexerName(ix.endpoint), "/")
+	return "/" + place
+}
+
+// prowlarrAPI is where Prowlarr's own API is.
+const prowlarrAPI = "/api/v1"
+
+// newIndexer returns the indexer at endpoint, which is Prowlarr itself when it
+// is the address of its pages, or of its search.
+func newIndexer(endpoint, key string) *indexer {
+	parsed, err := url.Parse(endpoint)
+	if err != nil {
+		return &indexer{endpoint: endpoint, key: key}
+	}
+	base, search := strings.CutSuffix(strings.TrimRight(parsed.Path, "/"), prowlarrAPI+"/search")
+	if !search && base != "" && !strings.EqualFold(path.Base(base), "prowlarr") {
+		return &indexer{endpoint: endpoint, key: key}
+	}
+	parsed.Path = base + prowlarrAPI
+	return &indexer{endpoint: parsed.String(), key: key, prowlarr: true}
+}
 
 // A searchResult is one release an indexer found, or a feed lists.
 type searchResult struct {
@@ -59,6 +86,9 @@ func (r searchResult) key() string {
 // search asks the indexer for query, or for its latest releases when query is
 // empty.
 func (ix *indexer) search(ctx context.Context, query string) ([]searchResult, error) {
+	if ix.prowlarr {
+		return ix.searchAll(ctx, query)
+	}
 	feed, err := ix.ask(ctx, "search", query)
 	if err != nil {
 		return nil, err
@@ -69,20 +99,73 @@ func (ix *indexer) search(ctx context.Context, query string) ([]searchResult, er
 	return feed.releases(ix.endpoint), nil
 }
 
-// ask has the indexer do what function says. Errors never include the API key.
-func (ix *indexer) ask(ctx context.Context, function, query string) (*releaseFeed, error) {
-	endpoint, err := url.Parse(ix.endpoint)
+// searchAll has Prowlarr ask all of its trackers. It leaves out what the ones
+// that fail would have found, and stops asking them for a while.
+func (ix *indexer) searchAll(ctx context.Context, query string) ([]searchResult, error) {
+	var releases []struct {
+		GUID, Title, Indexer, Protocol   string
+		DownloadURL, MagnetURL, InfoHash string
+		Size                             float64
+		Seeders                          *int
+	}
+	// -2 is what Prowlarr calls all the indexers that have torrents, rather
+	// than Usenet's files.
+	if err := ix.askProwlarr(ctx, "/search", url.Values{"query": {query}, "type": {"search"}, "indexerIds": {"-2"}}, &releases); err != nil {
+		return nil, err
+	}
+	var results []searchResult
+	for _, release := range releases {
+		link := cmp.Or(release.DownloadURL, release.MagnetURL)
+		if release.Protocol != "torrent" || release.Title == "" || link == "" {
+			continue
+		}
+		result := searchResult{Title: release.Title, Indexer: release.Indexer, Size: uint64(max(0, release.Size)),
+			Seeders: unknownSeeders, Link: link, GUID: release.GUID, InfoHash: release.InfoHash}
+		if release.Seeders != nil {
+			result.Seeders = *release.Seeders
+		}
+		results = append(results, result)
+	}
+	return results, nil
+}
+
+// askProwlarr reads what Prowlarr's API answers to a request into answer.
+func (ix *indexer) askProwlarr(ctx context.Context, call string, query url.Values, answer any) error {
+	body, err := ix.get(ctx, call, query)
+	if err == nil && json.Unmarshal(body, answer) != nil {
+		err = ix.noProwlarr()
+	}
+	return err
+}
+
+func (ix *indexer) noProwlarr() error {
+	return errors.New("what answers at " + hostOf(ix.endpoint) + " is not Prowlarr; for another indexer, give the address of its Torznab endpoint")
+}
+
+// get asks the indexer for what is at its endpoint, or at call beneath it.
+// Errors never include the API key.
+func (ix *indexer) get(ctx context.Context, call string, query url.Values) ([]byte, error) {
+	address, err := url.Parse(ix.endpoint)
 	if err != nil {
 		return nil, fmt.Errorf("indexer URL: %w", err)
 	}
-	values := endpoint.Query()
-	values.Set("t", function)
+	if call != "" {
+		address = address.JoinPath(call)
+	}
+	values := address.Query()
+	maps.Copy(values, query)
+	values.Set("apikey", ix.key)
+	address.RawQuery = values.Encode()
+	return fetchRelease(ctx, "indexer", address.String(), maxFeedSize)
+}
+
+// ask has a Torznab endpoint do what function says.
+func (ix *indexer) ask(ctx context.Context, function, query string) (*releaseFeed, error) {
+	values := url.Values{"t": {function}}
 	if query != "" {
 		values.Set("q", query)
 	}
-	values.Set("apikey", ix.key)
-	endpoint.RawQuery = values.Encode()
-	body, err := fetchRelease(ctx, "indexer", endpoint.String(), maxFeedSize)
+	body, err := ix.get(ctx, "", values)
 	if err != nil {
 		return nil, err
 	}
@@ -159,7 +242,9 @@ func (a *application) find(ctx context.Context, chatID int64, arguments []string
 	query := strings.Join(words, " ")
 	// Indexers can take a while, so search off the update loop.
 	a.launch(ctx, func(findCtx context.Context) {
+		done := a.typing(findCtx, chatID)
 		results, err := a.indexer.search(findCtx, query)
+		done()
 		if err != nil {
 			a.send(findCtx, chatID, "find: "+plainError(err))
 			return

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -115,8 +116,8 @@ func loadByName(rtorrentFake *fakeRtorrent, names ...string) {
 	})
 }
 
-// A .torrent file from an indexer may be as large as one sent to the bot; the
-// answer to a search is smaller.
+// A .torrent file from an indexer may be as large as one sent to the bot, and
+// so may the answer to a search.
 func TestIndexerDownloadsLargeTorrentFiles(t *testing.T) {
 	ix := newFakeIndexer(t)
 	client := newIndexer(ix.server.URL+"/api", indexerKey)
@@ -127,8 +128,8 @@ func TestIndexerDownloadsLargeTorrentFiles(t *testing.T) {
 	if _, err := fetchRelease(context.Background(), "indexer", large+"&more=1", maxTorrentFileSize); err == nil || err.Error() != "indexer: its answer is larger than 16.0 MiB" {
 		t.Errorf("a larger file = %v", err)
 	}
-	client.endpoint = ix.server.URL + "/dl/large"
-	if _, err := client.search(context.Background(), "x"); err == nil || err.Error() != "indexer: its answer is larger than 4.0 MiB" {
+	client.endpoint = ix.server.URL + "/dl/large?more=1"
+	if _, err := client.search(context.Background(), "x"); err == nil || err.Error() != "indexer: its answer is larger than 16.0 MiB" {
 		t.Errorf("a large answer to a search = %v", err)
 	}
 
@@ -354,8 +355,8 @@ func TestWatchRemembersEveryListedRelease(t *testing.T) {
 		t.Fatalf("loads = %d, want only the new release", len(loads))
 	}
 	app.state.read(func(data *stateData) {
-		if seen := len(data.Watch[0].Seen); seen != maxWatchSeen+101 {
-			t.Errorf("remembers %d releases, want %d", seen, maxWatchSeen+101)
+		if seen := len(data.Watch[0].Seen); seen != 2*(maxWatchSeen+101) {
+			t.Errorf("remembers %d marks, want %d", seen, 2*(maxWatchSeen+101))
 		}
 	})
 
@@ -364,8 +365,8 @@ func TestWatchRemembersEveryListedRelease(t *testing.T) {
 	app.checkWatches(context.Background())
 	app.wg.Wait()
 	app.state.read(func(data *stateData) {
-		if seen := data.Watch[0].Seen; len(seen) != maxWatchSeen || seen[len(seen)-1] != hashOf("newer") {
-			t.Errorf("remembers %d releases, the last %q", len(seen), seen[len(seen)-1])
+		if seen := data.Watch[0].Seen; len(seen) != maxWatchSeen || !slices.Equal(seen[len(seen)-2:], []string{hashOf("newer"), "name:newer|TestIndexer"}) {
+			t.Errorf("remembers %d marks, the last %q", len(seen), seen[len(seen)-2:])
 		}
 	})
 }

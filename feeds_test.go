@@ -248,7 +248,7 @@ func TestCodePages(t *testing.T) {
 
 // Errors say what is wrong, and never quote the address, which has the key.
 func TestFeedErrorsHideTheKey(t *testing.T) {
-	answer := ""
+	answer, status := "", 0
 	header := http.Header{}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		for name, values := range header {
@@ -256,6 +256,9 @@ func TestFeedErrorsHideTheKey(t *testing.T) {
 		}
 		if header.Get("Location") != "" {
 			w.WriteHeader(http.StatusFound)
+		}
+		if status != 0 {
+			w.WriteHeader(status)
 		}
 		io.WriteString(w, answer)
 	}))
@@ -287,7 +290,7 @@ func TestFeedErrorsHideTheKey(t *testing.T) {
 		t.Errorf("an empty feed: %v, %v", found, err)
 	}
 	answer = strings.Repeat(" ", maxFeedSize+1)
-	if _, err := readFeed(context.Background(), address); err == nil || err.Error() != host+": its answer is larger than 4.0 MiB" {
+	if _, err := readFeed(context.Background(), address); err == nil || err.Error() != host+": its answer is larger than 16.0 MiB" {
 		t.Errorf("a large feed: %v", err)
 	}
 
@@ -300,6 +303,22 @@ func TestFeedErrorsHideTheKey(t *testing.T) {
 		header.Set("Location", location)
 		if _, err := readFeed(context.Background(), address); err == nil || secret(err) || !strings.HasPrefix(err.Error(), host+": "+want) {
 			t.Errorf("a redirect to %s: %v", location, err)
+		}
+	}
+	header.Del("Location")
+
+	// What a server says is wrong is worth reading, when it says it to programs.
+	for text, want := range map[string]string{
+		`<?xml version="1.0" encoding="UTF-8"?><error code="429" description="Indexer is disabled till 12:00 for QUERYKEY3."/>`: ": Indexer is disabled till 12:00 for [REDACTED].",
+		`{"message": "Search failed", "description": "at line 5"}`:                                                              ": Search failed",
+		`{"error": 5}`:                   "",
+		"<html><body>Wait</body></html>": "",
+		"":                               "",
+		`<error description="` + strings.Repeat("x", 500) + `"/>`: ": " + strings.Repeat("x", maxCutTitle-1) + "…",
+	} {
+		answer, status = text, http.StatusTooManyRequests
+		if _, err := readFeed(context.Background(), address); err == nil || err.Error() != host+": HTTP 429 Too Many Requests"+want {
+			t.Errorf("%s: %v", text, err)
 		}
 	}
 	server.Close()

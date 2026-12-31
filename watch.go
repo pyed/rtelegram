@@ -27,8 +27,10 @@ const (
 	maxWatchFetches = 20
 	// maxCutRule is how much of a rule the list of releases it finds shows, so
 	// that they fit a message with it.
-	maxCutRule   = 1000
-	maxWatchSeen = 500
+	maxCutRule = 1000
+	// maxWatchSeen is how much a rule remembers of releases that are not
+	// listed any more.
+	maxWatchSeen = 1000
 	// maxWatchTries is how many checks try to add a release that fails, as
 	// while the tracker behind the indexer is down: two hours of them, with
 	// the default interval.
@@ -50,7 +52,9 @@ type watchRule struct {
 	Label  string   `json:"label,omitempty"`
 	ChatID int64    `json:"chat"`
 	Thread int      `json:"thread,omitempty"`
-	Seen   []string `json:"seen,omitempty"` // result keys already handled, oldest first
+	Seen   []string `json:"seen,omitempty"` // marks of releases already handled, oldest first
+	// Indexer is which one a search rule has seen the releases of.
+	Indexer string `json:"indexer,omitempty"`
 	// Not are words a release's title must not have, Min and Max bounds of
 	// its size in bytes, and Seeds how many seeders it must have; 0 is any.
 	Not   []string `json:"not,omitempty"`
@@ -325,13 +329,9 @@ func (a *application) addWatch(ctx context.Context, chatID int64, name string, t
 		return
 	}
 	wanted := rule.wanted(results)
-	for _, result := range results {
-		rule.Seen = append(rule.Seen, result.key())
-	}
-	for _, result := range wanted {
-		if episode := rule.episode(result); episode != "" {
-			rule.Seen = append(rule.Seen, episode)
-		}
+	rule.skip(results)
+	if feed, _ := rule.source(); feed == "" {
+		rule.Indexer = a.indexer.place()
 	}
 	var exists bool
 	err = a.state.update(func(data *stateData) {
@@ -453,13 +453,54 @@ func episodeOf(title string) string {
 	return ""
 }
 
-// episode is what a rule that adds each episode once remembers of a release,
-// besides its key.
-func (rule watchRule) episode(result searchResult) string {
-	if episode := episodeOf(result.Title); rule.Episodes && episode != "" {
-		return "episode:" + episode
+// marks are what a rule remembers of a release it has dealt with: the release
+// itself, its episode when the rule adds each once, and its name with the
+// indexer that has it.
+func (rule watchRule) marks(result searchResult) []string {
+	marks := []string{result.key()}
+	if rule.Episodes {
+		if episode := episodeOf(result.Title); episode != "" {
+			marks = append(marks, "episode:"+episode)
+		}
 	}
-	return ""
+	if result.Indexer != "" {
+		marks = append(marks, nameMark(result)+result.Indexer)
+	}
+	return marks
+}
+
+func nameMark(result searchResult) string {
+	return "name:" + strings.Join(titleWords(result.Title), " ") + "|"
+}
+
+// knows reports whether a rule has dealt with a release, or with another of its
+// episode when it adds each once. A release by the same name from another
+// indexer is the same one, while one indexer can have several by one name, as
+// of what is made anew each day.
+func (rule watchRule) knows(result searchResult) bool {
+	marks, name := rule.marks(result), nameMark(result)
+	return slices.ContainsFunc(rule.Seen, func(seen string) bool {
+		if indexer, same := strings.CutPrefix(seen, name); same {
+			return indexer != result.Indexer
+		}
+		return slices.Contains(marks, seen)
+	})
+}
+
+// skip has a rule remember the releases there are, so that it adds only others.
+// Their seeders do not matter: those come and go.
+func (rule *watchRule) skip(results []searchResult) {
+	any, listed := *rule, make(map[string]bool)
+	any.Seeds = 0
+	seen := slices.Clone(rule.Seen)
+	for _, result := range any.wanted(results) {
+		for _, mark := range rule.marks(result) {
+			if !listed[mark] {
+				listed[mark], seen = true, append(seen, mark)
+			}
+		}
+	}
+	rule.Seen = keepSeen(seen, listed)
 }
 
 // accepts reports whether a rule wants a result. A size or a number of seeders
@@ -607,14 +648,19 @@ func (a *application) checkWatches(ctx context.Context) {
 	answers := a.askSources(ctx, rules)
 	a.noteFailures(ctx, answers)
 	for _, rule := range rules {
+		got := answers[rule.Name]
+		if got.err != nil || a.otherIndexer(rule, got.results) {
+			continue
+		}
 		var fresh []searchResult
 		listed := make(map[string]bool)
-		for _, result := range answers[rule.Name].results {
-			key, episode := result.key(), rule.episode(result)
-			if !listed[key] && !slices.Contains(rule.Seen, key) && !slices.Contains(rule.Seen, episode) && rule.accepts(result) {
+		for _, result := range got.results {
+			if !listed[result.key()] && rule.accepts(result) && !rule.knows(result) {
 				fresh = append(fresh, result)
 			}
-			listed[key], listed[episode] = true, true
+			for _, mark := range rule.marks(result) {
+				listed[mark] = true
+			}
 		}
 		if len(fresh) == 0 {
 			continue
@@ -632,13 +678,15 @@ func (a *application) checkWatches(ctx context.Context) {
 		tell := func(text string) {
 			a.tell(ctx, a.clock(), notice{ChatID: rule.ChatID, Thread: rule.Thread, Text: text})
 		}
-		// Ones that failed before let new ones go first.
-		slices.SortStableFunc(fresh, func(x, y searchResult) int { return cmp.Compare(rule.Tries[x.key()], rule.Tries[y.key()]) })
-		tried, episodes := 0, make(map[string]bool)
+		// Ones that failed before let new ones go first, and of several that
+		// would do, the one with the most seeders is best.
+		slices.SortStableFunc(fresh, func(x, y searchResult) int {
+			return cmp.Or(cmp.Compare(rule.Tries[x.key()], rule.Tries[y.key()]), cmp.Compare(y.Seeders, x.Seeders))
+		})
+		tried := 0
 		for _, result := range fresh[:min(len(fresh), maxWatchFetches)] {
-			episode := rule.episode(result)
-			if episodes[episode] {
-				continue // another release of it was just added
+			if rule.knows(result) {
+				continue // the same was just added
 			}
 			found := a.watchFound(ruleCtx, rule, result, listed)
 			if found.gaveUp != "" {
@@ -655,7 +703,9 @@ func (a *application) checkWatches(ctx context.Context) {
 			if ctx.Err() != nil {
 				return
 			}
-			episodes[episode] = found.taken && episode != ""
+			if found.taken {
+				rule.Seen = append(slices.Clip(rule.Seen), rule.marks(result)...)
+			}
 			if !found.unwanted {
 				tried++
 			}
@@ -664,6 +714,33 @@ func (a *application) checkWatches(ctx context.Context) {
 			}
 		}
 	}
+}
+
+// otherIndexer has a search rule skip what the indexer has now when that is
+// another one than before, as after -indexer-url changed: all it has would look
+// new. It reports whether it did.
+func (a *application) otherIndexer(rule watchRule, results []searchResult) bool {
+	if feed, _ := rule.source(); feed != "" || rule.Indexer == a.indexer.place() {
+		return false
+	}
+	// Rules from before 3.3.0 do not say which, and Prowlarr itself it was not.
+	other := rule.Indexer != "" || a.indexer.prowlarr
+	if err := a.state.update(func(data *stateData) {
+		at := slices.IndexFunc(data.Watch, func(current watchRule) bool { return current.Name == rule.Name })
+		if at < 0 {
+			return
+		}
+		data.Watch[at].Indexer = a.indexer.place()
+		if other {
+			data.Watch[at].skip(results)
+		}
+	}); err != nil {
+		a.logger.Printf("[ERROR] saving which indexer watch %s has seen: %s", rule.Name, err)
+	}
+	if other {
+		a.logger.Printf("[INFO] watch %s: the indexer is another one now, so what it has already is skipped", rule.Name)
+	}
+	return other
 }
 
 // What became of a release that a rule found: rTorrent took it, or had it, the
@@ -702,11 +779,11 @@ func (a *application) watchFound(ctx context.Context, rule watchRule, result sea
 		if tries > 0 && tries < maxWatchTries {
 			kept[key] = tries
 		} else {
-			seen := append(slices.Clone(current.Seen), key)
-			if episode := rule.episode(result); episode != "" && (err == nil || loaded) {
-				seen = append(seen, episode)
+			marks := rule.marks(result)
+			if err != nil && !loaded {
+				marks = marks[:1] // another release of the same may do
 			}
-			current.Seen = keepSeen(seen, listed)
+			current.Seen = keepSeen(append(slices.Clone(current.Seen), marks...), listed)
 		}
 		current.Tries = kept
 		if err == nil {

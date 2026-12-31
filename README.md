@@ -186,9 +186,9 @@ since command-line flags are visible to other users of the machine.
   (default 30s), `-stall-after` how long a download may go without progress
   before it counts as stalled (default 30m; 0 turns it off), and `-low-disk`
   the free space below which it warns (default 5G; 0 turns it off).
-- **Find and watch.** `-indexer-url` and `-indexer-key` point them at a Torznab
-  endpoint, and `-feed-interval` is how often watch rules look for new releases
-  (default 15m).
+- **Find and watch.** `-indexer-url` and `-indexer-key` point them at Prowlarr,
+  or at a Torznab endpoint, and `-feed-interval` is how often watch rules look
+  for new releases (default 15m).
 - **The bot itself.** `-state` is the file where the bot keeps what it must
   remember: sort orders, subscriptions, quiet hours, rules, watch rules,
   digests, each day's traffic, the buttons of recent lists, and messages still
@@ -576,19 +576,25 @@ large library this can take minutes; the bot goes on answering meanwhile.
 
 With an indexer configured, `/find QUERY` searches it and shows the eight
 results with the most seeders as buttons; tap one to add it, with the label and
-directory given as `l=LABEL` and `d=DIR`. The indexer is any
-Torznab endpoint, such as one Prowlarr indexer
-(`http://prowlarr:9696/1/api`) or all of Jackett's
-(`http://jackett:9117/api/v2.0/indexers/all/results/torznab/api`), with its API
-key in `RT_INDEXER_KEY`. Magnet links go to rTorrent directly; the bot
-downloads `.torrent` files from the indexer itself, so the key never reaches
+directory given as `l=LABEL` and `d=DIR`. `-indexer-url` is one of:
+
+- Prowlarr's address, such as `http://prowlarr:9696`, to search all of its
+  torrent trackers at once
+- a Torznab endpoint, such as that of one of Prowlarr's trackers
+  (`http://prowlarr:9696/1/api`), or all of Jackett's
+  (`http://jackett:9117/api/v2.0/indexers/all/results/torznab/api`)
+
+Its API key goes in `RT_INDEXER_KEY`. Magnet links go to rTorrent directly; the
+bot downloads `.torrent` files from the indexer itself, so the key never reaches
 rTorrent. Adds are confirmed as with `add`.
 
 `/watch add NAME QUERY` adds new releases for a search as they appear, checking
 every `-feed-interval`. Releases already there when the rule is made are
 skipped; the reply shows which of them the rule would have taken, with buttons
-that add them anyway. At most five are added per check, and each is announced
-in the chat that made the rule. After the query can come:
+that add them anyway. At most five are added per check, those with the most
+seeders first, and each is announced in the chat that made the rule. A release
+that several trackers have by the same name is added once. After the query can
+come:
 
 - `not=cam|telesync`: words, separated by `|`, that a release's title must not
   have
@@ -608,6 +614,8 @@ A release that cannot be added, as while its tracker is down, is tried again at
 the next checks, after newer ones, and given up after eight, which the bot
 tells you. While rTorrent does not answer, releases wait for it. `/watch` lists
 the rules, with how many releases each added, and `/watch del NAME` removes one.
+When `-indexer-url` leads to another indexer, rules skip what that has already,
+as they do when they are made.
 
 ### RSS feeds
 
