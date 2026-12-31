@@ -1,11 +1,17 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
+	"os"
 	"path"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -232,5 +238,81 @@ func TestTelegramClientGivesUploadsLongerDeadlines(t *testing.T) {
 		if d := left[method]; d <= 14*time.Minute || d > 15*time.Minute {
 			t.Errorf("%s had %s", method, d)
 		}
+	}
+}
+
+// A file goes to Telegram straight from disk: however large it is, it takes
+// next to no memory. The first try gets no answer, so it goes twice.
+func TestFilesAreSentFromDisk(t *testing.T) {
+	const size = 40 << 20
+	content := bytes.Repeat([]byte("0123456789abcdef"), size/16)
+	want := sha256.Sum256(content)
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "film.mkv"), content, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	content = nil
+	tries := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		tries++
+		form, err := request.MultipartReader()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		fields := make(map[string]string)
+		for {
+			part, err := form.NextPart()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			sum := sha256.New()
+			if part.FileName() == "" {
+				value, _ := io.ReadAll(part)
+				fields[part.FormName()] = string(value)
+			} else if n, err := io.Copy(sum, part); err != nil || n != size || [32]byte(sum.Sum(nil)) != want || request.ContentLength < size {
+				t.Errorf("got %d bytes of %d, %v", n, request.ContentLength, err)
+			} else {
+				fields[part.FormName()] = part.FileName()
+			}
+		}
+		if fields["chat_id"] != "111" || fields["document"] != "film.mkv" {
+			t.Errorf("the form has %v", fields)
+		}
+		if tries == 1 {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		io.WriteString(w, `{"ok":true,"result":{"message_id":7,"chat":{"id":111,"type":"private"},"date":1}}`)
+	}))
+	defer server.Close()
+	app, _, _ := buttonApp(t, nil)
+	app.dataRoot, app.retryDelay = root, time.Millisecond
+	client := fileSender{telegramClient{client: &http.Client{}, clock: new(serverClock), request: time.Minute, upload: time.Minute}}
+	bot, err := telegram.New("123:SECRET", telegram.WithSkipGetMe(), telegram.WithServerURL(server.URL), telegram.WithHTTPClient(time.Minute, client))
+	if err != nil {
+		t.Fatal(err)
+	}
+	app.bot = bot
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	err = app.upload(context.Background(), 111, fileTorrent("a", filepath.Join(root, "film.mkv")), rtapi.File{Path: "film.mkv", Size: size, Chunks: 1, CompletedChunks: 1})
+	runtime.ReadMemStats(&after)
+	if err != nil || tries != 2 {
+		t.Fatalf("after %d tries: %v", tries, err)
+	}
+	if used := after.TotalAlloc - before.TotalAlloc; used > size/8 {
+		t.Errorf("sending %d bytes twice took %d bytes of memory", size, used)
+	}
+
+	// Without the file's place in it, the request is not sent.
+	ctx, _ := withFile(context.Background(), strings.NewReader("data"), 4)
+	request, _ := http.NewRequestWithContext(ctx, http.MethodPost, server.URL, strings.NewReader("something else"))
+	if response, err := client.Do(request); err == nil || tries != 2 {
+		t.Errorf("a request without the file got %+v", response)
 	}
 }

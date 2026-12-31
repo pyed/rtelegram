@@ -721,7 +721,7 @@ func response(status int, body string) *http.Response {
 
 func newTestBot(t *testing.T, client telegram.HttpClient, token string) *telegram.Bot {
 	t.Helper()
-	bot, err := telegram.New(token, telegram.WithSkipGetMe(), telegram.WithHTTPClient(time.Second, client))
+	bot, err := telegram.New(token, telegram.WithSkipGetMe(), telegram.WithHTTPClient(time.Second, fileSender{client}))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -410,10 +410,15 @@ func (a *application) upload(ctx context.Context, chatID int64, torrent *rtapi.T
 			return err
 		}
 		defer content.Close()
+		info, err := content.Stat()
+		if err != nil {
+			return err
+		}
+		ctx, data := withFile(ctx, content, info.Size())
 		_, err = a.bot.SendDocument(ctx, &telegram.SendDocumentParams{
 			ChatID:          chatID,
 			MessageThreadID: thread,
-			Document:        &models.InputFileUpload{Filename: path.Base(file.Path), Data: content},
+			Document:        &models.InputFileUpload{Filename: path.Base(file.Path), Data: data},
 		})
 		return err
 	})

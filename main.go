@@ -254,7 +254,7 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 	var app *application
 	b, err := telegram.New(cfg.token,
 		telegram.WithSkipGetMe(),
-		telegram.WithHTTPClient(60*time.Second, httpClient),
+		telegram.WithHTTPClient(60*time.Second, fileSender{httpClient}),
 		telegram.WithAllowedUpdates(telegram.AllowedUpdates{models.AllowedUpdateMessage, models.AllowedUpdateCallbackQuery}),
 		telegram.WithNotAsyncHandlers(),
 		telegram.WithErrorsHandler(func(err error) { app.telegramFailed(err) }),

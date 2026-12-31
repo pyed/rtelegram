@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"cmp"
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
@@ -67,6 +69,47 @@ func (c cancelOnClose) Close() error {
 	err := c.ReadCloser.Close()
 	c.cancel()
 	return err
+}
+
+// A diskFile is a file that a request to Telegram sends straight from disk. The
+// library puts requests together in memory, where one with a file of 50 MB took
+// 180 MB, more than some NAS let a container have. So it gets mark for the
+// file, and fileSender puts the file in its place.
+type diskFile struct {
+	mark string
+	data io.ReaderAt
+	size int64
+}
+
+type diskFileKey struct{}
+
+// withFile returns the context for a request that sends a file, and what to
+// give the library in place of the file.
+func withFile(ctx context.Context, data io.ReaderAt, size int64) (context.Context, io.Reader) {
+	file := diskFile{mark: rand.Text(), data: data, size: size}
+	return context.WithValue(ctx, diskFileKey{}, file), strings.NewReader(file.mark)
+}
+
+// fileSender sends requests to Telegram with the files of withFile in them.
+type fileSender struct{ httpDoer }
+
+func (s fileSender) Do(request *http.Request) (*http.Response, error) {
+	if file, ok := request.Context().Value(diskFileKey{}).(diskFile); ok && request.Body != nil {
+		body, err := io.ReadAll(request.Body)
+		if err != nil {
+			return nil, err
+		}
+		before, after, found := bytes.Cut(body, []byte(file.mark))
+		if !found {
+			return nil, errors.New("the Telegram library did not put the file into its request")
+		}
+		request.ContentLength = int64(len(before)) + file.size + int64(len(after))
+		request.GetBody = func() (io.ReadCloser, error) {
+			return io.NopCloser(io.MultiReader(bytes.NewReader(before), io.NewSectionReader(file.data, 0, file.size), bytes.NewReader(after))), nil
+		}
+		request.Body, _ = request.GetBody()
+	}
+	return s.httpDoer.Do(request)
 }
 
 // chatQueueSize is how many updates of one chat may wait for its handler.
