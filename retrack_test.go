@@ -697,6 +697,9 @@ func TestUnregisteredAfterRetracking(t *testing.T) {
 	if got := b.ask("search is:unregistered tracker:new"); !strings.Contains(got.text, "torrent A") || strings.Contains(got.text, "torrent B") {
 		t.Errorf("search by tracker = %q", got.text)
 	}
+	if results := typed(t, b.app, b.telegram, "sender", "is:unregistered", "").results; len(results) != 1 || results[0].Title != "torrent A" {
+		t.Errorf("typing finds %+v", results)
+	}
 	if got := b.ask("info a"); !strings.Contains(got.text, "\nTracker: new.example\n") || !strings.HasSuffix(got.text, "\nIts tracker no longer has it.") {
 		t.Errorf("card = %q", got.text)
 	}
@@ -716,5 +719,43 @@ func TestUnregisteredAfterRetracking(t *testing.T) {
 	b.rtorrent.set(func(f *fakeRtorrent) { f.faults = map[string]bool{"t.multicall": true} })
 	if got := b.ask("unregistered"); !strings.Contains(got.text, "refused") {
 		t.Errorf("without the trackers: %q", got.text)
+	}
+}
+
+// Errors that waited for a while count as those that come at once.
+func TestUnregisteredThatWaited(t *testing.T) {
+	b := newRetrackBench(t)
+	for _, letter := range []string{"A", "B", "C", "D", "E", "F"} {
+		b.tracked(letter, rtapi.Seeding, "old.example", "new.example").Private = true
+		b.rtorrent.set(func(f *fakeRtorrent) { f.trackers[strings.Repeat(letter, 40)][0].Enabled = false })
+	}
+	subscribe(t, b.app, 111, eventErrors)
+	w, now := &watcher{}, time.Now()
+	check := func(deleted int) []string {
+		b.rtorrent.set(func(f *fakeRtorrent) {
+			for _, torrent := range f.torrents[:deleted] {
+				torrent.State, torrent.Message = rtapi.Error, unregisteredMessage
+			}
+		})
+		b.app.checkEvents(t.Context(), w, now)
+		var told []string
+		for len(b.telegram.sent) > 0 {
+			message := nextSent(t, b.telegram)
+			told = append(told, strings.SplitN(message.text, "\n", 2)[0], strings.Join(buttonTexts(message.buttons), " "))
+		}
+		return told
+	}
+	if told := check(0); len(told) > 0 {
+		t.Errorf("without errors, it told %q", told)
+	}
+	if told := check(1); len(told) != 2 || told[0] != "⚠️ Error: torrent A" {
+		t.Errorf("of the first, it told %q", told)
+	}
+	if told := check(6); len(told) > 0 {
+		t.Errorf("of the others, it told %q at once", told)
+	}
+	now = now.Add(errorHold)
+	if told := check(6); len(told) != 2 || told[0] != "⚠️ Errors: 5 torrents" || !strings.HasSuffix(told[1], "=un") {
+		t.Errorf("of the others, it told %q", told)
 	}
 }

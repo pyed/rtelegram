@@ -534,7 +534,8 @@ func (a *application) newerRelease(ctx context.Context) string {
 	var release struct {
 		Tag string `json:"tag_name"`
 	}
-	if err := json.NewDecoder(io.LimitReader(response.Body, 1<<20)).Decode(&release); err != nil || slices.Compare(releaseNumbers(release.Tag), own) <= 0 {
+	json.NewDecoder(io.LimitReader(response.Body, 1<<20)).Decode(&release) // what is no release has no tag
+	if slices.Compare(releaseNumbers(release.Tag), own) <= 0 {
 		return ""
 	}
 	return strings.TrimPrefix(release.Tag, "v")

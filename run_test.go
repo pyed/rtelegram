@@ -9,6 +9,8 @@ import (
 	"maps"
 	"net"
 	"net/http"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -188,8 +190,21 @@ func TestTheWholeBot(t *testing.T) {
 
 // A token Telegram refuses ends the bot at once, before it does anything.
 func TestARefusedTokenEndsTheBot(t *testing.T) {
-	local := time.Local
-	t.Cleanup(func() { time.Local = local })
+	// It sets the time zone of the whole process, which servers of other tests may
+	// be reading still, so it runs in a process of its own.
+	const alone = "RTELEGRAM_TEST_ALONE"
+	if os.Getenv(alone) == "" {
+		program, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		command := exec.CommandContext(t.Context(), program, "-test.run=^"+t.Name()+"$", "-test.v")
+		command.Env = append(os.Environ(), alone+"=1")
+		if output, err := command.CombinedOutput(); err != nil || !bytes.Contains(output, []byte("--- PASS: "+t.Name())) {
+			t.Errorf("%v:\n%s", err, output)
+		}
+		return
+	}
 	rtorrentFake, _ := newFakeRtorrent(t)
 	telegramFake := &fakeTelegram{getMe: []telegramReply{{http.StatusNotFound, `{"ok":false,"error_code":404,"description":"Not Found"}`}}}
 	fakeNet{rtorrentFake, map[string]*fakeTelegram{"123:SECRET": telegramFake}}.use(t)

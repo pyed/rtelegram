@@ -486,7 +486,7 @@ func (a *application) errorEvents(ctx context.Context, w *watcher, errored rtapi
 		waiting := false
 		for _, hash := range slices.Sorted(maps.Keys(notice.held)) {
 			if torrent := current[hash]; torrent != nil {
-				torrent.Tracker, torrent.TrackerCount = notice.held[hash].Tracker, notice.held[hash].TrackerCount
+				torrent.Tracker = notice.held[hash].Tracker
 				announce(torrent)
 				waiting = true
 			}
