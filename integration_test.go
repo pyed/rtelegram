@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha1"
 	"encoding/binary"
@@ -474,8 +475,16 @@ func contentOf(t *testing.T, path string) []byte {
 type swarm struct {
 	mu       sync.Mutex
 	torrents map[string]*swarmTorrent // by info-hash, as bytes
+	events   []string                 // what rTorrent did, for when the test fails
 	tracker  *httptest.Server
 	peer     net.Listener
+}
+
+// note keeps what rTorrent did.
+func (s *swarm) note(format string, args ...any) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.events = append(s.events, time.Now().Format("15:04:05.000 ")+fmt.Sprintf(format, args...))
 }
 
 // A testFile is a file of a torrent: its path in the torrent's folder, or ""
@@ -526,6 +535,9 @@ func newSwarm(t *testing.T) *swarm {
 		for _, torrent := range s.torrents {
 			torrent.release()
 		}
+		if t.Failed() {
+			t.Logf("what the tracker and the peer saw:\n%s", strings.Join(s.events, "\n"))
+		}
 		s.mu.Unlock()
 		s.tracker.Close()
 	})
@@ -538,9 +550,12 @@ func (s *swarm) announce(w http.ResponseWriter, request *http.Request) {
 	torrent := s.torrents[request.URL.Query().Get("info_hash")]
 	s.mu.Unlock()
 	if torrent == nil {
+		s.note("announce of an unknown torrent: %s", request.URL)
 		http.Error(w, "no such torrent", http.StatusNotFound)
 		return
 	}
+	s.note("announce of %s: %s, port %s, left %s, from %s", torrent.name, cmp.Or(request.URL.Query().Get("event"), "an update"),
+		request.URL.Query().Get("port"), request.URL.Query().Get("left"), request.RemoteAddr)
 	torrent.mu.Lock()
 	refusal := torrent.refusal
 	torrent.mu.Unlock()
@@ -688,21 +703,25 @@ func nextPeerMessage(conn io.Reader) (kind byte, payload []byte, err error) {
 func (s *swarm) seed(conn net.Conn) {
 	defer conn.Close()
 	hello := make([]byte, 68)
-	if _, err := io.ReadFull(conn, hello); err != nil {
+	if n, err := io.ReadFull(conn, hello); err != nil {
+		s.note("a connection that ends after %d bytes: %v", n, err)
 		return
 	}
 	s.mu.Lock()
 	torrent := s.torrents[string(hello[28:48])]
 	s.mu.Unlock()
 	if torrent == nil {
+		s.note("a handshake that names no torrent: %q", hello)
 		return
 	}
+	s.note("a peer connection for %s", torrent.name)
 	conn.Write(handshake(torrent.info, "-TS0001-seederseeder"))
 	conn.Write(peerMessage(peerBitfield, torrent.bitfield()))
 	all := bytes.Join(torrent.data, nil)
 	for {
 		kind, payload, err := nextPeerMessage(conn)
 		if err != nil {
+			s.note("the peer connection for %s ends: %v", torrent.name, err)
 			return
 		}
 		switch {

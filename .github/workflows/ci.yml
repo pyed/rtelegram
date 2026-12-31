@@ -115,7 +115,14 @@ jobs:
           protocol.pex.set = no
           trackers.use_udp.set = no
           system.daemon.set = true
+          log.open_file = "log", $rt/rtorrent.log
           RC
+          # The groups have other names since 0.16.
+          groups="torrent_info storage_info connection_debug tracker_debug"
+          if [ "$FROM" = alpine ]; then
+            groups="torrent_info storage_info connection connection_hanshake peer_list_events tracker_events tracker_requests"
+          fi
+          for group in $groups; do echo "log.add_output = \"$group\", \"log\"" >> "$rt/rtorrent.rc"; done
           cat > "$rt/control.sh" <<'CONTROL'
           rt="$RUNNER_TEMP/rtorrent"
           if [ "$1" = stop ]; then
@@ -148,7 +155,7 @@ jobs:
         run: go test -count=1 -run Integration -v .
       - name: What rTorrent said
         if: failure()
-        run: tail -50 "$RUNNER_TEMP/rtorrent/output.log"
+        run: tail -n 50 "$RUNNER_TEMP/rtorrent/output.log"; tail -n 400 "$RUNNER_TEMP/rtorrent/rtorrent.log"
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
