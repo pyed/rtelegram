@@ -708,6 +708,15 @@ func (w *monkeyWorld) restarts() string {
 	return "rTorrent restarts"
 }
 
+// single picks a torrent whose one file can be removed or damaged on its own.
+func (w *monkeyWorld) single() (picked *rtapi.Torrent) {
+	w.rtorrent.set(func(f *fakeRtorrent) {
+		files := filterTorrents(f.torrents, func(t *rtapi.Torrent) bool { return !t.MultiFile })
+		picked = files[w.random.IntN(len(files))]
+	})
+	return picked
+}
+
 // damage changes a byte in a file of a torrent, as a failing disk does.
 func (w *monkeyWorld) damage() string {
 	folders := w.folders()

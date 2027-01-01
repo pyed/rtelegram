@@ -330,8 +330,12 @@ func TestScrubReadsOneAtATime(t *testing.T) {
 	var other sync.WaitGroup
 	b.app.readAt = func(file *os.File, p []byte, off int64) (int, error) {
 		once.Do(func() {
+			if b.app.scrubMu.TryLock() {
+				b.app.scrubMu.Unlock()
+				t.Error("another round can start while the first is reading")
+				return
+			}
 			other.Go(func() { b.app.checkScrub(context.Background()) })
-			time.Sleep(50 * time.Millisecond)
 		})
 		return watched(file, p, off)
 	}

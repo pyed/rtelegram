@@ -60,16 +60,20 @@ func TestMonkeys(t *testing.T) {
 		seed := *monkeySeed + uint64(i)
 		t.Run(strconv.FormatUint(seed, 10), func(t *testing.T) {
 			t.Parallel()
-			// The virtual clock would wait for goroutines that wait for a
-			// connection, so these are made outside, and get their requests
-			// without one.
-			indexer, tracker := newFakeIndexer(t), newFakeTracker(t)
-			synctest.Test(t, func(t *testing.T) {
-				m := newMonkey(t, seed, indexer, tracker)
-				defer m.kill()
-				if !m.calm && m.chance(45) {
+			// Try a difficult timing in a separate life so the same seed
+			// still plays through the same random commands afterwards.
+			playMonkey(t, seed, func(m *monkey) {
+				switch {
+				case !m.calm:
 					m.interrupt()
+				case m.steady:
+					m.queuedTaps()
+				default:
+					m.opposingRules()
 				}
+				m.end()
+			})
+			playMonkey(t, seed, func(m *monkey) {
 				for range *monkeySteps {
 					m.step()
 				}
@@ -77,6 +81,18 @@ func TestMonkeys(t *testing.T) {
 			})
 		})
 	}
+}
+
+func playMonkey(t *testing.T, seed uint64, play func(*monkey)) {
+	// The virtual clock would wait for goroutines that wait for a
+	// connection, so these are made outside, and get their requests
+	// without one.
+	indexer, tracker := newFakeIndexer(t), newFakeTracker(t)
+	synctest.Test(t, func(t *testing.T) {
+		m := newMonkey(t, seed, indexer, tracker)
+		defer m.kill()
+		play(m)
+	})
 }
 
 const (
@@ -819,20 +835,124 @@ func (m *monkey) babble() {
 	m.deliver("something else comes: "+kind, kind, update, after(time.Second))
 }
 
+func (m *monkey) postCommand(text string) {
+	m.note("sends " + text)
+	m.mail.post("message", message(master, map[string]any{"id": 111, "type": "private"}, 0, text))
+}
+
+// queuedTaps stops the bot while taps wait on one chat. Sometimes the
+// poll that would confirm them never reaches Telegram.
+func (m *monkey) queuedTaps() {
+	m.postCommand("/list")
+	time.Sleep(3 * time.Second)
+	m.look()
+	if m.latest == nil {
+		m.fail("no list to tap")
+	}
+	for range 6 + m.random.IntN(3) {
+		m.postTap(m.latest, master, "noop")
+	}
+	m.mail.mu.Lock()
+	m.mail.hold = m.chance(50)
+	m.mail.mu.Unlock()
+	time.Sleep(time.Duration(410+m.random.IntN(200)) * time.Millisecond)
+	m.end()
+	m.mail.hold = false
+	m.start()
+	time.Sleep(5 * time.Second)
+	m.look()
+	for _, tap := range m.owed {
+		if count := len(m.telegram.answered(tap)); count != 1 {
+			m.fail("after the restart %s has %d answers", tap, count)
+		}
+	}
+}
+
+// opposingRules gives two rules the same torrent before anyone else can
+// change it. They must leave it alone once each has undone the other.
+func (m *monkey) opposingRules() {
+	filter := fmt.Sprintf(`"Thing %02d"`, m.random.IntN(14))
+	for _, rule := range []string{"one stop", "two start"} {
+		m.postCommand("/rules add " + rule + " " + filter)
+		time.Sleep(3 * time.Second)
+		m.look()
+		if m.latest == nil || !slices.Contains(m.latest.buttons, "ru:on") {
+			m.fail("no question about turning on %s", rule)
+		}
+		m.postTap(m.latest, master, "ru:on")
+		time.Sleep(3 * time.Second)
+		m.look() // consume edits of this draft before the next one arrives
+	}
+	time.Sleep(2 * time.Hour)
+	m.look()
+	stops := m.rtorrent.countCalls("d.stop")
+	time.Sleep(time.Hour)
+	if later := m.rtorrent.countCalls("d.stop"); stops < 2 || later != stops {
+		m.fail("the opposing rules stopped the torrent %d times in two hours and %d times in three", stops, later)
+	}
+}
+
+// repair starts a repair while rTorrent is already checking the torrent.
+// The disk comes back with the right data, but Telegram is down when the
+// bot has the news. The torrent should run on and the notice should follow.
+func (m *monkey) repair() {
+	torrent := m.single()
+	hash := torrent.Hash
+	at := beneath(torrent.Directory, torrent.Name)
+	data, err := os.ReadFile(m.path(at))
+	if err != nil {
+		m.t.Fatal(err)
+	}
+	data[m.random.IntN(len(data))] ^= 1
+	m.write(at, data)
+	m.accept(m.folders())
+	m.postCommand("/scrub " + hash)
+	time.Sleep(5 * time.Second)
+	m.look()
+	on := m.latest
+	if on == nil || !slices.Contains(on.buttons, "sf:"+hash) {
+		m.fail("no offer to repair %s", at)
+	}
+	m.postCommand("/check " + hash)
+	time.Sleep(3 * time.Second)
+	m.postTap(on, master, "sf:"+hash)
+	time.Sleep(3 * time.Second)
+	m.note("Telegram goes down while rTorrent checks " + at)
+	m.mu.Lock()
+	m.skies["telegram"] = sky{down: true}
+	m.mu.Unlock()
+	m.rtorrent.set(func(f *fakeRtorrent) {
+		m.fetchAll(f, torrent)
+		m.checked(f, torrent)
+	})
+	time.Sleep(2 * time.Minute)
+	waiting := func() (n int) {
+		m.life.app.state.read(func(data *stateData) { n = len(data.Outbox) })
+		return n
+	}
+	if waiting() == 0 {
+		m.fail("no notice about the repair waits for Telegram")
+	}
+	m.note(m.recover())
+	time.Sleep(maxOutboxWait + 2*outboxInterval)
+	if waiting() != 0 {
+		m.fail("the repair notice still waits though Telegram works")
+	}
+	if halted := m.halted(); len(halted) != 0 {
+		m.fail("repair left %q stopped", halted)
+	}
+}
+
 // interrupt starts with one failure at a point that is hard to hit by
 // chance. No other client or rule has had time to change the torrents yet.
 func (m *monkey) interrupt() {
-	send := func(text string) {
-		m.note("sends " + text)
-		m.mail.post("message", message(master, map[string]any{"id": 111, "type": "private"}, 0, text))
-	}
 	time.Sleep(time.Second)
-	switch m.random.IntN(4) {
+	switch m.random.IntN(6) {
 	case 0:
 		m.mu.Lock()
 		m.skies["web"] = sky{errs: 100}
 		m.mu.Unlock()
-		send("/watch add feed " + m.tracker.address())
+		m.postCommand("/watch add feed " + m.tracker.address())
 	case 1:
 		// Make sure at least one torrent has only this tracker, so the
 		// bot tries it before changing the others.
@@ -844,7 +964,7 @@ func (m *monkey) interrupt() {
 				}
 			}
 		})
-		send("/retrack tracker.example new.example")
+		m.postCommand("/retrack tracker.example new.example")
 		time.Sleep(2 * time.Second)
 		m.look()
 		if m.latest == nil || !slices.Contains(m.latest.buttons, "rt:go") {
@@ -865,7 +985,7 @@ func (m *monkey) interrupt() {
 			f.refuseOnce = "d.erase"
 			hash = f.torrents[m.random.IntN(len(f.torrents))].Hash
 		})
-		send("/del " + hash)
+		m.postCommand("/del " + hash)
 		time.Sleep(10 * time.Second)
 		if halted := m.halted(); len(halted) != 0 {
 			m.fail("a refused removal left %q stopped", halted)
@@ -877,16 +997,9 @@ func (m *monkey) interrupt() {
 		// The bot stops after the erase, and the next request for the
 		// remaining torrents takes longer than the command's grace time.
 		erased, release := make(chan struct{}), make(chan struct{})
-		var hash, file string
+		torrent := m.single()
+		hash, file := torrent.Hash, m.rtorrent.onDisk(torrent.Path)
 		m.rtorrent.set(func(f *fakeRtorrent) {
-			var single []int
-			for i, torrent := range f.torrents {
-				if !torrent.MultiFile {
-					single = append(single, i)
-				}
-			}
-			torrent := f.torrents[single[m.random.IntN(len(single))]]
-			hash, file = torrent.Hash, f.onDisk(torrent.Path)
 			see := f.onCall
 			f.onCall = func(method string) {
 				see(method)
@@ -896,7 +1009,7 @@ func (m *monkey) interrupt() {
 				}
 			}
 		})
-		send("/deldata " + hash + " confirm")
+		m.postCommand("/deldata " + hash + " confirm")
 		select {
 		case <-erased:
 		case <-time.After(time.Minute):
@@ -909,6 +1022,15 @@ func (m *monkey) interrupt() {
 			m.fail("a removal left %s behind (%v)", file, err)
 		}
 		m.start()
+	case 4:
+		if m.life.app.dataRootPath() != "" && len(m.life.app.paths) != 0 {
+			m.repair()
+		}
+	case 5:
+		// The command just fits in Telegram. Quoting its argument in
+		// the answer puts that over the limit.
+		const command = "/rules del "
+		m.postCommand(command + strings.Repeat("x", maxTelegramMessage-len(command)))
 	}
 	time.Sleep(5 * time.Second)
 	m.look()
@@ -944,17 +1066,10 @@ func (m *monkey) storm() {
 		m.note("  sends " + cutText(text, 100))
 		m.mail.post("message", message(master+int64(i%2), map[string]any{"id": 111 + i%3, "type": "private"}, 0, text))
 	}
-	if m.chance(25) {
-		// Stop as Telegram delivers the updates, before the next poll can
-		// confirm them, or while they still wait for their chat.
-		time.Sleep(time.Duration(m.random.Int64N(int64(400 * time.Millisecond))))
-		m.restart()
-		return
-	}
 	time.Sleep(time.Duration(m.random.Int64N(int64(5 * time.Second))))
 	m.note("  meanwhile, " + m.happen())
 	m.look()
-	if m.chance(33) {
+	if m.chance(50) {
 		time.Sleep(time.Duration(m.random.Int64N(int64(5 * time.Second))))
 		m.restart()
 	}
@@ -1153,6 +1268,7 @@ type mailbox struct {
 	mu      sync.Mutex
 	last    int
 	waiting []mail
+	hold    bool          // the next confirmation is stuck on the way to Telegram
 	news    chan struct{} // is closed when more comes
 }
 
@@ -1199,6 +1315,11 @@ func (b *mailbox) fetch(ctx context.Context, offset int, patience time.Duration)
 	timeout := time.After(patience)
 	for {
 		b.mu.Lock()
+		if b.hold && offset > b.last {
+			b.mu.Unlock()
+			<-ctx.Done()
+			return "", ctx.Err()
+		}
 		b.waiting = slices.DeleteFunc(b.waiting, func(m mail) bool { return m.id < offset })
 		var texts []string
 		for _, m := range b.waiting {
